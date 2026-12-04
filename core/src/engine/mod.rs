@@ -1,7 +1,7 @@
 //! The execution engine: patches, files, packages and state.
 //!
 //! It never runs a program a droplet ships. There is no script runner, and
-//! `scripts:` is refused on load in every source (D9):
+//! `scripts:` is refused on load in every source:
 //!
 //! ```compile_fail,E0432
 //! use hyprnux_droplet_core::engine::scripts;
@@ -67,7 +67,7 @@ mod tests {
         assert!(started > 0);
     }
 
-    // D10, D11, Q16, Q24: pacman is started by its fixed path
+    // Pacman is started by its fixed path
     // only. Outside the tests the program is set from `PACMAN` alone; the
     // constructor that takes another path exists in tests only, and no
     // code of the crate or of the CLI starts `pacman -Q`.

@@ -1,4 +1,4 @@
-//! The system package manager (D10, D11).
+//! The system package manager.
 //!
 //! pacman is started by its fixed path [`PACMAN`] only, with fixed options
 //! and `--` before the names, which are [`PackageName`]s (none starts with
@@ -10,10 +10,10 @@
 //! to the engine meanwhile are noted, never ignored ([`signals`]).
 //!
 //! Which packages an install added is read from the pacman local database
-//! before and after it, never by `pacman -Q` (Q24): only those are
-//! recorded as added, and only those are ever removed (security condition
-//! 2), once the same database shows them still installed. The path of a fake pacman reaches this file only through the
-//! library, in tests (Q16, D17).
+//! before and after it, never by `pacman -Q`: only those are
+//! recorded as added, and only those are ever removed,
+//! once the same database shows them still installed. The path of a fake pacman reaches this file only through the
+//! library, in tests.
 //!
 //! [`signals`]: crate::engine::signals
 
@@ -30,7 +30,7 @@ use crate::error::DropletError;
 
 /// The only package manager the engine starts.
 pub const PACMAN: &str = "/usr/bin/pacman";
-/// pacman's whole environment (Q10).
+/// pacman's whole environment.
 pub const PACMAN_ENV: [(&str, &str); 2] = [("PATH", "/usr/bin"), ("LC_ALL", "C")];
 /// Options of an install, before the names.
 pub const INSTALL_ARGS: [&str; 4] = ["-S", "--needed", "--noconfirm", "--"];
@@ -53,7 +53,7 @@ impl Pacman {
         }
     }
 
-    /// Tests only: a fake program, and the root of its database (D17).
+    /// Tests only: a fake program, and the root of its database.
     #[cfg(test)]
     pub(crate) fn with_program(program: &std::path::Path, root: &std::path::Path) -> Self {
         Self {
@@ -362,13 +362,13 @@ mod tests {
         list.iter().map(|s| s.to_string()).collect()
     }
 
-    // T24: a package installed before is not recorded as added, and the
+    // A package installed before is not recorded as added, and the
     // removal of the added ones never names it; `--needed` is passed.
     // It is not asked of pacman either.
     #[test]
-    fn test_t24_present_package_not_added_not_removed() {
+    fn test_present_package_not_added_not_removed() {
         let _serial = serial();
-        let fake = Fake::new("pacman-t24-", 0, 0, "");
+        let fake = Fake::new("pacman-had-", 0, 0, "");
         fake.add_installed("t-present");
         let asked = [package("t-present"), package("t-new")];
         let added = fake.pacman().install(&asked).unwrap();
@@ -387,14 +387,14 @@ mod tests {
         assert!(!installed.contains("t-new"), "{installed:?}");
     }
 
-    // T54, T71 (i): `--` comes before the names, a name starting with `-`
+    // `--` comes before the names, a name starting with `-`
     // cannot be built, and no call carries a forbidden option.
     #[test]
-    fn test_t54_t71_fixed_options_then_names() {
+    fn test_fixed_options_then_names() {
         let _serial = serial();
         assert!(PackageName::new("-dd".to_string()).is_err());
         assert!(PackageName::new("--overwrite=*".to_string()).is_err());
-        let fake = Fake::new("pacman-t54-", 0, 0, "");
+        let fake = Fake::new("pacman-opt-", 0, 0, "");
         fake.pacman()
             .install(&[package("n1"), package("n2")])
             .unwrap();
@@ -415,12 +415,12 @@ mod tests {
         }
     }
 
-    // T62: pacman's environment is PATH and LC_ALL only, its folder `/`,
+    // pacman's environment is PATH and LC_ALL only, its folder `/`,
     // its input /dev/null, whatever the engine's own environment holds.
     #[test]
-    fn test_t62_cleared_environment_root_folder_null_input() {
+    fn test_cleared_environment_root_folder_null_input() {
         let _serial = serial();
-        let fake = Fake::new("pacman-t62-", 0, 0, "");
+        let fake = Fake::new("pacman-env-", 0, 0, "");
         fake.pacman().install(&[package("n1")]).unwrap();
         fake.pacman().remove(&[package("n1")]).unwrap();
         for (call, env) in fake.calls("env").into_iter().enumerate() {
@@ -477,7 +477,7 @@ mod tests {
         }
     }
 
-    // Q28: a database that cannot be read refuses the step; pacman is
+    // A database that cannot be read refuses the step; pacman is
     // never started.
     #[test]
     fn test_unreadable_database_refused_pacman_never_started() {
@@ -493,7 +493,7 @@ mod tests {
         assert!(fake.pacman().install(&[]).unwrap().is_empty());
     }
 
-    // P3: a failed removal says how pacman ended and is never retried.
+    // A failed removal says how pacman ended and is never retried.
     #[test]
     fn test_failed_removal_not_retried() {
         let _serial = serial();
@@ -930,14 +930,14 @@ mod tests {
         drop(lock);
     }
 
-    // T81, Q11: pacman, started by a run that holds the lock and journals,
+    // Pacman, started by a run that holds the lock and journals,
     // holds no descriptor to the lock folder, the journal or the staging
-    // folder; the journal names the packages while it runs (R4).
+    // folder; the journal names the packages while it runs.
     #[test]
-    fn test_t81_pacman_inherits_no_engine_descriptor() {
+    fn test_pacman_inherits_no_engine_descriptor() {
         let _serial = serial();
         let hook = format!("test -f \"$root{JOURNAL_FILE}\" && echo yes > \"$top/journal-seen\"");
-        let fake = Fake::new("pacman-t81-", 0, 0, &hook);
+        let fake = Fake::new("pacman-hook-", 0, 0, &hook);
         let w = fake.writer();
         let lock = w.lock().unwrap();
         let mut state = State::new();
@@ -987,19 +987,19 @@ mod tests {
         }
     }
 
-    // T59, Q9: while pacman runs, SIGINT to the engine is noted: the
+    // While pacman runs, SIGINT to the engine is noted: the
     // engine is not stopped and waits for pacman. Once pacman ends, with
     // an error or not, the step fails, the packages it added are removed,
     // and the run is rolled back. The test sends SIGINT to its own process
     // only; pacman blocks on a FIFO the test holds, with no timer.
     #[test]
-    fn test_t59_signal_noted_engine_waits_then_rolls_back() {
+    fn test_signal_noted_engine_waits_then_rolls_back() {
         let _serial = serial();
         let hook = "printf 'pid %s\\n' \"$$\" > \"$top/ready\"\n\
                     read -r code < \"$top/hold\"\n\
                     exit \"$code\"";
         for code in ["1", "0"] {
-            let fake = Fake::new("pacman-t59-", 0, 0, hook);
+            let fake = Fake::new("pacman-sig-", 0, 0, hook);
             make_fifo(&fake.path("ready"));
             make_fifo(&fake.path("hold"));
             // Read and write: neither this open nor pacman's blocks.

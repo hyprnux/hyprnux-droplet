@@ -1,4 +1,4 @@
-//! git for the droplet repositories (Q18): started by its fixed path with
+//! git for the droplet repositories: started by its fixed path with
 //! a cleared environment, no hooks, https only, and `--` before every
 //! value read from `repos.yaml`. Each entry is checked again before git
 //! starts, so a refused one never reaches it.
@@ -271,13 +271,13 @@ mod tests {
         .unwrap()
     }
 
-    // T68: an entry with an option as URL, branch or name is refused at
+    // An entry with an option as URL, branch or name is refused at
     // load and before git, which never starts; the values git does get
     // come after `--` (or after a fixed prefix).
     #[test]
-    fn test_t68_option_like_entries_refused_git_args_after_dashes() {
+    fn test_option_like_entries_refused_git_args_after_dashes() {
         let _serial = serial();
-        let fake = Fake::new("git-t68-");
+        let fake = Fake::new("git-option-");
         let url = "url: https://example.invalid/d.git";
         let err = fake.load("{name: x, url: '--upload-pack=x'}").unwrap_err();
         assert!(
@@ -334,12 +334,12 @@ mod tests {
         assert!(cwd[1..].iter().all(|c| c == &[path.display().to_string()]));
     }
 
-    // T84: only https:// URLs, at `repo add` and at load; git gets the
+    // Only https:// URLs, at `repo add` and at load; git gets the
     // fixed options, a cleared environment without HOME, input /dev/null.
     #[test]
-    fn test_t84_https_only_fixed_options_cleared_environment() {
+    fn test_https_only_fixed_options_cleared_environment() {
         let _serial = serial();
-        let fake = Fake::new("git-t84-");
+        let fake = Fake::new("git-https-");
         let name = RepoName::new("x".to_string()).unwrap();
         for url in [
             "http://example.invalid/d.git",
@@ -392,7 +392,7 @@ mod tests {
         assert!(fake.calls("stdin").iter().all(|c| c == &["/dev/null"]));
     }
 
-    // Q18: the only program the repository code starts is git by its fixed
+    // The only program the repository code starts is git by its fixed
     // path; the constructor that takes another path is for tests only.
     #[test]
     fn test_git_by_fixed_path_only() {

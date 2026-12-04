@@ -7,7 +7,7 @@ use crate::error::DropletError;
 /// Longest droplet name.
 const DROPLET_NAME_MAX_LEN: usize = 64;
 
-/// Droplet name, `^[a-z0-9][a-z0-9_-]{0,63}$`, ASCII only (D2). It enters
+/// Droplet name, `^[a-z0-9][a-z0-9_-]{0,63}$`, ASCII only. It enters
 /// a root path (`40-droplet-<name>.lua`), so it is checked on
 /// deserialization too: a droplet with a bad name never loads.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -189,7 +189,7 @@ impl fmt::Display for PciClass {
 
 /// Name of a git repository of droplets. It names the cache folder and is
 /// passed to git, so it is ASCII letters, digits, `-` and `_` only, and
-/// never starts with `-` (Q18). Validated on deserialization: a
+/// never starts with `-`. Validated on deserialization: a
 /// `repos.yaml` with a bad name fails to load.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -226,7 +226,7 @@ impl From<RepoName> for String {
 }
 
 /// URL of a git repository of droplets: `https://` only, then printable
-/// ASCII with no space (Q18). Validated at `repo add` and on
+/// ASCII with no space. Validated at `repo add` and on
 /// deserialization, before git is ever started for it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -673,12 +673,12 @@ fn is_path_part(part: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(c))
 }
 
-/// The only folder the patcher writes in, and the only file shape (D1).
+/// The only folder the patcher writes in, and the only file shape.
 const PATCH_TARGET_PREFIX: &str = "/etc/hyprnux/hyprland.d/40-droplet-";
 const PATCH_TARGET_SUFFIX: &str = ".lua";
 
 /// A `patches:` key: `/etc/hyprnux/hyprland.d/40-droplet-<name>.lua`, the
-/// name being a valid droplet name (D1, D2). Any other path, relative or
+/// name being a valid droplet name. Any other path, relative or
 /// not canonical, is refused on deserialization; [`Droplet::validate`]
 /// then checks that the name is the droplet's own.
 ///
@@ -742,7 +742,7 @@ impl fmt::Display for PatchTarget {
 const REL_PATH_MAX_PARTS: usize = 4;
 
 /// A payload path inside the droplet folder: `file:` of a patch and
-/// `source` of `files:` (D16). Relative, canonical (no empty part, `.` or
+/// `source` of `files:`. Relative, canonical (no empty part, `.` or
 /// `..`, no trailing `/`), 1 to 4 parts that each follow the path part
 /// rule; never normalised. Links and owners are checked when the payload
 /// is opened, not here.
@@ -790,16 +790,16 @@ impl fmt::Display for RelPath {
     }
 }
 
-/// `files:` allow-list (D3): libcamera tuning files, one sub-folder at
+/// `files:` allow-list: libcamera tuning files, one sub-folder at
 /// most, and WirePlumber drop-ins, no sub-folder.
 const LIBCAMERA_IPA_DIR: &str = "/etc/libcamera/ipa/";
 const LIBCAMERA_EXTENSION: &str = ".yaml";
 const WIREPLUMBER_CONF_DIR: &str = "/etc/wireplumber/wireplumber.conf.d/";
 const WIREPLUMBER_EXTENSION: &str = ".conf";
 
-/// A `files:` target (D3): `/etc/libcamera/ipa/[<folder>/]<name>.yaml` or
+/// A `files:` target: `/etc/libcamera/ipa/[<folder>/]<name>.yaml` or
 /// `/etc/wireplumber/wireplumber.conf.d/<name>.conf`. The file name and the
-/// one folder under `/etc/libcamera/ipa/` follow the path part rule (Q7):
+/// one folder under `/etc/libcamera/ipa/` follow the path part rule:
 /// never `.`, `..` or empty. Anything else, `/etc/hyprnux/` included, is
 /// refused on deserialization.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -829,7 +829,7 @@ impl SystemPath {
     }
 
     /// The folders above this target, under `/etc`, outermost first: the
-    /// ones the engine may create for it (D6), and no other.
+    /// ones the engine may create for it, and no other.
     pub fn creatable_dirs(&self) -> Vec<CreatableDir> {
         self.0
             .match_indices('/')
@@ -863,7 +863,7 @@ impl fmt::Display for SystemPath {
     }
 }
 
-/// The fixed folders of D6; the one level under `/etc/libcamera/ipa/` is
+/// The fixed folders the engine may create; the one level under `/etc/libcamera/ipa/` is
 /// checked by the path part rule.
 const CREATABLE_DIRS: [&str; 4] = [
     "/etc/libcamera",
@@ -872,11 +872,11 @@ const CREATABLE_DIRS: [&str; 4] = [
     "/etc/wireplumber/wireplumber.conf.d",
 ];
 
-/// A folder the engine may create for a `files:` target (D6, W4):
+/// A folder the engine may create for a `files:` target:
 /// `/etc/libcamera`, `/etc/libcamera/ipa`, `/etc/libcamera/ipa/<folder>`,
 /// `/etc/wireplumber` or `/etc/wireplumber/wireplumber.conf.d`. The one
-/// `<folder>` follows the path part rule (Q7): never `.`, `..` or empty.
-/// The patcher creates none (D1).
+/// `<folder>` follows the path part rule: never `.`, `..` or empty.
+/// The patcher creates none.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CreatableDir(String);
 
@@ -896,7 +896,7 @@ impl CreatableDir {
         &self.0
     }
 
-    /// Number of parts: the deepest folder is removed first (W10).
+    /// Number of parts: the deepest folder is removed first.
     pub fn depth(&self) -> usize {
         self.0.matches('/').count()
     }
@@ -908,7 +908,7 @@ impl fmt::Display for CreatableDir {
     }
 }
 
-/// The modes a `files:` entry may ask for (D3), read as text: `"0644"`.
+/// The modes a `files:` entry may ask for, read as text: `"0644"`.
 /// An unquoted `0644` reads as the same text, never as a number.
 const FILE_MODES: [(&str, u32); 3] = [("0644", 0o644), ("0640", 0o640), ("0600", 0o600)];
 
@@ -931,7 +931,7 @@ impl FileMode {
         self.0
     }
 
-    /// `0600`: read and written by its owner only (the journal, D13).
+    /// `0600`: read and written by its owner only (the journal).
     pub const fn owner_only() -> Self {
         Self(0o600)
     }
@@ -981,10 +981,10 @@ mod tests {
         assert!(DropletName::new("nvidia foo".to_string()).is_err());
     }
 
-    // T53 (type side, D2): `^[a-z0-9][a-z0-9_-]{0,63}$`, ASCII, checked
+    // `^[a-z0-9][a-z0-9_-]{0,63}$`, ASCII, checked
     // by `new` and on deserialization.
     #[test]
-    fn test_t53_droplet_name_shape() {
+    fn test_droplet_name_shape() {
         let long = "a".repeat(65);
         for bad in [
             "../x",
@@ -1066,7 +1066,7 @@ mod acpi_hid_tests {
         }
     }
 
-    // T6: lower case, too short, glob, empty, padded, lower-case hex tail.
+    // Lower case, too short, glob, empty, padded, lower-case hex tail.
     #[test]
     fn test_acpi_hid_invalid() {
         for id in [
@@ -1124,7 +1124,7 @@ mod kernel_type_tests {
         }
     }
 
-    // T13: numeric order, -rc before the final release
+    // Numeric order, -rc before the final release
     #[test]
     fn test_kernel_version_order() {
         assert!(v("6.9") < v("6.10"));
@@ -1138,7 +1138,7 @@ mod kernel_type_tests {
         assert_eq!(v("7.3").as_str(), "7.3");
     }
 
-    // T13: invalid strings refused
+    // Invalid strings refused
     #[test]
     fn test_kernel_version_invalid() {
         for text in [
@@ -1199,7 +1199,7 @@ mod kernel_type_tests {
         assert!(KernelVersion::from_release(&format!("7.3.0-{}", "a".repeat(130))).is_none());
     }
 
-    // T16 (type side): `-` and `_` name the same module
+    // Type side: `-` and `_` name the same module
     #[test]
     fn test_module_name_dash_is_underscore() {
         let dash = ModuleName::new("gpio-usbio".to_string()).unwrap();
@@ -1268,7 +1268,7 @@ mod kernel_type_tests {
 mod path_type_tests {
     use super::*;
 
-    // D1: the one patch target shape; the name inside is a droplet name.
+    // The one patch target shape; the name inside is a droplet name.
     #[test]
     fn test_patch_target() {
         let target =
@@ -1308,7 +1308,7 @@ mod path_type_tests {
         assert_eq!(serde_yaml::from_str::<PatchTarget>(&yaml).unwrap(), target);
     }
 
-    // D16: relative, canonical, short; never normalised.
+    // Relative, canonical, short; never normalised.
     #[test]
     fn test_rel_path() {
         for ok in [
@@ -1351,7 +1351,7 @@ mod path_type_tests {
         assert!(serde_yaml::from_str::<RelPath>("\"../x\"").is_err());
     }
 
-    // D3 and the Q7 addition: two folders, one sub-folder at most under
+    // Two folders, one sub-folder at most under
     // libcamera, extensions by folder, names by one rule.
     #[test]
     fn test_system_path() {
@@ -1394,7 +1394,7 @@ mod path_type_tests {
         }
     }
 
-    // D6 and the Q7 addition: the closed list of folders the engine may
+    // The closed list of folders the engine may
     // create, the one level under libcamera by the name rule.
     #[test]
     fn test_creatable_dir() {
@@ -1439,7 +1439,7 @@ mod path_type_tests {
         }
     }
 
-    // D6: the folders above a `files:` target, outermost first, all in
+    // The folders above a `files:` target, outermost first, all in
     // the closed list.
     #[test]
     fn test_system_path_creatable_dirs() {
@@ -1478,7 +1478,7 @@ mod path_type_tests {
         }
     }
 
-    // D3: three modes only, read as text.
+    // Three modes only, read as text.
     #[test]
     fn test_file_mode() {
         for (text, bits) in [("0644", 0o644), ("0640", 0o640), ("0600", 0o600)] {

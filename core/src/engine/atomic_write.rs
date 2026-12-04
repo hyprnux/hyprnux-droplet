@@ -1,5 +1,4 @@
-//! The one way the engine creates and removes files under `/` (plan W1,
-//! W2, W9, W10; defaults D4, D7, D17, D18).
+//! The one way the engine creates and removes files under `/`.
 //!
 //! Every folder on the way is opened from the root one part at a time,
 //! `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, and must belong to the owner of
@@ -13,12 +12,12 @@
 //! O_NOFOLLOW`, filled through its descriptor, owned, moded and synced
 //! there, then renamed into place with `RENAME_NOREPLACE` (through
 //! `tempfile`, already a dependency): an existing target is refused, never
-//! replaced (D4). A removed file is first moved into the staging folder,
+//! replaced. A removed file is first moved into the staging folder,
 //! then compared by `(st_dev, st_ino)` with the descriptor that was hashed;
-//! a mismatch is put back (D18).
+//! a mismatch is put back.
 //!
 //! The root and the owner are set by this library only: no command-line
-//! option or environment variable reaches them (D17).
+//! option or environment variable reaches them.
 
 use sha2::{Digest, Sha256};
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions};
@@ -30,19 +29,19 @@ use std::path::{Path, PathBuf};
 use crate::core::types::{CreatableDir, FileMode};
 use crate::error::DropletError;
 
-/// Where new files are born and removed files pass (D7, W1). Created by
+/// Where new files are born and removed files pass. Created by
 /// the engine in `0700` if missing; any other state is refused.
 pub const STAGING_DIR: &str = "/etc/hyprnux/droplets/staging";
 const STAGING_MODE: u32 = 0o700;
 
 /// Mode of a file between its creation and its `fchmod`.
 const STAGED_FILE_MODE: u32 = 0o600;
-/// Mode of a folder between its creation and its `fchmod`, then its mode
-/// (W4).
+/// Mode of a folder between its creation and its `fchmod`, then
+/// `DIR_MODE`.
 const NEW_DIR_MODE: u32 = 0o700;
 const DIR_MODE: u32 = 0o755;
-/// Largest file the remover reads to prove its hash (the journal's bound,
-/// D20); a larger one is not a file the engine wrote.
+/// Largest file the remover reads to prove its hash (the journal's bound);
+/// a larger one is not a file the engine wrote.
 const MAX_PROOF_BYTES: u64 = 1024 * 1024;
 const MAX_PATH_LEN: usize = 4096;
 const MAX_PART_LEN: usize = 255;
@@ -79,7 +78,7 @@ impl OwnerPolicy {
     }
 }
 
-/// What a created file was: its removal checks all of it (D5).
+/// What a created file was: its removal checks all of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileProof {
     /// sha256 of the bytes written, lower-case hex.
@@ -89,7 +88,7 @@ pub struct FileProof {
     pub gid: u32,
 }
 
-/// Outcome of removing a written file (W9).
+/// Outcome of removing a written file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileRemoval {
     /// Moved out, proved to be the hashed inode, then deleted.
@@ -99,14 +98,14 @@ pub enum FileRemoval {
     /// Not the written file (type, links, owner, mode, size or hash):
     /// left untouched.
     Changed(String),
-    /// Swapped between the hash and the move: put back in place (D18).
+    /// Swapped between the hash and the move: put back in place.
     Replaced,
     /// Swapped, and its place was taken again: left in the staging folder
     /// under this name.
     LeftInStaging(String),
 }
 
-/// Outcome of making sure a folder of D6 exists (W4).
+/// Outcome of making sure an allowed folder exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirCreation {
     /// Created by this call, `0755`, owned by the policy's owner.
@@ -115,7 +114,7 @@ pub enum DirCreation {
     Existing,
 }
 
-/// Outcome of removing a created folder (W10).
+/// Outcome of removing a created folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DirRemoval {
     Removed,
@@ -126,7 +125,7 @@ pub enum DirRemoval {
     Changed(String),
 }
 
-/// What a look at a path found, nothing written (review S1).
+/// What a look at a path found, nothing written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Look {
     /// Nothing at the path.
@@ -137,21 +136,21 @@ pub enum Look {
     Other(String),
 }
 
-/// Failure points for tests (T19, T43, T67, T58); absent from the engine.
+/// Failure points for tests; absent from the engine.
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct Hooks {
     pub(crate) before_rename: Option<Box<dyn Fn()>>,
     pub(crate) fail_before_rename: bool,
     pub(crate) after_hash: Option<Box<dyn Fn()>>,
-    /// T58: the run stops dead (a panic, nothing after it runs) at this
+    /// The run stops dead (a panic, nothing after it runs) at this
     /// checkpoint, counted from 1.
     pub(crate) cut_at: Option<usize>,
     pub(crate) checkpoints: std::cell::Cell<usize>,
 }
 
 /// What a run writes in its journal before each step, so that a cut can be
-/// undone with proof (D14, review R4). The writer calls it; the journal of
+/// undone with proof. The writer calls it; the journal of
 /// the run answers. [`NoIntent`] writes nothing.
 pub trait Intent {
     /// `dir` is missing and is about to be created.
@@ -208,7 +207,7 @@ impl Writer {
         }
     }
 
-    /// Tests only: another root and owner (Q16, D17).
+    /// Tests only: another root and owner.
     #[cfg(test)]
     pub(crate) fn with_root(root: &Path, policy: OwnerPolicy) -> Self {
         Self {
@@ -223,7 +222,7 @@ impl Writer {
         &self.root
     }
 
-    /// T58: a test cut stops the run dead here; nothing in the engine.
+    /// A test cut stops the run dead here; nothing in the engine.
     pub(crate) fn checkpoint(&self) {
         #[cfg(test)]
         {
@@ -238,7 +237,7 @@ impl Writer {
     /// Creates `target` (an absolute system path) holding `contents`, in
     /// `mode`, owned by the policy's owner. Its folder must already exist
     /// and pass the checks; it is never created. An existing target of any
-    /// kind is refused before anything is written (D4).
+    /// kind is refused before anything is written.
     pub fn create(
         &self,
         target: &str,
@@ -305,7 +304,7 @@ impl Writer {
             ));
         }
         // Closed while still staged: a watcher of the target folder sees
-        // the rename only, never a close (T41).
+        // the rename only, never a close.
         drop(file);
         let proof = FileProof {
             sha256: sha256_hex(contents),
@@ -348,8 +347,8 @@ impl Writer {
 
     /// Removes `target` if it is still exactly the file `proof` describes:
     /// moved into the staging folder, compared with the hashed descriptor,
-    /// then deleted. A file that changed is kept (D5); one swapped during
-    /// the removal is put back (D18). Never rewrites a file.
+    /// then deleted. A file that changed is kept; one swapped during
+    /// the removal is put back. Never rewrites a file.
     pub fn remove_file(
         &self,
         target: &str,
@@ -452,7 +451,7 @@ impl Writer {
         Ok(FileRemoval::Removed)
     }
 
-    /// Makes sure the folder `dir`, one of D6, exists (W4). Its parents are
+    /// Makes sure the folder `dir`, one of the allowed folders, exists. Its parents are
     /// opened and checked like every folder on the way; a missing `dir` is
     /// created `0700`, owned, then moded `0755` (the umask has no effect).
     /// One already there must pass the same checks, and is never changed:
@@ -528,10 +527,10 @@ impl Writer {
     }
 
     /// Takes the run lock: `flock(LOCK_EX | LOCK_NB)` on the staging folder,
-    /// no lock file (D12, review S1). It is opened like by every write
+    /// no lock file. It is opened like by every write
     /// (`open_staging`): every folder on the way checked, opened
     /// `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` (pacman and its hooks never
-    /// inherit it, Q11), created in `0700` if missing, and it must be a
+    /// inherit it), created in `0700` if missing, and it must be a
     /// folder of the owner in `0700` exactly. Only root opens it, so no
     /// other account can hold the lock. A link, a file or another mode is
     /// refused, never repaired. Held elsewhere: refused at once, nothing
@@ -548,7 +547,7 @@ impl Writer {
     }
 
     /// Deletes `file`, one of the engine's own files, then syncs its
-    /// folder (W7: the journal, once the state is written). It must be what
+    /// folder (the journal, once the state is written). It must be what
     /// the engine writes (see [`check_engine_meta`]); anything else is
     /// refused and left. Missing: `false`.
     pub fn discard(&self, file: EngineFile) -> Result<bool, DropletError> {
@@ -582,14 +581,14 @@ impl Writer {
         Ok(names)
     }
 
-    /// Checks the staging folder, creating it if it is missing (W1), so a
+    /// Checks the staging folder, creating it if it is missing, so a
     /// refused one stops a caller before it writes anything.
     pub fn check_staging(&self) -> Result<(), DropletError> {
         self.open_staging().map(drop)
     }
 
     /// Removes the folder `path` if it is an empty folder of the owner;
-    /// anything in it keeps it (W10). Never follows a link.
+    /// anything in it keeps it. Never follows a link.
     pub fn remove_dir(&self, path: &str) -> Result<DirRemoval, DropletError> {
         let (parts, name) = split_path(path)?;
         let Some(parent) = self.open_dirs_found(path, &parts)? else {
@@ -630,7 +629,7 @@ impl Writer {
         Ok(DirRemoval::Removed)
     }
 
-    /// Whether anything is at `path`, links not followed (review S1). The
+    /// Whether anything is at `path`, links not followed. The
     /// folders on the way are checked like for a write; nothing is
     /// created, changed or removed, and only those folders are opened.
     pub fn exists(&self, path: &str) -> Result<bool, DropletError> {
@@ -643,7 +642,7 @@ impl Writer {
         }
     }
 
-    /// Reads `path` if it is a regular file, nothing written (review S1).
+    /// Reads `path` if it is a regular file, nothing written.
     /// The folders on the way are checked like for a write, and nothing is
     /// followed. Anything but a regular file is never opened; a regular
     /// file is opened read-only and non-blocking, proved to be the file
@@ -746,8 +745,8 @@ impl Writer {
 
     /// Writes `file`, one of the engine's own files, whole: born in the
     /// staging folder like a created file, then renamed over the previous
-    /// one (W7, W8). Only an [`EngineFile`] reaches it, never a free path,
-    /// so it never replaces a droplet target (review R3). The previous
+    /// one. Only an [`EngineFile`] reaches it, never a free path,
+    /// so it never replaces a droplet target. The previous
     /// file, if any, must be a regular file of the owner, not writable by
     /// group or others: anything else is refused and left as it is. A
     /// link put in its place after that check is replaced, never followed.
@@ -830,7 +829,7 @@ impl Writer {
     }
 
     /// Opens the staging folder, creating it in `0700` if it is missing;
-    /// a link, a file, another owner or another mode is refused (D7).
+    /// a link, a file, another owner or another mode is refused.
     fn open_staging(&self) -> Result<File, DropletError> {
         let (parts, name) = split_path(STAGING_DIR)?;
         let parent = self.open_dirs(STAGING_DIR, &parts)?;
@@ -1037,17 +1036,17 @@ fn failed(path: &str, step: &'static str, source: io::Error) -> DropletError {
     }
 }
 
-/// Largest engine file read or written (D13, W7: 1 MiB).
+/// Largest engine file read or written (1 MiB).
 const MAX_ENGINE_FILE_BYTES: u64 = 1024 * 1024;
 
 /// The files the engine writes for itself. A closed type: [`Writer::replace`]
-/// and [`read_engine_file`] take nothing else, never a free path (R3).
+/// and [`read_engine_file`] take nothing else, never a free path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineFile {
-    /// The applied droplets, `/etc/hyprnux/droplets/state.yaml` (D13).
+    /// The applied droplets, `/etc/hyprnux/droplets/state.yaml`.
     State,
     /// The steps of the run in progress,
-    /// `/etc/hyprnux/droplets/journal.yaml` (D13, W7).
+    /// `/etc/hyprnux/droplets/journal.yaml`.
     Journal,
 }
 
@@ -1066,7 +1065,7 @@ impl EngineFile {
         }
     }
 
-    /// `0644` for the state, `0600` for the journal (D13).
+    /// `0644` for the state, `0600` for the journal.
     pub fn mode(self) -> FileMode {
         match self {
             Self::State => FileMode::default(),
@@ -1143,7 +1142,7 @@ pub(crate) fn check_engine_meta(
     }
 }
 
-/// Reads `file` under `root`, nothing written (D13). Every folder from
+/// Reads `file` under `root`, nothing written. Every folder from
 /// `root` down is opened without following a link and must belong to one
 /// of `owners`, not writable by group or others; the file is checked the
 /// same way, opened `O_NOFOLLOW | O_NONBLOCK`, proved to be the file
@@ -1331,7 +1330,7 @@ mod tests {
         }
     }
 
-    // ---- inotify, for T41 (the test reads events, it never waits) ----
+    // ---- inotify (the test reads events, it never waits) ----
 
     const MASK: u32 = libc::IN_CREATE
         | libc::IN_DELETE
@@ -1380,10 +1379,10 @@ mod tests {
         out
     }
 
-    // ---- W1: staging ----
+    // ---- Staging ----
 
     #[test]
-    fn test_w1_staging_created_0700_when_missing() {
+    fn test_staging_created_0700_when_missing() {
         let b = Bench::new();
         b.writer().create(TARGET, BODY, mode("0644")).unwrap();
         let meta = fs::symlink_metadata(b.path(STAGING_DIR)).unwrap();
@@ -1392,10 +1391,10 @@ mod tests {
         assert!(b.staging_names().is_empty());
     }
 
-    // ---- T19 (part), T37: creation ----
+    // ---- creation ----
 
     #[test]
-    fn test_t19_created_0644_hashed_and_nothing_in_target_dir_before_rename() {
+    fn test_created_0644_hashed_and_nothing_in_target_dir_before_rename() {
         let b = Bench::new();
         let mut w = b.writer();
         let seen = Rc::new(RefCell::new(None));
@@ -1423,7 +1422,7 @@ mod tests {
     }
 
     #[test]
-    fn test_t37_each_file_mode_is_set_whatever_the_umask() {
+    fn test_each_file_mode_is_set_whatever_the_umask() {
         for text in ["0644", "0640", "0600"] {
             let b = Bench::new();
             b.writer().create(TARGET, BODY, mode(text)).unwrap();
@@ -1433,7 +1432,7 @@ mod tests {
     }
 
     #[test]
-    fn test_t37_absent_parent_refused_and_never_created() {
+    fn test_absent_parent_refused_and_never_created() {
         let b = Bench::with_dirs(&["etc", "etc/hyprnux", "etc/hyprnux/droplets"]);
         let before = b.tree();
         assert_refused(
@@ -1443,10 +1442,10 @@ mod tests {
         assert_eq!(b.tree(), before);
     }
 
-    // ---- T38, Q3: an existing target is refused, the tree stays ----
+    // ---- An existing target is refused, the tree stays ----
 
     #[test]
-    fn test_t38_existing_target_of_any_kind_refused_tree_identical() {
+    fn test_existing_target_of_any_kind_refused_tree_identical() {
         type Setup = fn(&Bench);
         let cases: [(&str, Setup); 8] = [
             ("link", |b| {
@@ -1488,7 +1487,7 @@ mod tests {
     }
 
     #[test]
-    fn test_t38_removal_keeps_a_target_that_is_not_the_written_file() {
+    fn test_removal_keeps_a_target_that_is_not_the_written_file() {
         type Change = fn(&Bench, &mut FileProof);
         let cases: [(&str, Change); 8] = [
             ("mode 0664", |b, _| {
@@ -1531,10 +1530,10 @@ mod tests {
         }
     }
 
-    // ---- T41: one rename seen by a watcher of the target folder ----
+    // ---- One rename seen by a watcher of the target folder ----
 
     #[test]
-    fn test_t41_one_moved_to_on_create_one_moved_from_on_remove() {
+    fn test_one_moved_to_on_create_one_moved_from_on_remove() {
         let b = Bench::new();
         let w = b.writer();
         w.create("/etc/hyprnux/droplets/warm-up.lua", BODY, mode("0644"))
@@ -1554,10 +1553,10 @@ mod tests {
         );
     }
 
-    // ---- T42 (part without root): staging in any other state ----
+    // ---- Part without root: staging in any other state ----
 
     #[test]
-    fn test_t42_staging_link_0755_or_file_refused_nothing_written() {
+    fn test_staging_link_0755_or_file_refused_nothing_written() {
         type Setup = fn(&Bench);
         let cases: [(&str, Setup); 3] = [
             ("link to a 0700 folder", |b| {
@@ -1584,9 +1583,9 @@ mod tests {
     }
 
     /// The bench root is the first folder checked: a policy for another
-    /// uid is refused there, before the staging folder (review R6).
+    /// uid is refused there, before the staging folder.
     #[test]
-    fn test_t42_root_of_other_owner_refused_nothing_written() {
+    fn test_root_of_other_owner_refused_nothing_written() {
         let b = Bench::new();
         let before = b.tree();
         let other = b.uid.wrapping_add(1);
@@ -1603,10 +1602,10 @@ mod tests {
 
     /// Staging owned by another uid, every folder on the way the owner's:
     /// only root can give a folder away, so this runs in a root container
-    /// with `--ignored` (review R6).
+    /// with `--ignored`.
     #[test]
     #[ignore = "needs root: run in a root container with --ignored"]
-    fn test_t42_staging_of_other_owner_refused_nothing_written() {
+    fn test_staging_of_other_owner_refused_nothing_written() {
         let b = Bench::new();
         assert_eq!(b.uid, 0, "needs root: only root can give a folder away");
         let staging = b.path(STAGING_DIR);
@@ -1629,10 +1628,10 @@ mod tests {
         refused_by_staging("check_staging", w.check_staging());
     }
 
-    // ---- T43: a failure between fsync and rename ----
+    // ---- A failure between fsync and rename ----
 
     #[test]
-    fn test_t43_failure_before_rename_leaves_target_absent_and_staging_empty() {
+    fn test_failure_before_rename_leaves_target_absent_and_staging_empty() {
         let b = Bench::new();
         let mut w = b.writer();
         w.hooks.fail_before_rename = true;
@@ -1644,10 +1643,10 @@ mod tests {
         assert!(b.staging_names().is_empty());
     }
 
-    // ---- T48: the target folder is checked, never trusted ----
+    // ---- The target folder is checked, never trusted ----
 
     #[test]
-    fn test_t48_target_folder_link_or_writable_by_group_or_others_refused() {
+    fn test_target_folder_link_or_writable_by_group_or_others_refused() {
         type Setup = fn(&Bench);
         let cases: [(&str, Setup); 3] = [
             ("hyprland.d is a link", |b| {
@@ -1677,10 +1676,10 @@ mod tests {
         }
     }
 
-    // ---- W9, T67, Q19: removal by a move into the staging folder ----
+    // ---- Removal by a move into the staging folder ----
 
     #[test]
-    fn test_w9_unchanged_file_removed_then_missing() {
+    fn test_unchanged_file_removed_then_missing() {
         let b = Bench::new();
         let w = b.writer();
         let proof = w.create(TARGET, BODY, mode("0644")).unwrap();
@@ -1691,7 +1690,7 @@ mod tests {
     }
 
     #[test]
-    fn test_t67_file_swapped_between_hash_and_move_is_put_back() {
+    fn test_file_swapped_between_hash_and_move_is_put_back() {
         let b = Bench::new();
         let mut w = b.writer();
         let proof = w.create(TARGET, BODY, mode("0644")).unwrap();
@@ -1712,10 +1711,10 @@ mod tests {
         assert!(b.staging_names().is_empty());
     }
 
-    // ---- W10: a created folder ----
+    // ---- A created folder ----
 
     #[test]
-    fn test_w10_created_folder_removed_when_empty_kept_otherwise() {
+    fn test_created_folder_removed_when_empty_kept_otherwise() {
         let b = Bench::new();
         let w = b.writer();
         let dir = "/etc/libcamera";

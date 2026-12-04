@@ -1,10 +1,10 @@
 //! The plan of an install: one pure function, shared by `install --dry-run`
-//! and the real `install` (Q29, C8). The dry run prints it;
+//! and the real `install`. The dry run prints it;
 //! the real install applies its steps, in its order, and nothing else.
 //!
 //! It reads nothing itself: discovery, hardware, system facts, state and
 //! edition are given. A non-system droplet is listed excluded, never a
-//! step (D8, Q26); a droplet whose checks do not pass is excluded or
+//! step; a droplet whose checks do not pass is excluded or
 //! blocked, never a step.
 
 use crate::core::discovery::{DiscoveredDroplet, Discovery};
@@ -118,7 +118,7 @@ pub struct Plan {
     pub already_applied: Vec<String>,
     /// False when the pacman database could not be read: every package is
     /// then listed as to add, and the real install refuses every droplet
-    /// with packages (Q28, T74).
+    /// with packages.
     pub packages_known: bool,
 }
 
@@ -131,7 +131,7 @@ pub fn plan(
     edition: Edition,
 ) -> Result<Plan, DropletError> {
     let droplets = discovery.to_droplets();
-    // D8 first (Q26): a non-system droplet is listed excluded, never a step.
+    // A non-system droplet is listed excluded, never a step.
     let result = resolver::resolve_discovered(discovery, hardware, Some(system), edition)?;
 
     let mut steps = Vec::new();

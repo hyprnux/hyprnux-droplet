@@ -222,7 +222,7 @@ pub fn cmd_plan(verbose: bool, json: bool, read: &ReadOptions) -> anyhow::Result
     }
     let all_droplets = discovery.to_droplets();
 
-    // D8 first (Q26): a non-system droplet is listed excluded, never selected.
+    // A non-system droplet is listed excluded, never selected.
     let result = resolver::resolve_discovered(&discovery, &hardware, Some(&system), edition)?;
 
     let selected_droplets: Vec<_> = result
@@ -383,7 +383,7 @@ mod tests {
         }
     }
 
-    // T18: `status`, text and JSON, says nothing of DMI or CPU
+    // `status`, text and JSON, says nothing of DMI or CPU
     #[test]
     fn test_status_hides_dmi_and_cpu() {
         use hyprnux_droplet_core::core::hardware::{CpuInfo, DmiInfo};
@@ -461,7 +461,7 @@ mod tests {
             .contains("System:"));
     }
 
-    // T10: list
+    // List
     #[test]
     fn test_list_reads_droplets_dir() {
         let read = camera_options();
@@ -483,7 +483,7 @@ mod tests {
         assert!(list_rows(&discovery, Some(&bare)).is_empty());
     }
 
-    // T10: plan, with the kernel and package checks read under --sysroot
+    // Plan, with the kernel and package checks read under --sysroot
     #[test]
     fn test_plan_reads_droplets_dir() {
         let read = camera_options();
@@ -508,7 +508,7 @@ mod tests {
         assert_eq!(json["blocked"], serde_json::json!([]));
     }
 
-    // T15 (CLI side): a blocked droplet is shown with its remedy
+    // CLI side: a blocked droplet is shown with its remedy
     #[test]
     fn test_plan_shows_blocked_droplet_and_remedy() {
         use hyprnux_droplet_core::core::resolver::BlockedDroplet;
@@ -565,7 +565,7 @@ mod tests {
         assert_eq!(json["boot_image"], "not-needed");
     }
 
-    // T10 and T27: validate finds nothing wrong in the camera droplet folder
+    // Validate finds nothing wrong in the camera droplet folder
     #[test]
     fn test_validate_camera_folder_is_clean() {
         let read = camera_options();
@@ -598,7 +598,7 @@ mod tests {
         result.to_apply.iter().map(|n| n.to_string()).collect()
     }
 
-    // T0: every shipped droplet loads by discovery, without any issue, and
+    // Every shipped droplet loads by discovery, without any issue, and
     // validate finds nothing wrong in the folder.
     #[test]
     fn test_shipped_droplets_all_load() {
@@ -630,7 +630,7 @@ mod tests {
         assert_eq!(loaded, folders);
     }
 
-    // T0: the camera droplet is planned with the CVS bridge node, and not
+    // The camera droplet is planned with the CVS bridge node, and not
     // on the same camera without it (sysfs-ipu6 has no INTC10E0):
     // without the bridge the libcamera route takes its place.
     #[test]
@@ -1139,7 +1139,7 @@ mod tests {
         assert_eq!(source_of(&on, "camera-ipu6"), ("local".to_string(), true));
     }
 
-    // T12: an invalid droplet fails validate; a warning does not
+    // An invalid droplet fails validate; a warning does not
     #[test]
     fn test_validate_report_splits_errors_and_warnings() {
         let discovery = Discovery {

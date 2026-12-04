@@ -1,9 +1,8 @@
-//! Disable and the real undo of the last install (C9; D5, D15, Q4,
-//! Q14; security condition 2).
+//! Disable and the real undo of the last install.
 //!
 //! A disable removes, under the run lock, the patch files, whole files and
 //! folders the state records for one droplet, each only while it is still
-//! what was written (D5); anything else is kept and the droplet stays
+//! what was written; anything else is kept and the droplet stays
 //! recorded `partial` with it, and with its packages. Only once nothing is
 //! kept does it leave the state, and only then are packages removed: those
 //! its install added, and none that another recorded droplet still lists
@@ -95,7 +94,7 @@ fn take_out(
         files,
         dirs,
     };
-    // Reviews R2, S1: a droplet with something left in place stays
+    // A droplet with something left in place stays
     // recorded, with its packages; the error says, for each, what to do.
     let removed = match state.finish_disable(name, left) {
         Ok(removed) => removed,
@@ -128,8 +127,8 @@ fn take_out(
     })
 }
 
-/// The packages a disable removes: only those the install proved it added
-/// (security condition 2), and none that a droplet still in
+/// The packages a disable removes: only those the install proved it added,
+/// and none that a droplet still in
 /// `state` lists, added or not. Listed names are never removed.
 pub fn packages_to_remove(removed: &AppliedDroplet, state: &State) -> Vec<PackageName> {
     removed
@@ -170,12 +169,12 @@ pub struct UndoPlan {
     pub droplets: Vec<DropletName>,
 }
 
-/// The last install command of `state`, as an [`UndoPlan`] (D15, Q14).
+/// The last install command of `state`, as an [`UndoPlan`].
 /// Pure: refused with [`DropletError::NothingToUndo`] when there is no
 /// install left to undo (none recorded, the last run an undo, or every
 /// droplet already gone), with [`DropletError::UndoRefused`] when the last
 /// run was something else (a disable, the resume of a cut run) or an
-/// install recorded before C9 (no command id).
+/// install recorded by an older version (no command id).
 pub fn undo_plan(state: &State) -> Result<UndoPlan, DropletError> {
     let Some(last) = state.history.last() else {
         return Err(DropletError::NothingToUndo);
@@ -385,10 +384,10 @@ mod tests {
         state
     }
 
-    // T79 (now in the core): a disable removes only the packages the
+    // A disable removes only the packages the
     // install added; names listed by a version-1 state never reach pacman.
     #[test]
-    fn test_t79_disable_removes_only_added_packages() {
+    fn test_disable_removes_only_added_packages() {
         let mut applied = applied("cam", &[], &["libcamera-ipa"]);
         let state = State::new();
         assert!(packages_to_remove(&applied, &state).is_empty());
@@ -411,7 +410,7 @@ mod tests {
         }
     }
 
-    // P3: a failed removal records the droplet again, partial, with the
+    // A failed removal records the droplet again, partial, with the
     // packages kept only, so a later disable removes them.
     #[test]
     fn test_failed_removal_records_the_packages_kept() {
@@ -457,10 +456,10 @@ mod tests {
         assert_eq!(kept.packages_added, vec![pkg("t-cam")]);
     }
 
-    // T35: undo with nothing to undo → a clear error, never a success,
+    // Undo with nothing to undo → a clear error, never a success,
     // never « Reverted »; nothing written.
     #[test]
-    fn test_t35_nothing_to_undo() {
+    fn test_nothing_to_undo() {
         let root = Root::new();
         let w = root.writer();
         let lock = w.lock().unwrap();
@@ -489,10 +488,10 @@ mod tests {
         ));
     }
 
-    // T60 (i): undo after a disable, a resume or an install from before C9
+    // Undo after a disable, a resume or an install recorded without a command id
     // → refused, with why; nothing written.
     #[test]
-    fn test_t60_undo_of_a_disable_refused() {
+    fn test_undo_of_a_disable_refused() {
         let root = Root::new();
         let w = root.writer();
         let lock = w.lock().unwrap();
@@ -525,7 +524,7 @@ mod tests {
         assert!(error.contains("disable its droplets by name"), "{error}");
     }
 
-    // D15: undo reverts the whole last command, last applied first,
+    // Undo reverts the whole last command, last applied first,
     // rolled-back leftovers included, and nothing of an earlier install.
     #[test]
     fn test_undo_reverts_the_last_command_last_first() {
@@ -564,7 +563,7 @@ mod tests {
         assert_eq!(last.droplets, ["c", "b", "a"]);
     }
 
-    // T60 (ii) at the package step, D5: a droplet whose packages cannot be
+    // At the package step: a droplet whose packages cannot be
     // removed stays partial, the next one is still undone, the undo fails
     // and a second undo finishes once pacman succeeds.
     #[test]

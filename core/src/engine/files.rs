@@ -1,13 +1,13 @@
-//! `files:` (plan W3, W4, W9, W10; D3 to D6, Q3, Q4, Q7). A droplet owns
+//! `files:`. A droplet owns
 //! whole files under a closed allow-list: each one is created only, never
 //! over an existing file, in its mode, through [`Writer`]. The folders it
-//! needs are created only from the closed list of D6, `0755`, and only
+//! needs are created only from the closed list of folders, `0755`, and only
 //! those this droplet created are recorded. Removal deletes a file only
 //! while it is still exactly what was written, and a folder only while it
 //! is empty; anything else is kept and the outcome is partial.
 //!
 //! The content is a buffer of bytes, never a path: the payload reader
-//! (C8a) gives it.
+//! gives it.
 
 use std::path::Path;
 
@@ -19,7 +19,7 @@ use crate::engine::atomic_write::{
 use crate::engine::state::{AppliedDir, AppliedFile, Kept};
 use crate::error::DropletError;
 
-/// Largest `files:` content, in bytes (D20, the payload bound of Q27).
+/// Largest `files:` content, in bytes (the payload bound).
 pub const MAX_FILE_BYTES: usize = 64 * 1024;
 
 /// What placing one `files:` entry created: the file and the folders.
@@ -38,13 +38,13 @@ pub struct FilesRevert {
     /// Deepest first.
     pub dirs: Vec<(String, DirRemoval)>,
     /// Paths whose removal failed, with the error: kept, and the removal
-    /// went on with the next path (review R5).
+    /// went on with the next path.
     pub failed: Vec<(String, String)>,
 }
 
 impl FilesRevert {
     /// True when something was kept (a changed file, a folder with other
-    /// entries, a failed removal): the droplet is then partial (D5, W10).
+    /// entries, a failed removal): the droplet is then partial.
     pub fn partial(&self) -> bool {
         !self.failed.is_empty()
             || self
@@ -58,10 +58,10 @@ impl FilesRevert {
     }
 }
 
-/// Creates `spec.target` holding `content`, in `spec.mode` (W3). The
+/// Creates `spec.target` holding `content`, in `spec.mode`. The
 /// staging folder and every folder on the way are checked before anything
-/// is created; missing folders of D6 are created (W4). A target already
-/// there is refused (D4). If the file cannot be created, the folders this
+/// is created; missing folders of the closed list are created. A target already
+/// there is refused. If the file cannot be created, the folders this
 /// call created are removed again.
 pub fn apply_file(
     writer: &Writer,
@@ -72,7 +72,7 @@ pub fn apply_file(
 }
 
 /// [`apply_file`], telling `intent` each folder before it is created and
-/// the staged file before its rename (the journal of a run, C6).
+/// the staged file before its rename (the journal of a run).
 pub fn apply_file_with(
     writer: &Writer,
     spec: &FileSpec,
@@ -95,7 +95,7 @@ pub fn apply_file_with(
         }),
         Err(e) => {
             // A folder that cannot be removed stays, empty, `0755` and
-            // owned: harmless (W4). The first error is the one returned.
+            // owned: harmless. The first error is the one returned.
             for dir in created.iter().rev() {
                 let _ = writer.remove_dir(dir.as_str());
             }
@@ -119,13 +119,13 @@ fn place(
     writer.create_with(spec.target.as_str(), content, spec.mode, intent)
 }
 
-/// Removes the recorded `files` (W9), then the recorded `dirs`, deepest
-/// first (W10). Every recorded path is checked again against the
-/// allow-list (D3) or D6 before anything is touched: one outside them
+/// Removes the recorded `files`, then the recorded `dirs`, deepest
+/// first. Every recorded path is checked again against the
+/// allow-list or the closed list of folders before anything is touched: one outside them
 /// refuses the whole removal. A file is removed only while it matches its
 /// proof, a folder only while it is empty; anything else is kept and noted.
 /// A removal that fails is noted with its error, and the next path is
-/// still tried (review R5).
+/// still tried.
 pub fn revert_files(
     writer: &Writer,
     files: &[AppliedFile],
@@ -171,11 +171,11 @@ pub fn revert_files(
     Ok(report)
 }
 
-/// The disable of recorded `files` and `dirs` (C9): each removed by
-/// [`revert_files`], a file only while it is still exactly the one written
-/// (D5), a folder only while it is empty. Returns the records left in
+/// The disable of recorded `files` and `dirs`: each removed by
+/// [`revert_files`], a file only while it is still exactly the one written,
+/// a folder only while it is empty. Returns the records left in
 /// place, each with why and what to do; one removed or gone leaves its
-/// record. A recorded path outside the allow-list (D3) or D6 refuses the
+/// record. A recorded path outside the allow-list or the closed list of folders refuses the
 /// whole removal before anything is touched: every record is then kept.
 pub fn revert_recorded(
     writer: &Writer,
@@ -314,8 +314,8 @@ mod tests {
                 fs::create_dir(root.join(dir)).unwrap();
                 fs::set_permissions(root.join(dir), Permissions::from_mode(0o755)).unwrap();
             }
-            // The engine's staging folder, as W1 leaves it after a first
-            // run: it is never removed, so the trees compare without it
+            // The engine's staging folder, as a first
+            // run leaves it: it is never removed, so the trees compare without it
             // changing.
             let staging = root.join(STAGING_DIR.trim_start_matches('/'));
             fs::create_dir(&staging).unwrap();
@@ -405,10 +405,10 @@ mod tests {
         }
     }
 
-    // T22 (load part, Q7): a relative target, `..`, a target outside the
+    // A relative target, `..`, a target outside the
     // allow-list or a sub-folder `.`, `..`, empty or two deep never loads.
     #[test]
-    fn test_t22_bad_targets_never_load() {
+    fn test_bad_targets_never_load() {
         for target in [
             "etc/libcamera/ipa/x.yaml",
             "/etc/libcamera/ipa/../x.yaml",
@@ -428,10 +428,10 @@ mod tests {
         }
     }
 
-    // T19 (files:): created in its mode, sha256 recorded, and nothing in
+    // `files:` entry created in its mode, sha256 recorded, and nothing in
     // the target folder until the one rename.
     #[test]
-    fn test_t19_file_created_in_its_mode_hashed_nothing_in_target_folder_before_rename() {
+    fn test_file_created_in_its_mode_hashed_nothing_in_target_folder_before_rename() {
         let b = Bench::new();
         let mut w = b.writer();
         let seen = Rc::new(RefCell::new(None));
@@ -464,11 +464,11 @@ mod tests {
         }
     }
 
-    // T20 (D4 variant, Q3): a target already there, of any kind, is
+    // A target already there, of any kind, is
     // refused and the tree stays identical; no backup exists any more, so
     // two targets with one base name never share anything.
     #[test]
-    fn test_t20_existing_target_refused_tree_identical() {
+    fn test_existing_target_refused_tree_identical() {
         type Setup = fn(&Bench);
         let cases: [(&str, Setup); 4] = [
             ("other content", |b| {
@@ -508,10 +508,10 @@ mod tests {
         assert_eq!(first.file.proof().unwrap().sha256, sha(b"a: 1\n"));
     }
 
-    // T21 (Q4, D5): a file changed after it was placed is kept, never
+    // A file changed after it was placed is kept, never
     // rewritten, and the outcome is partial.
     #[test]
-    fn test_t21_changed_file_kept_and_partial() {
+    fn test_changed_file_kept_and_partial() {
         type Change = fn(&Bench);
         let cases: [(&str, Change); 3] = [
             ("content", |b| {
@@ -550,11 +550,11 @@ mod tests {
         assert_eq!(b.tree(), before, "no proof: tree changed");
     }
 
-    // T22 (placing part): a folder on the way that is a link, a file,
+    // Placing part: a folder on the way that is a link, a file,
     // writable by group or others, or a staging folder in any other state,
     // is refused before anything is written or created.
     #[test]
-    fn test_t22_unsafe_folder_on_the_way_refused_before_any_write() {
+    fn test_unsafe_folder_on_the_way_refused_before_any_write() {
         type Setup = fn(&Bench);
         let cases: [(&str, &str, Setup); 7] = [
             ("libcamera is a link", SIMPLE, |b| {
@@ -596,10 +596,10 @@ mod tests {
         }
     }
 
-    // T22 (state part): a recorded target or folder outside the allow-list
-    // or D6 is refused before anything is removed, the valid ones too.
+    // State part: a recorded target or folder outside the allow-lists
+    // is refused before anything is removed, the valid ones too.
     #[test]
-    fn test_t22_recorded_paths_checked_before_any_removal() {
+    fn test_recorded_paths_checked_before_any_removal() {
         let b = Bench::new();
         let w = b.writer();
         let placed = apply_file(&w, &spec(SIMPLE, "0644"), BODY).unwrap();
@@ -641,10 +641,10 @@ mod tests {
         }
     }
 
-    // T30 (W4, W10, D6): missing folders of D6 are created 0755, recorded
+    // Missing folders of the closed list are created 0755, recorded
     // outermost first, and removed with the file, deepest first.
     #[test]
-    fn test_t30_missing_folders_created_0755_recorded_then_removed() {
+    fn test_missing_folders_created_0755_recorded_then_removed() {
         let b = Bench::new();
         let w = b.writer();
         let empty = b.tree();
@@ -677,10 +677,10 @@ mod tests {
         assert_eq!(b.tree(), empty);
     }
 
-    // T30: a foreign file in a created folder keeps it and every folder
+    // A foreign file in a created folder keeps it and every folder
     // above it; each is noted and the outcome is partial.
     #[test]
-    fn test_t30_foreign_file_keeps_its_folder_noted() {
+    fn test_foreign_file_keeps_its_folder_noted() {
         let b = Bench::new();
         let w = b.writer();
         let placed = apply_file(&w, &spec(SIMPLE, "0644"), BODY).unwrap();
@@ -699,10 +699,10 @@ mod tests {
         assert_eq!(b.names("/etc/libcamera/ipa/simple"), vec!["foreign.yaml"]);
     }
 
-    // W4: a folder already there is used as it is, never recorded and
+    // A folder already there is used as it is, never recorded and
     // never re-moded; only the missing ones belong to the droplet.
     #[test]
-    fn test_w4_existing_folders_used_as_they_are_never_recorded() {
+    fn test_existing_folders_used_as_they_are_never_recorded() {
         let b = Bench::with_dirs(&["etc/libcamera"]);
         b.mkdir("/etc/libcamera/ipa", 0o700);
         let placed = apply_file(&b.writer(), &spec(SIMPLE, "0644"), BODY).unwrap();
@@ -711,10 +711,10 @@ mod tests {
         assert_eq!(mode_of(&b.path("/etc/libcamera/ipa")), 0o700);
     }
 
-    // W4 then a failure before the rename: the folders this call created
+    // Folders created, then a failure before the rename: the folders this call created
     // are removed again, the tree is as before.
     #[test]
-    fn test_w4_failure_after_the_folders_removes_them() {
+    fn test_failure_after_the_folders_removes_them() {
         let b = Bench::new();
         let before = b.tree();
         let mut w = b.writer();
@@ -727,9 +727,9 @@ mod tests {
         assert_eq!(b.tree(), before);
     }
 
-    // D20: a content over 64 KiB is refused before anything is written.
+    // A content over 64 KiB is refused before anything is written.
     #[test]
-    fn test_d20_content_over_64_kib_refused() {
+    fn test_content_over_64_kib_refused() {
         let b = Bench::new();
         let before = b.tree();
         let big = vec![b'x'; MAX_FILE_BYTES + 1];
@@ -760,7 +760,7 @@ mod tests {
         let files = [placed.file.clone()];
         assert!(!revert_files(&w, &files, &placed.dirs).unwrap().partial());
         let before = b.tree();
-        // C6: with its folders gone, the file is gone too: missing, never
+        // With its folders gone, the file is gone too: missing, never
         // a failure (a resume after a cut finds it so).
         let report = revert_files(&w, &files, &placed.dirs).unwrap();
         assert!(!report.partial(), "folder gone: {report:?}");
@@ -772,10 +772,10 @@ mod tests {
         assert_eq!(b.tree(), before);
     }
 
-    // Review R5: a removal that fails is noted with its error, and the
+    // A removal that fails is noted with its error, and the
     // next path is still removed.
     #[test]
-    fn test_r5_failed_removal_noted_next_path_still_removed() {
+    fn test_failed_removal_noted_next_path_still_removed() {
         let b = Bench::new();
         let w = b.writer();
         let first = apply_file(&w, &spec(WP, "0644"), BODY).unwrap();

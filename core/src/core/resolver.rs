@@ -50,15 +50,15 @@ pub enum ExclusionReason {
     /// read no system facts: it is never applied unchecked.
     SystemNotChecked,
     /// The droplet comes from a non-system source (`source`: the
-    /// repository name, or `local`): it is listed, never applied (D8). It
+    /// repository name, or `local`): it is listed, never applied. It
     /// is left out before the resolution, so it satisfies no `requires`
-    /// and excludes no system droplet (Q26).
+    /// and excludes no system droplet.
     NonSystemSource {
         source: String,
     },
 }
 
-/// Resolution of what discovery found, with the D8 filter first (Q26):
+/// Resolution of what discovery found, with the system-source filter first:
 /// only the droplets of the system source are resolved. A droplet of a
 /// git cache, or of a `--droplets-dir` folder read with the system source,
 /// matching the hardware and the edition, is listed in `excluded` with
@@ -366,11 +366,11 @@ mod tests {
         }
     }
 
-    // T75 (i): the order of `to_apply` is the order the droplets were
+    // The order of `to_apply` is the order the droplets were
     // given, dependencies first; never a hash order, so two runs on the
     // same facts list the same steps in the same order.
     #[test]
-    fn test_t75_order_is_stable() {
+    fn test_order_is_stable() {
         let hw = mock_hardware();
         let names: Vec<String> = (0..12).map(|i| format!("d{i:02}")).collect();
         let mut droplets: Vec<Droplet> = names.iter().map(|n| create_droplet(n, "10de")).collect();
@@ -451,11 +451,11 @@ mod tests {
             .collect()
     }
 
-    // D8, Q26: a `--droplets-dir` folder read as the only source is a
+    // A `--droplets-dir` folder read as the only source is a
     // preview and is resolved; read with the system source, it is left
     // out like a git cache. A non-matching droplet is not listed.
     #[test]
-    fn test_d8_filter_before_resolution() {
+    fn test_non_system_filter_before_resolution() {
         let hw = mock_hardware();
         let alone = Discovery {
             droplets: vec![found("local", DropletSource::Dir)],

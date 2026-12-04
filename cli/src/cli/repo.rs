@@ -52,7 +52,7 @@ pub fn cmd_list(json: bool) -> anyhow::Result<()> {
 }
 
 /// Name, URL (`https://` only) and channel are checked before
-/// `repos.yaml` is read (Q18).
+/// `repos.yaml` is read.
 pub fn cmd_add(name: &str, url: &str, channel: &str, dry_run: bool) -> anyhow::Result<()> {
     let repo_name = RepoName::new(name.to_string())?;
     let repo = Repository::new(repo_name, url, Some(channel.to_string()), None)?;
@@ -277,10 +277,10 @@ mod tests {
         assert!(local_add_at(&config, &scratch.join("link"), false, false, false).is_err());
     }
 
-    // T84 at `repo add`: a URL other than https://, a channel or a name
+    // At `repo add`: a URL other than https://, a channel or a name
     // git could read as an option is refused before `repos.yaml` is read.
     #[test]
-    fn test_t84_repo_add_refuses_before_reading_the_config() {
+    fn test_repo_add_refuses_before_reading_the_config() {
         let url = "https://example.invalid/d.git";
         for (name, url, channel, said) in [
             ("x", "http://example.invalid/d.git", "main", "https://"),

@@ -205,7 +205,7 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    // T17: `install --dry-run` needs no root; a real `install` does.
+    // `install --dry-run` needs no root; a real `install` does.
     #[test]
     fn test_install_dry_run_needs_no_root() {
         let install = Commands::Install {

@@ -676,8 +676,8 @@ async fn load_data() -> Result<AppData, String> {
     notices.extend(found.issues.iter().map(|issue| issue.to_string()));
     let available_droplets = DropletInfo::rows(&found, &state, &hardware);
 
-    // Never a default edition (T76): unreadable, nothing is resolved. The
-    // plan of `hyprnux-droplet plan`: system facts, D8 first.
+    // Never a default edition: unreadable, nothing is resolved. The
+    // plan of `hyprnux-droplet plan`: system facts, non-system droplets excluded.
     let system = SystemFacts::read(root);
     let resolved_names = Edition::for_reading(root, &trust)
         .ok()

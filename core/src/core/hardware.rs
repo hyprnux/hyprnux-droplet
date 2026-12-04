@@ -388,7 +388,6 @@ mod acpi_tests {
         assert!(hw.acpi_devices.is_empty());
     }
 
-    // T7
     #[test]
     fn test_acpi_bad_nodes_are_skipped() {
         let tmp = TempDir::new().unwrap();

@@ -24,7 +24,7 @@ use hyprnux_droplet_core::repo::git;
 use hyprnux_droplet_core::DropletError;
 
 /// For a run that writes: takes the run lock at `/`, then reads the
-/// state, then resumes the run a cut left, if any (D12, D14). Without
+/// state, then resumes the run a cut left, if any. Without
 /// writes (`--dry-run`): the state only. The lock is held until the
 /// returned value is dropped.
 fn lock_and_resume(writer: &Writer, writes: bool) -> anyhow::Result<(Option<RunLock>, State)> {
@@ -43,7 +43,7 @@ fn lock_and_resume(writer: &Writer, writes: bool) -> anyhow::Result<(Option<RunL
     Ok((Some(lock), state))
 }
 
-/// The real install (C8, Q28, Q29): the lock, then everything read at `/`
+/// The real install: the lock, then everything read at `/`
 /// in this run (state, edition, hardware, system facts, the system source),
 /// then the plan `install --dry-run` prints, then its steps applied by the
 /// core, each journaled. No flag moves a read: no sysroot, no droplets dir.
@@ -51,14 +51,14 @@ fn lock_and_resume(writer: &Writer, writes: bool) -> anyhow::Result<(Option<RunL
 /// any write when it has none or a droplet it requires is not applied.
 pub fn cmd_install(only: Option<&DropletName>) -> anyhow::Result<()> {
     let writer = Writer::system();
-    // The lock first, then the state and everything else (D12, Q28).
+    // The lock first, then the state and everything else.
     let (lock, mut state) = lock_and_resume(&writer, true)?;
     let lock = lock.ok_or_else(|| anyhow::anyhow!("the run lock was not taken"))?;
     let edition = Edition::for_real_install()?;
     let hardware = Hardware::detect()?;
     let system = SystemFacts::read(Path::new("/"));
     // `local_apply` believed only from a repos.yaml root owns,
-    // checked from `/`; unset, the system source alone (D8).
+    // checked from `/`; unset, the system source alone.
     let (local, warning) = RepoConfig::for_real_install();
     if let Some(warning) = warning {
         eprintln!("{} {}", "!".yellow(), warning);
@@ -226,7 +226,7 @@ pub fn cmd_enable(name: &str, dry_run: bool) -> anyhow::Result<()> {
 pub fn cmd_disable(name: &str, dry_run: bool) -> anyhow::Result<()> {
     let writer = Writer::system();
     let droplet_name = DropletName::new(name.to_string())?;
-    // The lock first, then the state (D12).
+    // The lock first, then the state.
     let (lock, mut state) = lock_and_resume(&writer, !dry_run)?;
 
     if !state.is_applied(&droplet_name) {
@@ -247,7 +247,7 @@ pub fn cmd_disable(name: &str, dry_run: bool) -> anyhow::Result<()> {
 
     let lock = lock.ok_or_else(|| anyhow::anyhow!("the run lock was not taken"))?;
     // The core removes each file with its proof, keeps what changed, and
-    // removes only the packages the install added (security condition 2).
+    // removes only the packages the install added.
     let done = disable_droplet(&writer, &lock, &mut state, &droplet_name, &Pacman::system())?;
     if !done.packages_removed.is_empty() {
         println!(
@@ -268,7 +268,7 @@ pub fn cmd_disable(name: &str, dry_run: bool) -> anyhow::Result<()> {
 }
 
 /// Reads the installed packages from the pacman local database, never by
-/// starting pacman (Q24).
+/// starting pacman.
 pub fn cmd_cleanup(dry_run: bool) -> anyhow::Result<()> {
     let state = State::load()?;
 
@@ -335,14 +335,14 @@ pub fn cmd_upgrade(dry_run: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The real undo (C9, D15): the lock, then the state, then the droplets
+/// The real undo: the lock, then the state, then the droplets
 /// the last `install` recorded, disabled by the core last applied first,
-/// with the rule of D5. Nothing to undo, or a last run that is not an
+/// keeping what changed since it was written. Nothing to undo, or a last run that is not an
 /// install, is an error (code ≠ 0), nothing written. `--dry-run` lists the
 /// droplets and writes nothing.
 pub fn cmd_undo(dry_run: bool) -> anyhow::Result<()> {
     let writer = Writer::system();
-    // The lock first, then the state (D12).
+    // The lock first, then the state.
     let (lock, mut state) = lock_and_resume(&writer, !dry_run)?;
     let plan = undo_plan(&state)?;
     println!(
@@ -412,7 +412,7 @@ mod tests {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::symlink;
 
-    /// The bounded payload reader of the patcher (reviews R1, S3): no link
+    /// The bounded payload reader of the patcher: no link
     /// followed at any part of `file`, a regular file only, at most 64 KiB.
     fn patch_payload(droplet_dir: &Path, file: &RelPath) -> anyhow::Result<Vec<u8>> {
         Ok(patcher::read_payload(droplet_dir, file)?)
@@ -427,12 +427,12 @@ mod tests {
         rest[..rest.find("\n}\n").unwrap()].to_string()
     }
 
-    // T64: the real install reads at `/` only: no read flag, no variable
+    // The real install reads at `/` only: no read flag, no variable
     // but the edition's own check, the system source (plus the local
     // folders root allowed in repos.yaml), pacman by its fixed
     // path, the system writer.
     #[test]
-    fn test_t64_real_install_reads_at_root_only() {
+    fn test_real_install_reads_at_root_only() {
         let code = body("cmd_install");
         for absent in [
             "ReadOptions",
@@ -614,10 +614,10 @@ mod tests {
         assert!(text.contains("3 applied, 0 failed, 1 not tried"), "{text}");
     }
 
-    // T74 (ii), Q28: the lock first, then the edition and the facts, then
+    // The lock first, then the edition and the facts, then
     // the discovery, then the plan, then the install.
     #[test]
-    fn test_t74_lock_then_facts_then_discovery_then_plan() {
+    fn test_lock_then_facts_then_discovery_then_plan() {
         let code = body("cmd_install");
         let at = |marker: &str| {
             code.find(marker)
@@ -648,7 +648,7 @@ mod tests {
         }
     }
 
-    // D12, H1: the real install, disable and undo take the run lock before
+    // The real install, disable and undo take the run lock before
     // they read the state; check-compat never takes it.
     #[test]
     fn test_lock_taken_by_writing_runs_never_by_check_compat() {
@@ -660,12 +660,12 @@ mod tests {
         assert!(!body("cmd_check_compat").contains("lock"));
     }
 
-    // C9 (T34, T35, T60 run in the core, on a test root): disable and undo
+    // Tested in the core, on a test root: disable and undo
     // go through the core with the system writer and pacman by its fixed
     // path; undo plans before it writes, and `--dry-run` returns before
     // the core writes. No text claims a revert the core did not do.
     #[test]
-    fn test_c9_disable_and_undo_run_the_core() {
+    fn test_disable_and_undo_run_the_core() {
         let disable = body("cmd_disable");
         for present in ["Writer::system()", "disable_droplet(", "Pacman::system()"] {
             assert!(
@@ -694,10 +694,10 @@ mod tests {
         }
     }
 
-    // T71 (iii), Q24: cleanup reads the pacman database and starts no
+    // Cleanup reads the pacman database and starts no
     // program; no command of the CLI starts pacman by itself.
     #[test]
-    fn test_t71_cleanup_starts_no_pacman() {
+    fn test_cleanup_starts_no_pacman() {
         let source = include_str!("actions.rs");
         let code = source.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
         let start = code.find("pub fn cmd_cleanup(").unwrap();
@@ -735,28 +735,28 @@ mod tests {
         }
     }
 
-    // Review R1: a payload that is a link to a file only root may read is
+    // A payload that is a link to a file only root may read is
     // never followed, so its bytes never reach a 0644 patch file.
     #[test]
-    fn test_r1_payload_link_to_file_refused() {
+    fn test_payload_link_to_file_refused() {
         let dir = droplet_dir("link-file");
         fs::write(dir.join("secret"), b"root only\n").unwrap();
         symlink(dir.join("secret"), dir.join("patches/p.lua")).unwrap();
         assert_refused(patch_payload(&dir, &patch_file()), "symbolic link");
     }
 
-    // Review R1: a link to a device is refused before the device is opened
+    // A link to a device is refused before the device is opened
     // (/dev/null here; /dev/zero would make the old code read forever).
     #[test]
-    fn test_r1_payload_link_to_device_refused() {
+    fn test_payload_link_to_device_refused() {
         let dir = droplet_dir("link-device");
         symlink("/dev/null", dir.join("patches/p.lua")).unwrap();
         assert_refused(patch_payload(&dir, &patch_file()), "symbolic link");
     }
 
-    // Review R1: a payload over 64 KiB is refused, not read whole.
+    // A payload over 64 KiB is refused, not read whole.
     #[test]
-    fn test_r1_payload_over_bound_refused() {
+    fn test_payload_over_bound_refused() {
         let dir = droplet_dir("over");
         fs::write(dir.join("patches/p.lua"), vec![b'x'; PAYLOAD_MAX + 1]).unwrap();
         assert_refused(
@@ -765,9 +765,9 @@ mod tests {
         );
     }
 
-    // Review R1: anything but a regular file is refused (a folder here).
+    // Anything but a regular file is refused (a folder here).
     #[test]
-    fn test_r1_payload_folder_refused() {
+    fn test_payload_folder_refused() {
         let dir = droplet_dir("folder");
         fs::create_dir(dir.join("patches/p.lua")).unwrap();
         assert_refused(patch_payload(&dir, &patch_file()), "not a regular file");
@@ -775,14 +775,14 @@ mod tests {
 
     // A regular file of exactly 64 KiB is read whole.
     #[test]
-    fn test_r1_payload_regular_file_at_bound_read() {
+    fn test_payload_regular_file_at_bound_read() {
         let dir = droplet_dir("at-bound");
         let content = vec![b'y'; PAYLOAD_MAX];
         fs::write(dir.join("patches/p.lua"), &content).unwrap();
         assert_eq!(patch_payload(&dir, &patch_file()).unwrap(), content);
     }
 
-    // ---- review S3: a link on the way, a special file at the end ----
+    // ---- A link on the way, a special file at the end ----
     //
     // No real device: a FIFO stands for one. The tests never open it; the
     // reader under test opens it non-blocking at worst, so nothing waits.
@@ -846,11 +846,11 @@ mod tests {
         (dir, outside)
     }
 
-    // Review S3: the shape of `d -> /dev`, `file: d/watchdog`. The folder
+    // The shape of `d -> /dev`, `file: d/watchdog`. The folder
     // link is refused, and the special file behind it is never opened.
     #[test]
-    fn test_s3_payload_fifo_behind_folder_link_never_opened() {
-        let (dir, outside) = droplet_dir_linked_out("s3-fifo-out");
+    fn test_payload_fifo_behind_folder_link_never_opened() {
+        let (dir, outside) = droplet_dir_linked_out("fifo-out");
         make_fifo(&outside.join("p.lua"));
         let watch = watch_opens(&outside.join("p.lua"));
         let result = patch_payload(&dir, &patch_file());
@@ -862,20 +862,20 @@ mod tests {
         assert_refused(result, "symbolic link");
     }
 
-    // Review S3: a regular file behind a folder link is refused too; its
+    // A regular file behind a folder link is refused too; its
     // bytes are never read.
     #[test]
-    fn test_s3_payload_file_behind_folder_link_refused() {
-        let (dir, outside) = droplet_dir_linked_out("s3-file-out");
+    fn test_payload_file_behind_folder_link_refused() {
+        let (dir, outside) = droplet_dir_linked_out("file-out");
         fs::write(outside.join("p.lua"), b"root only\n").unwrap();
         assert_refused(patch_payload(&dir, &patch_file()), "symbolic link");
     }
 
-    // Review S3: a link at any part is refused, even one that stays in the
+    // A link at any part is refused, even one that stays in the
     // droplet's tree.
     #[test]
-    fn test_s3_payload_link_deeper_in_the_path_refused() {
-        let dir = droplet_dir("s3-deep-link");
+    fn test_payload_link_deeper_in_the_path_refused() {
+        let dir = droplet_dir("deep-link");
         fs::create_dir(dir.join("real")).unwrap();
         fs::write(dir.join("real/p.lua"), b"x = 1\n").unwrap();
         symlink("../real", dir.join("patches/sub")).unwrap();
@@ -883,11 +883,11 @@ mod tests {
         assert_refused(patch_payload(&dir, &file), "symbolic link");
     }
 
-    // Review S3: a special file in the droplet's own folder is refused
+    // A special file in the droplet's own folder is refused
     // before any open that could reach a driver.
     #[test]
-    fn test_s3_payload_fifo_in_the_folder_refused_never_opened() {
-        let dir = droplet_dir("s3-fifo");
+    fn test_payload_fifo_in_the_folder_refused_never_opened() {
+        let dir = droplet_dir("fifo");
         make_fifo(&dir.join("patches/p.lua"));
         let watch = watch_opens(&dir.join("patches/p.lua"));
         let result = patch_payload(&dir, &patch_file());
@@ -897,8 +897,8 @@ mod tests {
 
     // A payload in real sub-folders is read whole.
     #[test]
-    fn test_s3_payload_in_real_subfolders_read() {
-        let dir = droplet_dir("s3-sub");
+    fn test_payload_in_real_subfolders_read() {
+        let dir = droplet_dir("sub");
         fs::create_dir(dir.join("patches/sub")).unwrap();
         fs::write(dir.join("patches/sub/p.lua"), b"x = 1\n").unwrap();
         let file = RelPath::new("patches/sub/p.lua".to_string()).unwrap();
@@ -906,12 +906,12 @@ mod tests {
     }
 
     // The droplet folder itself is opened as given: how it is reached is
-    // the walk's choice (C8), not the payload's.
+    // the walk's choice, not the payload's.
     #[test]
-    fn test_s3_droplet_folder_reached_by_a_link_still_read() {
-        let dir = droplet_dir("s3-base");
+    fn test_droplet_folder_reached_by_a_link_still_read() {
+        let dir = droplet_dir("base");
         fs::write(dir.join("patches/p.lua"), b"x = 1\n").unwrap();
-        let other = scratch("cli-payload-s3-base-link-");
+        let other = scratch("cli-payload-base-link-");
         symlink(&*dir, other.join("cam")).unwrap();
         assert_eq!(
             patch_payload(&other.join("cam"), &patch_file()).unwrap(),

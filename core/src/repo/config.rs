@@ -106,7 +106,7 @@ pub struct Repository {
 
 impl Repository {
     /// A checked entry: `url` is `https://` only, and `branch` and `tag`
-    /// never start with `-` (Q18).
+    /// never start with `-`.
     pub fn new(
         name: RepoName,
         url: &str,
