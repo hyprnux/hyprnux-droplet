@@ -1,0 +1,9 @@
+# Invalid: droplets never run scripts.
+name: scripts
+version: 1
+description: "test"
+selectors:
+  - type: pci
+    vendor: "8086"
+scripts:
+  post_apply: scripts/post-apply.sh

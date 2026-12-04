@@ -1,0 +1,46 @@
+[workspace]
+resolver = "2"
+members = [
+    "core",
+    "cli",
+    "gui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Hyprnux Team"]
+
+[workspace.dependencies]
+# Shared dependencies
+anyhow = "1.0"
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_yaml = "0.9"
+serde_json = "1.0"
+walkdir = "2.5"
+tempfile = "3.15"
+glob = "0.3"
+regex = "1.10"
+sha2 = "0.10"
+hex = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
+libc = "0.2"
+
+# CLI-specific
+clap = { version = "4.5", features = ["derive", "cargo", "env"] }
+colored = "2.1"
+
+# GUI-specific
+iced = { version = "0.14", features = ["tokio", "advanced", "canvas", "wayland"] }
+
+# Keep in sync with hyprnux-ui's own `[patch.crates-io]` (see that
+# workspace's Cargo.toml and `hyprnux-ui/vendor/iced_wgpu-0.14.0/PATCH.md`
+# in the toolkit repository): a
+# `[patch.crates-io]` only applies to the workspace root it's declared in,
+# and `gui` (this workspace's iced consumer) depends on `hyprnux-ui`
+# without being a member of its workspace, so this workspace needs its own
+# copy of the block to actually build `gui` against the patched renderer.
+[patch.crates-io]
+iced_wgpu = { git = "https://github.com/hyprnux/hyprnux-toolkit", tag = "v1.0.0" }

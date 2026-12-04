@@ -1,0 +1,32 @@
+# Face authentication with the built-in HM1092 infrared camera on an Intel
+# IPU6: Gaze (hyprnux-gaze) and its settings for this camera
+# (hyprnux-gaze-profile-ipu6-hm1092). gazed stays disabled: the package's
+# preset keeps the unit off, and this droplet runs nothing. Turning face
+# authentication on stays the user's choice (README.md).
+# Kept apart from camera-hm1092-ir: the infrared driver must not depend on
+# hyprnux-gaze being installable (its opencv bound follows the build), and
+# turning the face off must keep the driver.
+# Same selectors as camera-hm1092-ir, which this droplet requires: the
+# resolver refuses the plan without it and orders it first.
+# - PCI 8086:7d19, the Intel IPU6 the driver was measured with;
+# - ACPI HIMX1092, the sensor (hm1092 binds acpi*:HIMX1092:*).
+# conditions.kernel.min 7.3, the same as camera-hm1092-ir: on an older
+# kernel both are left out together. Without it, this droplet would match
+# alone and its `requires` would refuse the whole plan.
+name: face-ipu6-hm1092
+version: 1
+description: "Face authentication with the built-in HM1092 infrared camera on IPU6: Gaze and its camera profile, gazed left disabled, on top of camera-hm1092-ir"
+selectors:
+  - type: pci
+    vendor: "8086"
+    device: "7d19"
+  - type: acpi
+    hid: HIMX1092
+requires: [camera-hm1092-ir]
+conditions:
+  kernel:
+    min: "7.3"
+packages:
+  install:
+    - hyprnux-gaze
+    - hyprnux-gaze-profile-ipu6-hm1092

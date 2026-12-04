@@ -1,0 +1,12 @@
+# Test fixture (T71 (ii)): a version-1 state file whose package name is
+# a pacman option. It must never load, so no command passes it to pacman.
+version: 1
+last_updated: "2026-01-01T00:00:00Z"
+applied_droplets:
+  - name: intel-ipu6-camera
+    version: 1
+    applied_at: "2026-01-01T00:00:00Z"
+    patches: []
+    packages: ["--cascade"]
+    repo: official
+history: []

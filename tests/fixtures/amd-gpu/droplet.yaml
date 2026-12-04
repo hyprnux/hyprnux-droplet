@@ -1,0 +1,22 @@
+name: amd-gpu
+version: 1
+description: "AMD GPU support with open-source drivers"
+
+selectors:
+  - type: pci
+    vendor: "1002"
+    class: "0300"
+
+requires: []
+conflicts: [nvidia]
+provides: [discrete-gpu]
+excludes_when_present: []
+
+packages:
+  install:
+    - mesa
+    - vulkan-radeon
+    - lib32-vulkan-radeon
+    - libva-mesa-driver
+  optional:
+    - radeontop

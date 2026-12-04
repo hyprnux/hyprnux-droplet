@@ -1,0 +1,11 @@
+# Invalid: `..` in a patch key leaves the hyprland.d folder.
+name: key-dotdot
+version: 1
+description: "test"
+selectors:
+  - type: pci
+    vendor: "8086"
+patches:
+  /etc/hyprnux/hyprland.d/../droplets/state.yaml:
+    mode: append
+    file: patches/x.lua

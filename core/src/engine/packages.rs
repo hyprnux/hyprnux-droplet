@@ -1,0 +1,1201 @@
+//! The system package manager (D10, D11).
+//!
+//! pacman is started by its fixed path [`PACMAN`] only, with fixed options
+//! and `--` before the names, which are [`PackageName`]s (none starts with
+//! `-`): [`INSTALL_ARGS`] and [`REMOVE_ARGS`], never `-y`, `-u`, `-s`, `-c`,
+//! `-dd` or `--overwrite`. Its environment is cleared, then [`PACMAN_ENV`]
+//! only; its folder is `/`, its input `/dev/null`, its outputs inherited;
+//! there is no time limit. The engine's own descriptors (lock, journal,
+//! staging) are all close-on-exec, so pacman inherits none. Signals sent
+//! to the engine meanwhile are noted, never ignored ([`signals`]).
+//!
+//! Which packages an install added is read from the pacman local database
+//! before and after it, never by `pacman -Q` (Q24): only those are
+//! recorded as added, and only those are ever removed (security condition
+//! 2), once the same database shows them still installed. The path of a fake pacman reaches this file only through the
+//! library, in tests (Q16, D17).
+//!
+//! [`signals`]: crate::engine::signals
+
+use std::collections::BTreeSet;
+use std::os::unix::process::ExitStatusExt;
+use std::path::PathBuf;
+use std::process::{Command, ExitStatus, Stdio};
+
+use crate::core::system;
+use crate::core::types::PackageName;
+use crate::engine::journal::PackageStep;
+use crate::engine::signals::Noting;
+use crate::error::DropletError;
+
+/// The only package manager the engine starts.
+pub const PACMAN: &str = "/usr/bin/pacman";
+/// pacman's whole environment (Q10).
+pub const PACMAN_ENV: [(&str, &str); 2] = [("PATH", "/usr/bin"), ("LC_ALL", "C")];
+/// Options of an install, before the names.
+pub const INSTALL_ARGS: [&str; 4] = ["-S", "--needed", "--noconfirm", "--"];
+/// Options of a removal, before the names.
+pub const REMOVE_ARGS: [&str; 3] = ["-R", "--noconfirm", "--"];
+
+/// The package manager of a root.
+#[derive(Debug, Clone)]
+pub struct Pacman {
+    program: PathBuf,
+    root: PathBuf,
+}
+
+impl Pacman {
+    /// The system's: [`PACMAN`], its database under `/`.
+    pub fn system() -> Self {
+        Self {
+            program: PathBuf::from(PACMAN),
+            root: PathBuf::from("/"),
+        }
+    }
+
+    /// Tests only: a fake program, and the root of its database (D17).
+    #[cfg(test)]
+    pub(crate) fn with_program(program: &std::path::Path, root: &std::path::Path) -> Self {
+        Self {
+            program: program.to_path_buf(),
+            root: root.to_path_buf(),
+        }
+    }
+
+    /// Installs `names` with `--needed` and returns those it added: absent
+    /// from the database before, present after. A database that cannot be
+    /// read before refuses the step, pacman never started. Names already in
+    /// the database never reach pacman: a package installed by `pacman -U`
+    /// and absent from every repository would fail the whole call (« target
+    /// not found »). With all of them installed, pacman is not started at
+    /// all. If pacman fails,
+    /// or a signal is noted while it runs, the packages it added are
+    /// removed and the step fails; if that removal fails too, the error
+    /// lists them ([`DropletError::PackagesLeft`]).
+    pub fn install(&self, names: &[PackageName]) -> Result<Vec<PackageName>, DropletError> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let before = self.installed()?;
+        let missing: Vec<PackageName> = names
+            .iter()
+            .filter(|name| !before.contains(name.as_str()))
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            return Ok(Vec::new());
+        }
+        let names = missing.as_slice();
+        let noting = Noting::start()?;
+        let failure = match self.run(&INSTALL_ARGS, names) {
+            Ok(status) if status.success() && noting.noted().is_none() => None,
+            Ok(status) => Some(describe(status, noting.noted())),
+            Err(e) => Some(format!("{} not started: {e}", self.program.display())),
+        };
+        let after = self.installed();
+        let Some(status) = failure else {
+            // Added packages that cannot be proven are never recorded as
+            // added: they stay listed, and no disable removes them.
+            return Ok(after
+                .map(|after| added(names, &before, &after))
+                .unwrap_or_default());
+        };
+        let added = match &after {
+            Ok(after) => added(names, &before, after),
+            Err(_) => names
+                .iter()
+                .filter(|name| !before.contains(name.as_str()))
+                .cloned()
+                .collect(),
+        };
+        if added.is_empty() {
+            return Err(DropletError::PacmanFailed {
+                action: "-S",
+                status,
+                outcome: "nothing was added, nothing is applied".to_string(),
+            });
+        }
+        let removal = match self.run(&REMOVE_ARGS, &added) {
+            Ok(removed) if removed.success() => None,
+            Ok(removed) => Some(format!("pacman -R {}", describe(removed, None))),
+            Err(e) => Some(format!("{} not started: {e}", self.program.display())),
+        };
+        drop(noting);
+        Err(match removal {
+            None => DropletError::PacmanFailed {
+                action: "-S",
+                status,
+                outcome: "added packages are removed, nothing is applied".to_string(),
+            },
+            Some(removal) => DropletError::PackagesLeft {
+                status,
+                removal,
+                kept: added,
+            },
+        })
+    }
+
+    /// Removes `names`, which an install recorded as added, and returns
+    /// those already absent from the database: they count as removed and
+    /// never reach pacman, so a disable can be run again. A
+    /// database that cannot be read refuses the step, pacman never started.
+    /// A failure is never retried with other options.
+    pub fn remove(&self, names: &[PackageName]) -> Result<Vec<PackageName>, DropletError> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let installed = self.installed()?;
+        let (present, absent): (Vec<PackageName>, Vec<PackageName>) = names
+            .iter()
+            .cloned()
+            .partition(|name| installed.contains(name.as_str()));
+        if present.is_empty() {
+            return Ok(absent);
+        }
+        let noting = Noting::start()?;
+        let status = match self.run(&REMOVE_ARGS, &present) {
+            Ok(status) if status.success() => return Ok(absent),
+            Ok(status) => describe(status, noting.noted()),
+            Err(e) => format!("{} not started: {e}", self.program.display()),
+        };
+        Err(DropletError::PacmanFailed {
+            action: "-R",
+            status,
+            outcome: "nothing is retried".to_string(),
+        })
+    }
+
+    fn installed(&self) -> Result<BTreeSet<String>, DropletError> {
+        system::installed_packages(&self.root).map_err(DropletError::PackageDbUnreadable)
+    }
+
+    /// pacman with `options` then `names`: cleared environment, folder `/`,
+    /// input `/dev/null`, outputs inherited.
+    fn command(&self, options: &[&str], names: &[PackageName]) -> Command {
+        let mut command = Command::new(&self.program);
+        command
+            .env_clear()
+            .envs(PACMAN_ENV)
+            .current_dir("/")
+            .args(options)
+            .args(names.iter().map(PackageName::as_str))
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        command
+    }
+
+    /// Runs pacman and waits for it, with no time limit.
+    fn run(&self, options: &[&str], names: &[PackageName]) -> std::io::Result<ExitStatus> {
+        self.command(options, names).status()
+    }
+}
+
+impl PackageStep for Pacman {
+    fn install(&self, names: &[PackageName]) -> Result<Vec<PackageName>, DropletError> {
+        Pacman::install(self, names)
+    }
+}
+
+/// The names asked for that were absent before and present after.
+fn added(
+    names: &[PackageName],
+    before: &BTreeSet<String>,
+    after: &BTreeSet<String>,
+) -> Vec<PackageName> {
+    names
+        .iter()
+        .filter(|name| !before.contains(name.as_str()) && after.contains(name.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// How pacman ended, and the signal noted meanwhile, if any.
+fn describe(status: ExitStatus, noted: Option<libc::c_int>) -> String {
+    let ended = match (status.code(), status.signal()) {
+        (Some(code), _) => format!("exit {code}"),
+        (None, Some(signal)) => format!("stopped by signal {signal}"),
+        _ => status.to_string(),
+    };
+    match noted {
+        Some(signal) => format!("{ended}; signal {signal} noted while it ran"),
+        None => ended,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::droplet::DkmsBuilt;
+    use crate::core::types::{DropletName, KernelVersion, ModuleName};
+    use crate::engine::atomic_write::{OwnerPolicy, Writer};
+    use crate::engine::disable::disable_droplet;
+    use crate::engine::journal::{apply_droplet, Carried, DropletWrites, JOURNAL_FILE};
+    use crate::engine::signals::serial;
+    use crate::engine::state::{DropletStatus, State};
+    use crate::test_dirs::scratch;
+    use std::ffi::CString;
+    use std::fs::{self, File, OpenOptions, Permissions};
+    use std::io::{self, Read, Write};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::Path;
+    use tempfile::TempDir;
+
+    fn package(name: &str) -> PackageName {
+        PackageName::new(name.to_string()).unwrap()
+    }
+
+    /// A fake pacman in its own folder, with a root holding its database
+    /// and `/etc/hyprnux/droplets` (`0755`, the user's) for the engine.
+    /// Each call logs its arguments, folder, input, environment and open
+    /// descriptors, then adds (`-S`) or removes (`-R`) a database folder
+    /// for each name, then exits with the code given for its mode. Like
+    /// pacman, `-R` with a name not installed removes nothing and fails.
+    struct Fake {
+        dir: TempDir,
+        uid: u32,
+    }
+
+    impl Fake {
+        fn new(prefix: &str, s_exit: i32, r_exit: i32, s_hook: &str) -> Self {
+            let dir = scratch(prefix);
+            for part in [
+                "root",
+                "root/etc",
+                "root/etc/hyprnux",
+                "root/etc/hyprnux/droplets",
+                "bin",
+            ] {
+                fs::create_dir(dir.path().join(part)).unwrap();
+                fs::set_permissions(dir.path().join(part), Permissions::from_mode(0o755)).unwrap();
+            }
+            fs::create_dir_all(dir.path().join("root").join(system::PACMAN_LOCAL_DIR)).unwrap();
+            let script = format!(
+                "#!/bin/sh\n\
+                 mode=$1\n\
+                 top='{top}'\n\
+                 root=\"$top/root\"\n\
+                 db=\"$root/{local}\"\n\
+                 {{\n\
+                 printf 'call\\n'\n\
+                 for a in \"$@\"; do printf 'arg %s\\n' \"$a\"; done\n\
+                 printf 'cwd %s\\n' \"$(readlink /proc/$$/cwd)\"\n\
+                 printf 'stdin %s\\n' \"$(readlink /proc/$$/fd/0)\"\n\
+                 tr '\\0' '\\n' < /proc/$$/environ | while read -r l; do printf 'env %s\\n' \"$l\"; done\n\
+                 for f in /proc/$$/fd/*; do printf 'fd %s\\n' \"$(readlink \"$f\")\"; done\n\
+                 }} >> \"$top/log\"\n\
+                 if [ \"$mode\" = -R ]; then\n\
+                 for p in \"$@\"; do\n\
+                 case $p in -*) ;; *)\n\
+                 [ -d \"$db/$p-1.0-1\" ] || {{ printf 'error: target not found: %s\\n' \"$p\" >&2; exit 1; }} ;;\n\
+                 esac\n\
+                 done\n\
+                 fi\n\
+                 for p in \"$@\"; do\n\
+                 case $p in -*) ;; *)\n\
+                 case $mode in\n\
+                 -S) mkdir -p \"$db/$p-1.0-1\" ;;\n\
+                 -R) rmdir \"$db/$p-1.0-1\" ;;\n\
+                 esac ;;\n\
+                 esac\n\
+                 done\n\
+                 if [ \"$mode\" = -S ]; then\n\
+                 {s_hook}\n\
+                 exit {s_exit}\n\
+                 fi\n\
+                 exit {r_exit}\n",
+                top = dir.path().display(),
+                local = system::PACMAN_LOCAL_DIR,
+            );
+            let program = dir.path().join("bin/pacman");
+            fs::write(&program, script).unwrap();
+            fs::set_permissions(&program, Permissions::from_mode(0o755)).unwrap();
+            let uid = fs::metadata(dir.path()).unwrap().uid();
+            Self { dir, uid }
+        }
+
+        fn root(&self) -> PathBuf {
+            self.dir.path().join("root")
+        }
+
+        fn pacman(&self) -> Pacman {
+            Pacman::with_program(&self.dir.path().join("bin/pacman"), &self.root())
+        }
+
+        fn writer(&self) -> Writer {
+            Writer::with_root(&self.root(), OwnerPolicy::with_uid(self.uid))
+        }
+
+        fn add_installed(&self, name: &str) {
+            fs::create_dir(self.db().join(format!("{name}-1.0-1"))).unwrap();
+        }
+
+        fn db(&self) -> PathBuf {
+            self.root().join(system::PACMAN_LOCAL_DIR)
+        }
+
+        fn installed(&self) -> BTreeSet<String> {
+            system::installed_packages(&self.root()).unwrap()
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.dir.path().join(name)
+        }
+
+        /// Each call's lines with `key`, the key taken off.
+        fn calls(&self, key: &str) -> Vec<Vec<String>> {
+            let log = fs::read_to_string(self.path("log")).unwrap_or_default();
+            log.split("call\n")
+                .skip(1)
+                .map(|call| {
+                    call.lines()
+                        .filter_map(|l| l.strip_prefix(&format!("{key} ")))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .collect()
+        }
+    }
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    // T24: a package installed before is not recorded as added, and the
+    // removal of the added ones never names it; `--needed` is passed.
+    // It is not asked of pacman either.
+    #[test]
+    fn test_t24_present_package_not_added_not_removed() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-t24-", 0, 0, "");
+        fake.add_installed("t-present");
+        let asked = [package("t-present"), package("t-new")];
+        let added = fake.pacman().install(&asked).unwrap();
+        assert_eq!(added, vec![package("t-new")]);
+        fake.pacman().remove(&added).unwrap();
+
+        let calls = fake.calls("arg");
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(
+            calls[0],
+            args(&["-S", "--needed", "--noconfirm", "--", "t-new"])
+        );
+        assert_eq!(calls[1], args(&["-R", "--noconfirm", "--", "t-new"]));
+        let installed = fake.installed();
+        assert!(installed.contains("t-present"), "{installed:?}");
+        assert!(!installed.contains("t-new"), "{installed:?}");
+    }
+
+    // T54, T71 (i): `--` comes before the names, a name starting with `-`
+    // cannot be built, and no call carries a forbidden option.
+    #[test]
+    fn test_t54_t71_fixed_options_then_names() {
+        let _serial = serial();
+        assert!(PackageName::new("-dd".to_string()).is_err());
+        assert!(PackageName::new("--overwrite=*".to_string()).is_err());
+        let fake = Fake::new("pacman-t54-", 0, 0, "");
+        fake.pacman()
+            .install(&[package("n1"), package("n2")])
+            .unwrap();
+        fake.pacman().remove(&[package("n1")]).unwrap();
+        let calls = fake.calls("arg");
+        assert_eq!(calls[1], args(&["-R", "--noconfirm", "--", "n1"]));
+        for call in &calls {
+            let dashes = call.iter().position(|a| a == "--").unwrap();
+            assert!(
+                call[dashes + 1..].iter().all(|a| !a.starts_with('-')),
+                "{call:?}"
+            );
+            for option in &call[..dashes] {
+                for forbidden in ["-y", "-u", "-s", "-c", "-dd", "--overwrite", "-Sy", "-Syu"] {
+                    assert_ne!(option, forbidden, "{call:?}");
+                }
+            }
+        }
+    }
+
+    // T62: pacman's environment is PATH and LC_ALL only, its folder `/`,
+    // its input /dev/null, whatever the engine's own environment holds.
+    #[test]
+    fn test_t62_cleared_environment_root_folder_null_input() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-t62-", 0, 0, "");
+        fake.pacman().install(&[package("n1")]).unwrap();
+        fake.pacman().remove(&[package("n1")]).unwrap();
+        for (call, env) in fake.calls("env").into_iter().enumerate() {
+            let mut env = env;
+            env.sort();
+            assert_eq!(env, args(&["LC_ALL=C", "PATH=/usr/bin"]), "call {call}");
+        }
+        assert!(fake.calls("cwd").iter().all(|c| c == &args(&["/"])));
+        assert!(fake
+            .calls("stdin")
+            .iter()
+            .all(|c| c == &args(&["/dev/null"])));
+    }
+
+    // A failed install removes what it added, keeps what was there before,
+    // and says so.
+    #[test]
+    fn test_failed_install_removes_only_what_it_added() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-fail-", 1, 0, "");
+        fake.add_installed("t-present");
+        let error = fake
+            .pacman()
+            .install(&[package("t-present"), package("t-new")])
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "pacman -S failed (exit 1): added packages are removed, nothing is applied"
+        );
+        assert_eq!(
+            fake.calls("arg")[1],
+            args(&["-R", "--noconfirm", "--", "t-new"])
+        );
+        let installed = fake.installed();
+        assert!(installed.contains("t-present") && !installed.contains("t-new"));
+    }
+
+    // A failed install whose removal fails too names the packages left.
+    #[test]
+    fn test_failed_install_and_removal_lists_the_packages_left() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-left-", 1, 1, "");
+        match fake.pacman().install(&[package("t-new")]).unwrap_err() {
+            DropletError::PackagesLeft {
+                status,
+                removal,
+                kept,
+            } => {
+                assert_eq!(status, "exit 1");
+                assert_eq!(removal, "pacman -R exit 1");
+                assert_eq!(kept, vec![package("t-new")]);
+            }
+            other => panic!("expected PackagesLeft, got {other}"),
+        }
+    }
+
+    // Q28: a database that cannot be read refuses the step; pacman is
+    // never started.
+    #[test]
+    fn test_unreadable_database_refused_pacman_never_started() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-nodb-", 0, 0, "");
+        fs::remove_dir(fake.db()).unwrap();
+        let error = fake.pacman().install(&[package("t-new")]).unwrap_err();
+        assert!(
+            matches!(error, DropletError::PackageDbUnreadable(_)),
+            "{error}"
+        );
+        assert!(fake.calls("arg").is_empty());
+        assert!(fake.pacman().install(&[]).unwrap().is_empty());
+    }
+
+    // P3: a failed removal says how pacman ended and is never retried.
+    #[test]
+    fn test_failed_removal_not_retried() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-rfail-", 0, 2, "");
+        fake.add_installed("t-new");
+        let error = fake.pacman().remove(&[package("t-new")]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "pacman -R failed (exit 2): nothing is retried"
+        );
+        assert_eq!(fake.calls("arg").len(), 1);
+    }
+
+    fn writes(packages: &[&str]) -> DropletWrites {
+        DropletWrites {
+            name: DropletName::new("t".to_string()).unwrap(),
+            version: 1,
+            repo: "official".to_string(),
+            patches: Vec::new(),
+            files: Vec::new(),
+            packages: packages.iter().map(|p| package(p)).collect(),
+            dkms_built: None,
+            carried: Carried::default(),
+            requires: Vec::new(),
+        }
+    }
+
+    /// A bootable kernel under the fake's root, `dep` as its modules.dep.
+    fn boot_kernel(fake: &Fake, release: &str, dep: &str) {
+        let dir = fake.root().join(system::MODULES_DIR).join(release);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(system::KERNEL_IMAGE), "").unwrap();
+        fs::write(dir.join("modules.dep"), dep).unwrap();
+        fs::write(dir.join("modules.builtin"), "").unwrap();
+    }
+
+    /// `writes(packages)` with the check of camera-hm1092-ir.
+    fn writes_built(packages: &[&str]) -> DropletWrites {
+        DropletWrites {
+            dkms_built: Some(DkmsBuilt {
+                series: KernelVersion::new("7.3".to_string()).unwrap(),
+                modules: vec![ModuleName::new("hm1092".to_string()).unwrap()],
+                skip_when_uncovered: Vec::new(),
+            }),
+            ..writes(packages)
+        }
+    }
+
+    /// The fake's DKMS hook: -S adds hm1092 to the 7.3.6 kernel's index.
+    const BUILDS_HM1092: &str =
+        "printf 'updates/dkms/hm1092.ko.zst:\\n' >> \"$root/usr/lib/modules/7.3.6-arch1-2/modules.dep\"";
+
+    // Cases 1 and 2: the DKMS hook built the module for the
+    // bootable 7.3 kernel (the running one is never asked): applied.
+    #[test]
+    fn test_module_built_droplet_applied() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-module-bui-", 0, 0, BUILDS_HM1092);
+        boot_kernel(&fake, "7.3.6-arch1-2", "");
+        let w = fake.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        let applied = apply_droplet(
+            &w,
+            &lock,
+            &mut state,
+            &writes_built(&["t-new"]),
+            &fake.pacman(),
+        )
+        .unwrap();
+        assert_eq!(applied.status, DropletStatus::Applied);
+        assert_eq!(applied.packages_added, vec![package("t-new")]);
+        assert_eq!(fake.calls("arg").len(), 1);
+        drop(lock);
+    }
+
+    // Case 3: nothing built (no headers, or another series): the
+    // package it added is removed, the droplet is not recorded, the
+    // journal is gone, and the message names the module, the kernel, the
+    // series and what to do.
+    #[test]
+    fn test_module_not_built_rolls_the_packages_back() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-module-not-", 0, 0, "");
+        boot_kernel(&fake, "7.3.6-arch1-2", "");
+        let w = fake.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        let error = apply_droplet(
+            &w,
+            &lock,
+            &mut state,
+            &writes_built(&["t-new"]),
+            &fake.pacman(),
+        )
+        .unwrap_err()
+        .to_string();
+        for part in [
+            "DKMS did not build hm1092 for kernel series 7.3: kernel 7.3.6-arch1-2: hm1092 not built",
+            "builds for 7.3.x kernels only",
+            "linux-headers for linux",
+            "the packages it added are removed (t-new)",
+            "droplet 't' is not applied",
+        ] {
+            assert!(error.contains(part), "{error}");
+        }
+        assert_eq!(
+            fake.calls("arg")[1],
+            args(&["-R", "--noconfirm", "--", "t-new"])
+        );
+        assert!(!fake.installed().contains("t-new"));
+        assert!(!fake
+            .root()
+            .join(JOURNAL_FILE.trim_start_matches('/'))
+            .exists());
+        let saved = State::load_under(&fake.root(), &[fake.uid]).unwrap();
+        assert!(saved.applied_droplets.is_empty());
+        drop(lock);
+    }
+
+    // No bootable kernel of the series (another series only, or
+    // none): the droplet fails before pacman starts, nothing is installed
+    // or removed, no journal, not recorded, and the error is the one the
+    // CLI exits 20 on.
+    #[test]
+    fn test_no_kernel_of_the_series_fails_before_pacman() {
+        for (kernels, bootable) in [
+            (&["7.4.1-arch1-1"][..], "7.4.1-arch1-1"),
+            (
+                &["6.18.9-1-lts", "7.4.1-arch1-1"][..],
+                "7.4.1-arch1-1, 6.18.9-1-lts",
+            ),
+            (&[][..], "none"),
+        ] {
+            let _serial = serial();
+            let fake = Fake::new("pacman-no-kernel-", 0, 0, BUILDS_HM1092);
+            for release in kernels {
+                boot_kernel(&fake, release, "");
+            }
+            let w = fake.writer();
+            let lock = w.lock().unwrap();
+            let mut state = State::new();
+            let error = apply_droplet(
+                &w,
+                &lock,
+                &mut state,
+                &writes_built(&["t-new"]),
+                &fake.pacman(),
+            )
+            .unwrap_err();
+            assert!(error.is_kernel_series_not_covered(), "{error}");
+            let text = error.to_string();
+            let expected = format!("no bootable kernel is of series 7.3 (bootable: {bootable})");
+            for part in [
+                expected.as_str(),
+                "no kernel of series 7.3 for hm1092",
+                "Nothing was installed or removed; droplet 't' is not applied",
+            ] {
+                assert!(text.contains(part), "{text}");
+            }
+            assert!(fake.calls("arg").is_empty());
+            assert!(!fake.installed().contains("t-new"));
+            assert!(!fake
+                .root()
+                .join(JOURNAL_FILE.trim_start_matches('/'))
+                .exists());
+            let saved = State::load_under(&fake.root(), &[fake.uid]).unwrap();
+            assert!(saved.applied_droplets.is_empty());
+            drop(lock);
+        }
+    }
+
+    // A kernel of another series next to a covered one does not
+    // fail the droplet; headers missing on the covered kernel is not the
+    // exit-20 case (it is rolled back and tried again later).
+    #[test]
+    fn test_headers_missing_is_not_series_not_covered() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-headers-mi-", 0, 0, BUILDS_HM1092);
+        boot_kernel(&fake, "7.3.6-arch1-2", "");
+        boot_kernel(&fake, "7.4.1-arch1-1", "");
+        let w = fake.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        apply_droplet(
+            &w,
+            &lock,
+            &mut state,
+            &writes_built(&["t-new"]),
+            &fake.pacman(),
+        )
+        .unwrap();
+        drop(lock);
+
+        let fake = Fake::new("pacman-headers-mi-", 0, 0, "");
+        boot_kernel(&fake, "7.3.6-arch1-2", "");
+        boot_kernel(&fake, "7.4.1-arch1-1", "");
+        let w = fake.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        let error = apply_droplet(
+            &w,
+            &lock,
+            &mut state,
+            &writes_built(&["t-new"]),
+            &fake.pacman(),
+        )
+        .unwrap_err();
+        assert!(!error.is_kernel_series_not_covered(), "{error}");
+        assert!(matches!(
+            &error,
+            DropletError::RolledBack { cause, .. }
+                if matches!(**cause, DropletError::ModuleNotBuilt { .. })
+        ));
+        assert_eq!(fake.calls("arg").len(), 2);
+        drop(lock);
+    }
+
+    /// `writes_built` with a second package the droplet can do without when
+    /// no kernel is of the series.
+    fn writes_skippable() -> DropletWrites {
+        let mut w = writes_built(&["t-dkms", "t-stack"]);
+        w.dkms_built.as_mut().unwrap().skip_when_uncovered = vec![package("t-dkms")];
+        w
+    }
+
+    // A droplet that can do without its DKMS package is applied
+    // without it when no bootable kernel is of the series (the note says
+    // so), with it when a 7.3 kernel is there, and a missing build on that
+    // 7.3 kernel is still a failure (not exit 20).
+    #[test]
+    fn test_skippable_package_left_out_off_series() {
+        let command = crate::engine::atomic_write::random_name("").unwrap();
+        let _serial = serial();
+        let fake = Fake::new("pacman-skippable-", 0, 0, "");
+        boot_kernel(&fake, "7.4.1-arch1-1", "");
+        let w = fake.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        let outcome = crate::engine::install::apply(
+            &w,
+            &lock,
+            &mut state,
+            &[writes_skippable()],
+            &fake.pacman(),
+            &command,
+        );
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert_eq!(outcome.applied[0].packages_added, vec![package("t-stack")]);
+        assert!(fake.installed().contains("t-stack"));
+        assert!(!fake.installed().contains("t-dkms"));
+        assert_eq!(outcome.notes.len(), 1, "{:?}", outcome.notes);
+        for part in [
+            "droplet t: no bootable kernel is of series 7.3 (bootable: 7.4.1-arch1-1)",
+            "so t-dkms is left out and the droplet is applied without it",
+        ] {
+            assert!(outcome.notes[0].contains(part), "{:?}", outcome.notes);
+        }
+        drop(lock);
+
+        let fake = Fake::new("pacman-skippable-", 0, 0, BUILDS_HM1092);
+        boot_kernel(&fake, "7.3.6-arch1-2", "");
+        boot_kernel(&fake, "7.4.1-arch1-1", "");
+        let w = fake.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        let outcome = crate::engine::install::apply(
+            &w,
+            &lock,
+            &mut state,
+            &[writes_skippable()],
+            &fake.pacman(),
+            &command,
+        );
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert!(outcome.notes.is_empty());
+        assert!(fake.installed().contains("t-dkms"));
+        drop(lock);
+
+        let fake = Fake::new("pacman-skippable-", 0, 0, "");
+        boot_kernel(&fake, "7.3.6-arch1-2", "");
+        let w = fake.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        let outcome = crate::engine::install::apply(
+            &w,
+            &lock,
+            &mut state,
+            &[writes_skippable()],
+            &fake.pacman(),
+            &command,
+        );
+        let (_, error) = outcome.failed.first().unwrap();
+        assert!(!error.is_kernel_series_not_covered(), "{error}");
+        assert!(outcome.notes.is_empty());
+        assert!(!fake.installed().contains("t-dkms"));
+        drop(lock);
+    }
+
+    // The removal fails too: the package stays recorded as added
+    // and the droplet is partial, so disable removes it later.
+    #[test]
+    fn test_removal_fails_droplet_partial() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-removal-fa-", 0, 1, "");
+        boot_kernel(&fake, "7.3.6-arch1-2", "");
+        let w = fake.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        let error = apply_droplet(
+            &w,
+            &lock,
+            &mut state,
+            &writes_built(&["t-new"]),
+            &fake.pacman(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("removing the packages it added failed"),
+            "{error}"
+        );
+        let saved = State::load_under(&fake.root(), &[fake.uid]).unwrap();
+        let kept = saved.get_droplet(&droplet_t()).unwrap();
+        assert_eq!(kept.status, DropletStatus::Partial);
+        assert_eq!(kept.packages_added, vec![package("t-new")]);
+        drop(lock);
+    }
+
+    /// The fake's pacman run takes the 7.3.6 kernel away: once it is done,
+    /// no bootable kernel is of series 7.3.
+    const TAKES_THE_KERNEL_AWAY: &str = "rm -rf \"$root/usr/lib/modules/7.3.6-arch1-2\"";
+
+    // The packages are added, no kernel of the series is left by
+    // the time of the check, and their removal fails. The droplet stays
+    // recorded partial with them, so the error is not "series not covered"
+    // (exit 20, which first boot reads as "do not retry") but one a new run
+    // may settle (exit 1).
+    #[test]
+    fn test_partial_after_a_failed_removal_is_not_series_not_covered() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-partial-af-", 0, 1, TAKES_THE_KERNEL_AWAY);
+        boot_kernel(&fake, "7.3.6-arch1-2", "");
+        let w = fake.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        let error = apply_droplet(
+            &w,
+            &lock,
+            &mut state,
+            &writes_built(&["t-new"]),
+            &fake.pacman(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                DropletError::RolledBack { cause, partial: true, .. }
+                    if matches!(**cause, DropletError::KernelSeriesNotCovered { .. })
+            ),
+            "{error}"
+        );
+        assert!(!error.is_kernel_series_not_covered(), "{error}");
+        let text = error.to_string();
+        assert!(
+            text.contains("removing the packages it added failed"),
+            "{text}"
+        );
+        let saved = State::load_under(&fake.root(), &[fake.uid]).unwrap();
+        let kept = saved.get_droplet(&droplet_t()).unwrap();
+        assert_eq!(kept.status, DropletStatus::Partial);
+        assert_eq!(kept.packages_added, vec![package("t-new")]);
+        drop(lock);
+    }
+
+    // The other side: the removal works, nothing is kept and the
+    // droplet is not recorded, so "series not covered" (exit 20) stands.
+    #[test]
+    fn test_clean_rollback_stays_series_not_covered() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-clean-roll-", 0, 0, TAKES_THE_KERNEL_AWAY);
+        boot_kernel(&fake, "7.3.6-arch1-2", "");
+        let w = fake.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        let error = apply_droplet(
+            &w,
+            &lock,
+            &mut state,
+            &writes_built(&["t-new"]),
+            &fake.pacman(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                DropletError::RolledBack { cause, partial: false, .. }
+                    if matches!(**cause, DropletError::KernelSeriesNotCovered { .. })
+            ),
+            "{error}"
+        );
+        assert!(error.is_kernel_series_not_covered(), "{error}");
+        assert!(!fake.installed().contains("t-new"));
+        let saved = State::load_under(&fake.root(), &[fake.uid]).unwrap();
+        assert!(saved.applied_droplets.is_empty());
+        drop(lock);
+    }
+
+    // The package was there before and nothing is built: pacman
+    // is not started, nothing is removed, the droplet is not recorded.
+    #[test]
+    fn test_present_package_not_built_not_recorded() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-present-pa-", 0, 0, "");
+        fake.add_installed("t-new");
+        boot_kernel(&fake, "7.3.6-arch1-2", "");
+        let w = fake.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        let error = apply_droplet(
+            &w,
+            &lock,
+            &mut state,
+            &writes_built(&["t-new"]),
+            &fake.pacman(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("it added no package"), "{error}");
+        assert!(fake.calls("arg").is_empty());
+        assert!(fake.installed().contains("t-new"));
+        let saved = State::load_under(&fake.root(), &[fake.uid]).unwrap();
+        assert!(saved.applied_droplets.is_empty());
+        drop(lock);
+    }
+
+    // T81, Q11: pacman, started by a run that holds the lock and journals,
+    // holds no descriptor to the lock folder, the journal or the staging
+    // folder; the journal names the packages while it runs (R4).
+    #[test]
+    fn test_t81_pacman_inherits_no_engine_descriptor() {
+        let _serial = serial();
+        let hook = format!("test -f \"$root{JOURNAL_FILE}\" && echo yes > \"$top/journal-seen\"");
+        let fake = Fake::new("pacman-t81-", 0, 0, &hook);
+        let w = fake.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        let applied =
+            apply_droplet(&w, &lock, &mut state, &writes(&["t-new"]), &fake.pacman()).unwrap();
+        assert_eq!(applied.packages_added, vec![package("t-new")]);
+        assert_eq!(applied.status, DropletStatus::Applied);
+        assert_eq!(
+            fs::read_to_string(fake.path("journal-seen")).unwrap(),
+            "yes\n"
+        );
+
+        let engine = fake.root().join("etc/hyprnux");
+        let fds = &fake.calls("fd")[0];
+        assert!(fds.iter().any(|t| t == "/dev/null"), "{fds:?}");
+        for target in fds {
+            assert!(!Path::new(target).starts_with(&engine), "{target}");
+        }
+        drop(lock);
+    }
+
+    fn make_fifo(path: &Path) {
+        let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: path is NUL-terminated and only read by mkfifo.
+        let rc = unsafe { libc::mkfifo(path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo: {}", io::Error::last_os_error());
+    }
+
+    fn read_line(file: &mut File) -> String {
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        while file.read(&mut byte).unwrap() == 1 && byte[0] != b'\n' {
+            line.push(byte[0]);
+        }
+        String::from_utf8(line).unwrap()
+    }
+
+    /// Writes `end` to the test's FIFO when the run ends, even by a panic,
+    /// so the test never waits for a pacman that did not start.
+    struct EndOnDrop(PathBuf);
+
+    impl Drop for EndOnDrop {
+        fn drop(&mut self) {
+            if let Ok(mut fifo) = OpenOptions::new().write(true).open(&self.0) {
+                let _ = fifo.write_all(b"end\n");
+            }
+        }
+    }
+
+    // T59, Q9: while pacman runs, SIGINT to the engine is noted: the
+    // engine is not stopped and waits for pacman. Once pacman ends, with
+    // an error or not, the step fails, the packages it added are removed,
+    // and the run is rolled back. The test sends SIGINT to its own process
+    // only; pacman blocks on a FIFO the test holds, with no timer.
+    #[test]
+    fn test_t59_signal_noted_engine_waits_then_rolls_back() {
+        let _serial = serial();
+        let hook = "printf 'pid %s\\n' \"$$\" > \"$top/ready\"\n\
+                    read -r code < \"$top/hold\"\n\
+                    exit \"$code\"";
+        for code in ["1", "0"] {
+            let fake = Fake::new("pacman-t59-", 0, 0, hook);
+            make_fifo(&fake.path("ready"));
+            make_fifo(&fake.path("hold"));
+            // Read and write: neither this open nor pacman's blocks.
+            let mut ready = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(fake.path("ready"))
+                .unwrap();
+            let (root, program, uid) = (fake.root(), fake.path("bin/pacman"), fake.uid);
+            let end = fake.path("ready");
+            let run = std::thread::spawn(move || {
+                let _end = EndOnDrop(end);
+                let w = Writer::with_root(&root, OwnerPolicy::with_uid(uid));
+                let lock = w.lock().unwrap();
+                let pacman = Pacman::with_program(&program, &root);
+                apply_droplet(&w, &lock, &mut State::new(), &writes(&["t-new"]), &pacman)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            });
+
+            let line = read_line(&mut ready);
+            assert!(line.starts_with("pid "), "pacman did not start: {line}");
+            // SAFETY: kill(2) on this test process's own id.
+            let rc = unsafe { libc::kill(libc::getpid(), libc::SIGINT) };
+            assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+            assert!(!run.is_finished(), "the engine did not wait for pacman");
+            OpenOptions::new()
+                .write(true)
+                .open(fake.path("hold"))
+                .unwrap()
+                .write_all(format!("{code}\n").as_bytes())
+                .unwrap();
+
+            let error = run.join().unwrap().unwrap_err();
+            let failed = format!(
+                "pacman -S failed (exit {code}; signal {} noted while it ran): \
+                 added packages are removed, nothing is applied; rolled back",
+                libc::SIGINT
+            );
+            assert!(error.starts_with(&failed), "{error}");
+            assert!(!fake.installed().contains("t-new"));
+            assert_eq!(
+                fake.calls("arg")[1],
+                args(&["-R", "--noconfirm", "--", "t-new"])
+            );
+            assert!(!fake
+                .root()
+                .join(JOURNAL_FILE.trim_start_matches('/'))
+                .exists());
+            let state = State::load_under(&fake.root(), &[fake.uid]).unwrap();
+            assert!(state.applied_droplets.is_empty());
+        }
+    }
+
+    // A package installed by `pacman -U` and absent from every
+    // repository is never asked of pacman; the fake fails « target not
+    // found » for it, as pacman does, and the install still succeeds.
+    #[test]
+    fn test_installed_package_not_asked_of_pacman() {
+        let _serial = serial();
+        let hook = "for p in \"$@\"; do [ \"$p\" = t-local ] && { echo 'error: target not found: t-local' >&2; exit 1; }; done";
+        let fake = Fake::new("pacman-installed-", 0, 0, hook);
+        fake.add_installed("t-local");
+        let added = fake
+            .pacman()
+            .install(&[package("t-local"), package("t-new")])
+            .unwrap();
+        assert_eq!(added, vec![package("t-new")]);
+        let calls = fake.calls("arg");
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(
+            calls[0],
+            args(&["-S", "--needed", "--noconfirm", "--", "t-new"])
+        );
+    }
+
+    // Every package already installed: pacman is not started, the
+    // droplet applies, its packages recorded as listed, none as added; a
+    // disable then removes nothing.
+    #[test]
+    fn test_all_installed_pacman_never_started() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-all-instal-", 1, 1, "");
+        fake.add_installed("t-a");
+        fake.add_installed("t-b");
+        assert!(fake
+            .pacman()
+            .install(&[package("t-a"), package("t-b")])
+            .unwrap()
+            .is_empty());
+        let w = fake.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        let applied = apply_droplet(
+            &w,
+            &lock,
+            &mut state,
+            &writes(&["t-a", "t-b"]),
+            &fake.pacman(),
+        )
+        .unwrap();
+        assert_eq!(applied.status, DropletStatus::Applied);
+        assert!(applied.packages_added.is_empty());
+        assert_eq!(
+            applied.packages_listed,
+            vec![package("t-a"), package("t-b")]
+        );
+        let done = disable_droplet(&w, &lock, &mut state, &droplet_t(), &fake.pacman()).unwrap();
+        assert!(done.packages_removed.is_empty());
+        assert!(fake.calls("arg").is_empty(), "{:?}", fake.calls("arg"));
+        assert!(fake.installed().contains("t-a") && fake.installed().contains("t-b"));
+        drop(lock);
+    }
+
+    fn droplet_t() -> DropletName {
+        DropletName::new("t".to_string()).unwrap()
+    }
+
+    // A package of the droplet already removed by hand is not an
+    // error. It never reaches pacman -R; the others are removed and the
+    // droplet leaves the state.
+    #[test]
+    fn test_disable_with_a_package_already_absent() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-disable-wi-", 0, 0, "");
+        let w = fake.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        let both = writes(&["t-gone", "t-here"]);
+        apply_droplet(&w, &lock, &mut state, &both, &fake.pacman()).unwrap();
+        fs::remove_dir(fake.db().join("t-gone-1.0-1")).unwrap();
+
+        let done = disable_droplet(&w, &lock, &mut state, &droplet_t(), &fake.pacman()).unwrap();
+        assert_eq!(done.packages_removed, vec![package("t-here")]);
+        assert_eq!(done.packages_absent, vec![package("t-gone")]);
+        let calls = fake.calls("arg");
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(calls[1], args(&["-R", "--noconfirm", "--", "t-here"]));
+        assert!(fake.installed().is_empty());
+        let saved = State::load_under(&fake.root(), &[fake.uid]).unwrap();
+        assert!(saved.applied_droplets.is_empty());
+        assert_eq!(saved.history.last().unwrap().operation, "disable");
+        drop(lock);
+    }
+
+    // A disable cut after its pacman -R, before the state is
+    // written, leaves the droplet recorded with its package gone. disable
+    // again finishes, pacman not started again.
+    #[test]
+    fn test_disable_again_after_a_cut() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-disable-ag-", 0, 0, "");
+        let w = fake.writer();
+        let lock = w.lock().unwrap();
+        let one = writes(&["t-new"]);
+        apply_droplet(&w, &lock, &mut State::new(), &one, &fake.pacman()).unwrap();
+        // The cut: pacman -R ran, the state was not written.
+        fake.pacman().remove(&[package("t-new")]).unwrap();
+
+        let mut state = State::load_under(&fake.root(), &[fake.uid]).unwrap();
+        assert!(state.is_applied(&droplet_t()));
+        disable_droplet(&w, &lock, &mut state, &droplet_t(), &fake.pacman()).unwrap();
+        assert_eq!(fake.calls("arg").len(), 2);
+        let saved = State::load_under(&fake.root(), &[fake.uid]).unwrap();
+        assert!(saved.applied_droplets.is_empty());
+        drop(lock);
+    }
+
+    // A database that cannot be read at disable time keeps the
+    // packages, recorded partial; pacman -R is never started.
+    #[test]
+    fn test_unreadable_database_keeps_the_packages() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-unreadable-", 0, 0, "");
+        let w = fake.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        apply_droplet(&w, &lock, &mut state, &writes(&["t-new"]), &fake.pacman()).unwrap();
+        fs::rename(fake.db(), fake.path("db-moved")).unwrap();
+
+        let error =
+            disable_droplet(&w, &lock, &mut state, &droplet_t(), &fake.pacman()).unwrap_err();
+        match &error {
+            DropletError::PackagesKept { cause, kept, .. } => {
+                assert!(
+                    matches!(**cause, DropletError::PackageDbUnreadable(_)),
+                    "{error}"
+                );
+                assert_eq!(kept, "t-new");
+            }
+            other => panic!("expected PackagesKept, got {other}"),
+        }
+        assert_eq!(fake.calls("arg").len(), 1);
+        let kept = state.get_droplet(&droplet_t()).unwrap();
+        assert_eq!(kept.status, DropletStatus::Partial);
+        assert_eq!(kept.packages_added, vec![package("t-new")]);
+        drop(lock);
+    }
+}

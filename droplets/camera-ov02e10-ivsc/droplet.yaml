@@ -1,0 +1,30 @@
+# The built-in OV02E10 camera behind the Intel IVSC bridge on an IPU6.
+# Nothing to install today: the sensor driver ov02e10 is in Linux 7.3.4,
+# and the picture comes from the libcamera route, camera-ipu6-libcamera
+# (hyprnux-camera and pipewire-libcamera), which matches on the same
+# machines; the Rust camera stack does not describe this sensor. Its
+# libcamera tuning file shipped in hyprnux-camera-tuning from 20261117.5 to
+# 20261119.2; the libcamera-free tuning of 20261120.1 has none. This
+# droplet requires camera-ipu6 and names the machine, so `status` shows
+# it, and a later fix lands here.
+# Not measured: written from the record of the second machine (README.md).
+# All three selectors must match:
+# - PCI 8086:7d19, the Intel IPU6;
+# - ACPI OVTI02E1, the sensor (ov02e10 binds acpi*:OVTI02E1:*);
+# - ACPI INTC10CF, the IVSC bridge node (INTC10E0, the CVS bridge, belongs
+#   to camera-ov08x40-cvs).
+# The colour sensor waits for the infrared one (README.md, « Cause »): on
+# these machines camera-hm1092-ir matches too. Never `requires` it: an IVSC
+# machine without HIMX1092 would lose this droplet.
+name: camera-ov02e10-ivsc
+version: 2
+description: "Built-in OV02E10 camera behind the Intel IVSC bridge on IPU6: nothing to add yet, on top of camera-ipu6"
+selectors:
+  - type: pci
+    vendor: "8086"
+    device: "7d19"
+  - type: acpi
+    hid: OVTI02E1
+  - type: acpi
+    hid: INTC10CF
+requires: [camera-ipu6]

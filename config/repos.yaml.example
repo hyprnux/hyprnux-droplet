@@ -1,0 +1,13 @@
+repos:
+  - name: official
+    url: https://github.com/hyprnux/droplets.git
+    branch: main
+    enabled: true
+
+cache_dir: /var/lib/hyprnux/droplets
+
+# Local droplet folders, read by list, plan, validate and install --dry-run
+# only (never by install). None by default; uncomment on a development
+# machine. Absolute, without . or ..; owned by root or the reading user.
+# local_dirs:
+#   - /srv/dev/hyprnux-droplet/droplets

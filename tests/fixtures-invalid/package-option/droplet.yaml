@@ -1,0 +1,9 @@
+# Invalid: a package name that pacman would read as an option.
+name: package-option
+version: 1
+description: "test"
+selectors:
+  - type: pci
+    vendor: "8086"
+packages:
+  install: ["--overwrite=*"]

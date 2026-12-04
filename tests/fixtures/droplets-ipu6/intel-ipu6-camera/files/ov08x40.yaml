@@ -1,0 +1,9 @@
+# Test fixture: stands for a libcamera tuning file shipped beside the
+# droplet. Discovery must never read it as a droplet: it lives under files/
+# and is not named droplet.yaml. Shaped like a droplet on purpose.
+name: not-a-droplet
+version: 1
+description: "must stay ignored"
+selectors:
+  - type: pci
+    vendor: "8086"

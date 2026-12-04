@@ -1,0 +1,6 @@
+kernel/drivers/media/v4l2-core/v4l2-fwnode.ko.zst:
+kernel/drivers/media/i2c/ov08x40.ko.zst: kernel/drivers/media/v4l2-core/v4l2-fwnode.ko.zst
+kernel/drivers/usb/misc/usbio.ko.zst:
+kernel/drivers/gpio/gpio-usbio.ko.zst: kernel/drivers/usb/misc/usbio.ko.zst
+kernel/drivers/i2c/busses/i2c-usbio.ko.zst: kernel/drivers/usb/misc/usbio.ko.zst
+kernel/drivers/media/pci/intel/ipu6/intel-ipu6.ko.zst:

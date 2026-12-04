@@ -1,0 +1,20 @@
+[package]
+name = "hyprnux-droplet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI for Hyprnux hardware optimization droplets"
+
+[dependencies]
+hyprnux-droplet-core = { path = "../core" }
+anyhow.workspace = true
+clap.workspace = true
+colored.workspace = true
+serde_json.workspace = true
+libc.workspace = true
+walkdir.workspace = true
+chrono.workspace = true
+
+[[bin]]
+name = "hyprnux-droplet"
+path = "src/main.rs"

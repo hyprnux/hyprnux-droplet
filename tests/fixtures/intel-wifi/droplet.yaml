@@ -1,0 +1,17 @@
+name: intel-wifi
+version: 1
+description: "Intel Wi-Fi support"
+
+selectors:
+  - type: pci
+    vendor: "8086"
+    class: "0280"
+
+requires: []
+conflicts: []
+provides: [wifi]
+excludes_when_present: []
+
+packages:
+  install:
+    - linux-firmware

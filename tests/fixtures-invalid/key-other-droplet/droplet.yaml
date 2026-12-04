@@ -1,0 +1,11 @@
+# Invalid: a droplet may only patch its own 40-droplet-<name>.lua file.
+name: key-other-droplet
+version: 1
+description: "test"
+selectors:
+  - type: pci
+    vendor: "8086"
+patches:
+  /etc/hyprnux/hyprland.d/40-droplet-other.lua:
+    mode: append
+    file: patches/x.lua

@@ -1,0 +1,37 @@
+# The built-in HM1092 infrared camera on an Intel IPU6: the sensor driver
+# of hyprnux-camera-ir-dkms (Linux 7.3.4 has none). Face authentication
+# reads this stream. The shared camera settings come from camera-ipu6,
+# which this droplet requires: the resolver refuses the plan without it and
+# orders it first. camera-ipu6 always matches here, since 8086:7d19 is in
+# its list. The color camera's picture route (camera-ipu6-libcamera or
+# camera-ov08x40-cvs) is not this droplet's business.
+# Both selectors must match:
+# - PCI 8086:7d19, the Intel IPU6 the driver was measured with;
+# - ACPI HIMX1092, the sensor (hm1092 binds acpi*:HIMX1092:*).
+# conditions.kernel.min 7.3: the schema has a lower bound only. The upper
+# bound is the package's own: DKMS builds hm1092 for 7.3.x kernels only
+# (BUILD_EXCLUSIVE_KERNEL="^7\.3\." in its dkms.conf).
+# kernel.dkms_built: once hyprnux-camera-ir-dkms is installed,
+# hm1092 must be built for every bootable 7.3 kernel; else the droplet
+# fails, its package is removed and it is not recorded, so
+# face-ipu6-hm1092, which requires it, is not applied either.
+name: camera-hm1092-ir
+version: 3
+description: "Built-in HM1092 infrared camera on IPU6: sensor driver (DKMS) for face authentication, on top of camera-ipu6"
+selectors:
+  - type: pci
+    vendor: "8086"
+    device: "7d19"
+  - type: acpi
+    hid: HIMX1092
+requires: [camera-ipu6]
+conditions:
+  kernel:
+    min: "7.3"
+kernel:
+  dkms_built:
+    series: "7.3"
+    modules: [hm1092]
+packages:
+  install:
+    - hyprnux-camera-ir-dkms
