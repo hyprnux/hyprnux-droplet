@@ -13,11 +13,11 @@
 //!   by one of them and not be writable by group or others. In the system
 //!   source (`/usr/share/hyprnux/droplets`, shipped by a signed package) a
 //!   failing entry is skipped with an issue; any other source failing once
-//!   is refused whole (Q25). A chained source checks every folder from `/`
-//!   too (root reads, Q25);
+//!   is refused whole. A chained source checks every folder from `/`
+//!   too (what root reads);
 //! - only the system source keeps its droplets' folders open, for the one
-//!   payload reader ([`super::payload`], Q27): no other droplet is ever
-//!   applied (D8), unless root sets `local_apply` in repos.yaml: then the
+//!   payload reader ([`super::payload`]): no other droplet is ever
+//!   applied, unless root sets `local_apply` in repos.yaml: then the
 //!   `local_dirs` folders keep theirs too and come first;
 //! - an invalid droplet is reported, never dropped silently;
 //! - the first source given wins (system, then local folders, then git
@@ -25,7 +25,7 @@
 //!   same name twice in one source refuses every copy;
 //! - per source, at most 256 `droplet.yaml`, 4096 entries per folder and
 //!   256 issues: past any of them the whole source is refused, with one
-//!   issue, never read in part (F8, Q23).
+//!   issue, never read in part.
 //!
 //! Discovery only reads: it never writes, never runs a process.
 
@@ -56,7 +56,7 @@ pub const MAX_DROPLET_FILE_BYTES: u64 = 256 * 1024;
 /// Folders deeper than this under a source root are not walked.
 pub const MAX_WALK_DEPTH: usize = 6;
 /// More `droplet.yaml` than this in one source refuse the whole source,
-/// with one issue (F8, Q23).
+/// with one issue.
 pub const MAX_DROPLETS_PER_SOURCE: usize = 256;
 /// A folder holding more entries than this refuses the whole source.
 pub const MAX_DIR_ENTRIES: usize = 4096;
@@ -162,7 +162,7 @@ pub struct SourceSpec {
     /// group or other write bit.
     pub trust: Trust,
     /// Every folder from `/` to `root` is opened without following a link
-    /// and checked with `trust` too (Q25: what root reads).
+    /// and checked with `trust` too (what root reads).
     pub chain: bool,
     /// Its droplets keep their folder open for the payload reader, so they
     /// can be applied: the system source, and the `local_dirs` when
@@ -183,7 +183,7 @@ impl SourceSpec {
     }
 
     /// The git cache of `repo`, already cloned at `path`. One entry that
-    /// fails `trust` refuses the whole cache (Q25).
+    /// fails `trust` refuses the whole cache.
     pub fn git(repo: RepoName, path: PathBuf, trust: Trust) -> Self {
         Self {
             source: DropletSource::Git { repo },
@@ -226,7 +226,7 @@ impl SourceSpec {
     }
 }
 
-/// The only source the real install reads by default (Q25, D8): the
+/// The only source the real install reads by default: the
 /// system folder at `/`, owned by root, every folder from `/` checked. No
 /// git cache, no folder named on the command line.
 pub fn install_sources() -> Vec<SourceSpec> {
@@ -258,8 +258,7 @@ pub fn install_sources_for(local: Option<&LocalApply>) -> Vec<SourceSpec> {
     specs
 }
 
-/// Whether the process runs as root: what root reads is checked from `/`
-/// (Q25).
+/// Whether the process runs as root: what root reads is checked from `/`.
 pub fn running_as_root() -> bool {
     // SAFETY: geteuid has no precondition and cannot fail.
     unsafe { libc::geteuid() == 0 }
@@ -274,7 +273,7 @@ pub fn running_as_root() -> bool {
 /// local folder is owned by root, the user running the command or an
 /// owner of `local_owners`, and read at its own path; the system folder
 /// and the git caches are owned by `trust`. `chained` checks every folder
-/// from `/` too (Q25). The notes name the repositories not cloned, only
+/// from `/` too. The notes name the repositories not cloned, only
 /// with `all_repos`.
 pub fn read_sources(
     config: &crate::repo::config::RepoConfig,
@@ -335,7 +334,7 @@ pub struct DiscoveredDroplet {
     /// The folder its `droplet.yaml` was read from, still open, for the
     /// payload reader: the system source, and a `local_dirs` folder with
     /// `local_apply`. `None` for any other source: its
-    /// payloads can never be read, so it is never applied (D8).
+    /// payloads can never be read, so it is never applied.
     pub access: Option<PayloadAccess>,
 }
 
@@ -568,8 +567,8 @@ fn scan_source(spec: &SourceSpec, found: &mut Vec<DiscoveredDroplet>, issues: &m
     }
 }
 
-/// Walks one source and reads its droplets. A per-source cap passed (F8,
-/// Q23) refuses the whole source: nothing found in it is kept, and the
+/// Walks one source and reads its droplets. A per-source cap passed
+/// refuses the whole source: nothing found in it is kept, and the
 /// error is its one issue.
 fn scan_tree(
     spec: &SourceSpec,
@@ -705,7 +704,7 @@ struct Scan<'a> {
 impl Scan<'_> {
     /// Keeps one issue; past [`MAX_ISSUES_PER_SOURCE`], the source is
     /// refused. In a source other than the system one, an entry that fails
-    /// the trust refuses the whole source (Q25).
+    /// the trust refuses the whole source.
     fn issue(&mut self, path: PathBuf, kind: IssueKind) -> Result<(), IssueKind> {
         if self.spec.refused_whole()
             && matches!(
@@ -988,7 +987,6 @@ mod tests {
         discovery.issues.iter().map(|i| i.kind.clone()).collect()
     }
 
-    // T27
     #[test]
     fn test_only_droplet_yaml_is_a_droplet() {
         let tmp = scratch();
@@ -1012,7 +1010,7 @@ mod tests {
         assert_eq!(found.droplets[0].source, DropletSource::Dir);
     }
 
-    // T27: the camera droplet folder validates, its tuning file is ignored.
+    // The camera droplet folder validates, its tuning file is ignored.
     #[test]
     fn test_camera_fixture_folder_validates() {
         let found = discover(&[dir_spec(fixture("droplets-ipu6"))]);
@@ -1023,7 +1021,7 @@ mod tests {
             .ends_with("intel-ipu6-camera/droplet.yaml"));
     }
 
-    // T10 (core side): the droplet read from a folder is planned on the
+    // Core side: the droplet read from a folder is planned on the
     // matching hardware fixture, once its kernel and package checks have
     // run on the same root; without them it is never planned.
     #[test]
@@ -1055,7 +1053,6 @@ mod tests {
         );
     }
 
-    // T11
     #[test]
     fn test_system_source_writable_by_group_or_others_is_refused() {
         let tmp = scratch();
@@ -1093,7 +1090,6 @@ mod tests {
         );
     }
 
-    // T11
     #[test]
     fn test_system_source_with_untrusted_owner_is_refused() {
         let tmp = scratch();
@@ -1109,7 +1105,6 @@ mod tests {
         assert_eq!(kinds(&found), vec![IssueKind::UntrustedOwner { uid: me }]);
     }
 
-    // T11
     #[test]
     fn test_symlinks_are_not_followed() {
         let tmp = scratch();
@@ -1138,7 +1133,6 @@ mod tests {
         assert_eq!(kinds(&found), vec![IssueKind::SymlinkSkipped]);
     }
 
-    // T12
     #[test]
     fn test_invalid_droplets_are_reported() {
         let tmp = scratch();
@@ -1246,10 +1240,10 @@ mod tests {
         assert_eq!(kinds(&found), vec![IssueKind::NotRegularFile]);
     }
 
-    // T55 (D9): a droplet with `scripts:` is refused in the system source,
+    // A droplet with `scripts:` is refused in the system source,
     // in a git cache and in a folder, and the issue names the reason.
     #[test]
-    fn test_t55_scripts_refused_in_every_source() {
+    fn test_scripts_refused_in_every_source() {
         let tmp = scratch();
         let scripted = |name: &str| {
             format!(
@@ -1288,7 +1282,6 @@ mod tests {
         }
     }
 
-    // T28
     #[test]
     fn test_system_source_wins_over_git() {
         let tmp = scratch();
@@ -1330,7 +1323,6 @@ mod tests {
         assert_eq!(found.errors().count(), 0);
     }
 
-    // T28
     #[test]
     fn test_same_name_twice_in_one_source_refuses_every_copy() {
         let tmp = scratch();
@@ -1358,7 +1350,7 @@ mod tests {
         assert_eq!(found.errors().count(), 2);
     }
 
-    // T28: every git cache counts as one source.
+    // Every git cache counts as one source.
     #[test]
     fn test_same_name_in_two_git_repos_refuses_both() {
         let tmp = scratch();
@@ -1420,7 +1412,7 @@ mod tests {
         text
     }
 
-    // T70 (iii) (F8, Q23): more than 256 droplet.yaml in one source refuse
+    // More than 256 droplet.yaml in one source refuse
     // the whole source, with one issue; other sources are still read.
     #[test]
     fn test_more_than_256_droplets_refuse_the_source() {
@@ -1448,7 +1440,7 @@ mod tests {
         assert_eq!(found.issues.len(), 1);
     }
 
-    // T70 (F8, Q23): a folder with more than 4096 entries refuses the whole
+    // A folder with more than 4096 entries refuses the whole
     // source, with one issue.
     #[test]
     fn test_more_than_4096_entries_in_a_folder_refuse_the_source() {
@@ -1468,7 +1460,7 @@ mod tests {
         assert!(text.contains("more than 4096 entries"), "{text}");
     }
 
-    // T70 (F8, Q23): more than 256 issues in one source refuse the whole
+    // More than 256 issues in one source refuse the whole
     // source, with one issue.
     #[test]
     fn test_more_than_256_issues_refuse_the_source() {
@@ -1518,10 +1510,10 @@ mod tests {
         }
     }
 
-    // T72 (ii), Q25: one folder of a git cache writable by the group
+    // One folder of a git cache writable by the group
     // refuses the whole cache, its other droplets too, with one issue.
     #[test]
-    fn test_t72_git_folder_writable_by_group_refuses_the_cache() {
+    fn test_git_folder_writable_by_group_refuses_the_cache() {
         let tmp = scratch();
         let git = source_root(&tmp, "cache/official");
         put(&git, "a/droplet.yaml", &droplet_yaml("a"));
@@ -1532,13 +1524,13 @@ mod tests {
         assert!(found.issues[0].to_string().contains("writable by group"));
     }
 
-    // T72 (ii), Q25: a droplet.yaml that fails the cache's trust (here
+    // A droplet.yaml that fails the cache's trust (here
     // writable by the group) refuses the whole cache; a cache of an owner
     // the policy does not hold (root only, as under euid 0) is refused at
     // its root. The tests cannot make a file of another owner: the trust is
     // another uid.
     #[test]
-    fn test_t72_git_yaml_of_untrusted_owner_refuses_the_cache() {
+    fn test_git_yaml_of_untrusted_owner_refuses_the_cache() {
         let tmp = scratch();
         let git = source_root(&tmp, "cache/official");
         put(&git, "a/droplet.yaml", &droplet_yaml("a"));
@@ -1582,7 +1574,7 @@ mod tests {
         ));
     }
 
-    // Q25: a chained source checks every folder from `/`: a folder on the
+    // A chained source checks every folder from `/`: a folder on the
     // way writable by the group refuses the source, naming that folder.
     #[test]
     fn test_chain_checks_every_folder_from_the_root() {
@@ -1603,7 +1595,7 @@ mod tests {
         assert_eq!(names(&discover(&[unchained])), vec!["a"]);
     }
 
-    // Q25, condition 1: a chained source is never reached through a link,
+    // A chained source is never reached through a link,
     // at any part of its path.
     #[test]
     fn test_chain_refuses_a_link_on_the_way() {
@@ -1628,10 +1620,10 @@ mod tests {
         assert_eq!(names(&discover(&[unchained])), vec!["a"]);
     }
 
-    // T72 (iii), Q25: the real install reads the system source alone, at
+    // The real install reads the system source alone, at
     // `/`, owned by root, chained.
     #[test]
-    fn test_t72_install_reads_the_system_source_only() {
+    fn test_install_reads_the_system_source_only() {
         let sources = install_sources();
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].source, DropletSource::System);
@@ -1640,7 +1632,7 @@ mod tests {
         assert!(sources[0].chain);
     }
 
-    // D8: only a droplet of the system source keeps its folder open for
+    // Only a droplet of the system source keeps its folder open for
     // the payload reader; git and `--droplets-dir` droplets never do.
     #[test]
     fn test_only_system_droplets_get_payload_access() {

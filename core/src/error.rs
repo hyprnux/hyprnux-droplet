@@ -60,7 +60,7 @@ pub enum DropletError {
     )]
     InvalidRepoName(String),
 
-    /// A repository entry refused before git is started for it (Q18).
+    /// A repository entry refused before git is started for it.
     #[error("{0}: refused")]
     RepoRefused(String),
 
@@ -166,11 +166,11 @@ pub enum DropletError {
     },
 
     /// The installed packages could not be read: a droplet with packages
-    /// is refused before pacman starts (Q28).
+    /// is refused before pacman starts.
     #[error("the pacman database cannot be read ({0}): droplets with packages are refused")]
     PackageDbUnreadable(String),
 
-    /// pacman failed, or a signal was noted while it ran (D10, D11). The
+    /// pacman failed, or a signal was noted while it ran. The
     /// outcome says what was done about it; nothing is retried.
     #[error("pacman {action} failed ({status}): {outcome}")]
     PacmanFailed {
@@ -242,17 +242,17 @@ pub enum DropletError {
         source: serde_yaml::Error,
     },
 
-    /// No install is left to undo (D15, T35): never a success.
+    /// No install is left to undo: never a success.
     #[error("nothing to undo")]
     NothingToUndo,
 
-    /// The last run is not an install that undo can revert (D15, T60):
+    /// The last run is not an install that undo can revert:
     /// nothing is written.
     #[error("{0}")]
     UndoRefused(String),
 
     /// An undo left some droplets of the last install in place, each
-    /// partial with what it kept (D5, Q4, T60).
+    /// partial with what it kept.
     #[error(
         "undo disabled {reverted} of {total} droplets of the last install; left: {left}; \
          run undo again once that is resolved"
@@ -263,7 +263,7 @@ pub enum DropletError {
         left: String,
     },
 
-    /// The run lock is held by another run (D12).
+    /// The run lock is held by another run.
     #[error("another hyprnux-droplet run holds the lock: nothing is done")]
     LockBusy,
 
@@ -271,20 +271,20 @@ pub enum DropletError {
     #[error("{0}: nothing is done")]
     RunRefused(String),
 
-    /// The edition could not be read, or is not one of the closed list
-    /// (Q30, T76, T82). The message says why, and what is not done.
+    /// The edition could not be read, or is not one of the closed list.
+    /// The message says why, and what is not done.
     #[error("{0}")]
     Edition(String),
 
-    /// The real install refused the plan before anything was written
-    /// (Q28, Q29): the message names the droplet and why.
+    /// The real install refused the plan before anything was written:
+    /// the message names the droplet and why.
     #[error("{0}: nothing is installed")]
     InstallRefused(String),
 
     #[error("journal file {path} does not parse: {reason}: refused, nothing is done")]
     JournalInvalid { path: String, reason: String },
 
-    /// A run failed and was rolled back from its journal (D14). `partial`:
+    /// A run failed and was rolled back from its journal. `partial`:
     /// the rollback kept something (a file, a package) or could not finish,
     /// so the droplet is recorded `partial` or its journal is left to
     /// resume: a new run may settle it, whatever the cause was.

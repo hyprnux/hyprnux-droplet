@@ -8,7 +8,7 @@
 //! disable without its history entry, and with a list of packages to keep:
 //!
 //! 1. every patch file, whole file and folder the record holds is removed
-//!    by its proof, as a disable does (D5). A folder that holds other
+//!    by its proof, as a disable does. A folder that holds other
 //!    things is not in the way: it stays, and the new record carries it
 //!    ([`Carried::dirs`]);
 //! 2. if anything else is left (a file edited by hand, a patch recorded
@@ -195,7 +195,7 @@ fn lift(writer: &Writer, applied: &AppliedDroplet) -> Lift {
             }
         } else {
             // A record of another file than the droplet's own patch file
-            // (an install from before C3): its block is lifted by hand.
+            // (an install by an older version): its block is lifted by hand.
             patcher::foreign_left(writer, name, patch).map(|_| {
                 format!(
                     "remove from {path} the block between DROPLET:{name}:BEGIN and \

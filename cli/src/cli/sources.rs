@@ -56,7 +56,7 @@ impl ReadOptions {
 
     /// The edition for a read command: `HYPRNUX_EDITION`, else the
     /// os-release file under the same root, with the same owners as the
-    /// system source; never a default (T76).
+    /// system source; never a default.
     pub fn edition(&self) -> anyhow::Result<Edition> {
         Ok(Edition::for_reading(self.root(), &self.trust())?)
     }
@@ -92,7 +92,7 @@ impl ReadOptions {
     }
 
     /// Whether every folder from `/` to each source is checked too: when
-    /// root reads (Q25).
+    /// root reads.
     fn chained() -> bool {
         discovery::running_as_root()
     }
@@ -104,7 +104,7 @@ impl ReadOptions {
     /// folder is the only source. A local folder is owned by root or the
     /// user running the command (root alone when root reads), and is read
     /// at its own path, even under `--sysroot`. When root reads, every
-    /// source is checked from `/` (Q25). With `local_apply`
+    /// source is checked from `/`. With `local_apply`
     /// the local folders come first and are planned like the system one;
     /// an owner of `local_owners` is trusted for them too.
     pub fn sources(&self, all_repos: bool) -> anyhow::Result<(Vec<SourceSpec>, Vec<String>)> {
@@ -256,10 +256,10 @@ mod tests {
         assert!(broken.state().is_err());
     }
 
-    // T71 (ii): a state file whose package name is a pacman option never
+    // A state file whose package name is a pacman option never
     // loads, so no command that loads it reaches pacman.
     #[test]
-    fn test_t71_state_with_option_as_package_refused() {
+    fn test_state_with_option_as_package_refused() {
         let bad = ReadOptions {
             droplets_dir: None,
             sysroot: Some(fixture("state-bad-package")),
@@ -268,9 +268,9 @@ mod tests {
         assert!(error.contains("--cascade"), "{error}");
     }
 
-    // T61 (state): a state file that is a link is refused, never followed.
+    // State: a state file that is a link is refused, never followed.
     #[test]
-    fn test_t61_state_link_refused() {
+    fn test_state_link_refused() {
         use std::os::unix::fs::{symlink, PermissionsExt};
 
         let root = crate::test_dirs::scratch("cli-state-link-");

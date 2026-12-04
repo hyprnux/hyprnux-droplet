@@ -15,14 +15,14 @@
 //! - `packages.absent`: none of them installed (`PackagePresent`), read
 //!   from the pacman local database folder names.
 //!
-//! Caps hold per run, not per file (F8, Q22): at most 8 bootable kernels,
+//! Caps hold per run, not per file: at most 8 bootable kernels,
 //! 256 entries under `/usr/lib/modules` and 64 MiB of module indexes in
 //! all, else the kernel facts are one error and every kernel check is
 //! blocked; at most 16384 pacman database entries, else the installed
 //! packages are an error; at most 64 notes, then one line for the rest.
 //! Nothing is read in part.
 //!
-//! The boot image (initramfs) is not read here: it needs root (lot 7), so
+//! The boot image (initramfs) is not read here: it needs root, so
 //! a plan says « not checked », never « free ».
 //!
 //! Nothing here writes, runs a process or follows a link.
@@ -48,7 +48,7 @@ pub const MAX_MODULES_DEP_BYTES: u64 = 16 * 1024 * 1024;
 /// A `modules.builtin` larger than this is refused unread.
 pub const MAX_MODULES_BUILTIN_BYTES: u64 = 4 * 1024 * 1024;
 /// More bootable kernels than this make the kernel facts one error, with
-/// no index read (F8, Q22).
+/// no index read.
 pub const MAX_BOOT_KERNELS: usize = 8;
 /// More entries than this under `usr/lib/modules`: the same error.
 pub const MAX_MODULES_DIR_ENTRIES: usize = 256;
@@ -90,7 +90,7 @@ impl ModuleIndex {
     pub fn parse(release: &str, modules_dep: &str, modules_builtin: &str) -> Self {
         let mut index = Self::default();
         for line in modules_builtin.lines() {
-            // A line outside the tree is never `BuiltIn` (Q21).
+            // A line outside the tree is never `BuiltIn`.
             let path = line.trim();
             if !is_in_tree(path) {
                 continue;
@@ -139,7 +139,7 @@ impl ModuleIndex {
 /// A path is in the kernel tree only when it is relative, its first part is
 /// exactly `kernel`, at least one part follows, and no part is `..`, `.` or
 /// empty, with no control character. Nothing is normalised: a path that
-/// would need resolving is outside the tree (F7, Q21).
+/// would need resolving is outside the tree.
 fn is_in_tree(path: &str) -> bool {
     if path.chars().any(char::is_control) {
         return false;
@@ -266,7 +266,7 @@ impl Notes {
 }
 
 /// Bootable kernels under `dir`, or one error when a per-run cap is
-/// passed (F8, Q22): more than [`MAX_MODULES_DIR_ENTRIES`] entries, more
+/// passed: more than [`MAX_MODULES_DIR_ENTRIES`] entries, more
 /// than [`MAX_BOOT_KERNELS`] bootable kernels, or index sizes over
 /// [`MAX_MODULE_INDEX_BYTES_PER_RUN`] in all. Every index is opened and
 /// sized before any is read; nothing is kept from a run that fails.
@@ -460,7 +460,7 @@ fn read_open(file: File, name: &str, max: u64, budget: &mut u64) -> Result<Strin
 
 /// Installed package names under `root` (`/` on a running system), read
 /// from the pacman local database with the same rule and cap as
-/// [`SystemFacts::read`], without starting any program (Q24).
+/// [`SystemFacts::read`], without starting any program.
 pub fn installed_packages(root: &Path) -> Result<BTreeSet<String>, String> {
     read_installed_packages(&root.join(PACMAN_LOCAL_DIR), &mut Notes::default())
 }
@@ -643,7 +643,7 @@ pub fn check(droplet: &Droplet, facts: &SystemFacts) -> SystemVerdict {
 
     if let Err(error) = &facts.kernels {
         // Fail closed: with no kernel facts, neither `min` nor a module
-        // check can pass (F8, Q22).
+        // check can pass.
         if min.is_some() || modules.is_some() {
             reasons.push(BlockReason::KernelsUnreadable {
                 error: error.clone(),
@@ -975,7 +975,7 @@ updates/dkms/intel-ipu6-psys.ko.zst: kernel/drivers/media/pci/intel/ipu6/intel-i
         assert_eq!(series_not_covered(&spec, &unreadable), None);
     }
 
-    // T14: only the kernel folder with a vmlinuz counts
+    // Only the kernel folder with a vmlinuz counts
     #[test]
     fn test_only_kernels_with_vmlinuz_count() {
         let tmp = scratch();
@@ -999,7 +999,7 @@ updates/dkms/intel-ipu6-psys.ko.zst: kernel/drivers/media/pci/intel/ipu6/intel-i
         );
     }
 
-    // T14 on the static fixture: its old kernel has no vmlinuz
+    // On the static fixture: its old kernel has no vmlinuz
     #[test]
     fn test_sysroot_fixture_has_one_boot_kernel() {
         let facts = SystemFacts::read(&fixture("sysfs-ipu6"));
@@ -1012,7 +1012,7 @@ updates/dkms/intel-ipu6-psys.ko.zst: kernel/drivers/media/pci/intel/ipu6/intel-i
         assert!(!installed.contains("example-camera-dkms"));
     }
 
-    // T15: a DKMS copy under updates/ masks the in-tree module
+    // A DKMS copy under updates/ masks the in-tree module
     #[test]
     fn test_dkms_copy_masks_in_tree_module() {
         let tmp = scratch();
@@ -1042,7 +1042,7 @@ updates/dkms/intel-ipu6-psys.ko.zst: kernel/drivers/media/pci/intel/ipu6/intel-i
             .contains("updates/dkms/ov08x40.ko.zst"));
     }
 
-    // T15: under kernel/ the module is free
+    // Under kernel/ the module is free
     #[test]
     fn test_in_tree_module_is_free() {
         let tmp = scratch();
@@ -1056,7 +1056,7 @@ updates/dkms/intel-ipu6-psys.ko.zst: kernel/drivers/media/pci/intel/ipu6/intel-i
         );
     }
 
-    // T16: `-` and `_` name the same module, both ways
+    // `-` and `_` name the same module, both ways
     #[test]
     fn test_dash_and_underscore_are_the_same_module() {
         let index = ModuleIndex::parse("7.3.0", IN_TREE_DEP, "");
@@ -1079,7 +1079,7 @@ updates/dkms/intel-ipu6-psys.ko.zst: kernel/drivers/media/pci/intel/ipu6/intel-i
         );
     }
 
-    // T29: built in only is free; found nowhere is its own reason; a psys
+    // Built in only is free; found nowhere is its own reason; a psys
     // copy under updates/ is ExternalModule
     #[test]
     fn test_builtin_missing_and_external() {
@@ -1191,7 +1191,7 @@ updates/dkms/intel-ipu6-psys.ko.zst: kernel/drivers/media/pci/intel/ipu6/intel-i
         }
     }
 
-    // T69 (F7, Q21): a `modules.dep` path with a `..`, `.` or empty part is
+    // A `modules.dep` path with a `..`, `.` or empty part is
     // outside the tree, never normalised; every case is checked before the
     // test fails, so the red run lists them all.
     #[test]
@@ -1235,7 +1235,7 @@ updates/dkms/intel-ipu6-psys.ko.zst: kernel/drivers/media/pci/intel/ipu6/intel-i
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    // T69 (F7, Q21): the predicate itself, on every shape it must refuse.
+    // The predicate itself, on every shape it must refuse.
     #[test]
     fn test_in_tree_predicate_is_strict() {
         let mut wrong = Vec::new();
@@ -1270,7 +1270,7 @@ updates/dkms/intel-ipu6-psys.ko.zst: kernel/drivers/media/pci/intel/ipu6/intel-i
         assert!(is_in_tree("kernel/x.ko"));
     }
 
-    // T69 (F7, Q21): a `modules.builtin` line outside kernel/ is never
+    // A `modules.builtin` line outside kernel/ is never
     // BuiltIn; an in-tree path stays InTree.
     #[test]
     fn test_builtin_line_outside_the_tree_is_not_builtin() {
@@ -1311,7 +1311,7 @@ updates/dkms/intel-ipu6-psys.ko.zst: kernel/drivers/media/pci/intel/ipu6/intel-i
         assert_eq!(builtin.locate(&module("x")), ModuleLocation::BuiltIn);
     }
 
-    // T69 (F7, Q21): both checks fail closed on such lines.
+    // Both checks fail closed on such lines.
     #[test]
     fn test_checks_block_on_dot_parts_and_outside_builtin() {
         let release = "7.3.0-1-test";
@@ -1577,7 +1577,7 @@ updates/dkms/intel-ipu6-psys.ko.zst: kernel/drivers/media/pci/intel/ipu6/intel-i
         }
     }
 
-    // T70 (i) (F8, Q22): more than 8 bootable kernels make the kernel facts
+    // More than 8 bootable kernels make the kernel facts
     // one error; every droplet with a kernel check is blocked, none read.
     #[test]
     fn test_more_than_eight_boot_kernels_block_kernel_checks() {
@@ -1620,9 +1620,9 @@ updates/dkms/intel-ipu6-psys.ko.zst: kernel/drivers/media/pci/intel/ipu6/intel-i
             .unwrap()
     }
 
-    // T70 (ii) (F8, Q22): the module indexes of all kernels share one
+    // The module indexes of all kernels share one
     // 64 MiB budget, checked on their sizes before any is read: the run
-    // reads no index byte (review R7).
+    // reads no index byte.
     #[test]
     fn test_module_index_budget_is_per_run() {
         let tmp = scratch();
@@ -1645,7 +1645,7 @@ updates/dkms/intel-ipu6-psys.ko.zst: kernel/drivers/media/pci/intel/ipu6/intel-i
         );
     }
 
-    // T70 (F8, Q22): more than 256 entries under usr/lib/modules make the
+    // More than 256 entries under usr/lib/modules make the
     // kernel facts one error, whatever the entries are.
     #[test]
     fn test_more_than_256_module_folder_entries_block_kernel_checks() {
@@ -1664,7 +1664,7 @@ updates/dkms/intel-ipu6-psys.ko.zst: kernel/drivers/media/pci/intel/ipu6/intel-i
         assert!(reason.contains("more than 256 entries"), "{reason}");
     }
 
-    // T70 (iv) (F8, Q22): at most 64 notes, then one line that counts the
+    // At most 64 notes, then one line that counts the
     // rest.
     #[test]
     fn test_notes_are_capped_with_a_summary_line() {
@@ -1688,7 +1688,7 @@ updates/dkms/intel-ipu6-psys.ko.zst: kernel/drivers/media/pci/intel/ipu6/intel-i
         assert_eq!(facts.notes[64], "skipped entries not listed: 6");
     }
 
-    // T70 (F8, Q22): more than 16384 entries in the pacman local database
+    // More than 16384 entries in the pacman local database
     // make `packages` an error; `packages.absent` is then blocked.
     #[test]
     fn test_more_than_16384_pacman_entries_is_an_error() {

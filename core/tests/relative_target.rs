@@ -1,4 +1,4 @@
-//! T45: a relative patch target never reaches the current folder of the
+//! A relative patch target never reaches the current folder of the
 //! process. Its own test binary: the current folder is global to the
 //! process. The patcher takes a `PatchTarget`, which only holds the
 //! absolute `/etc/hyprnux/hyprland.d/40-droplet-<name>.lua`: a relative
@@ -26,7 +26,7 @@ fn listing(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
 }
 
 #[test]
-fn test_t45_relative_target_leaves_current_folder_alone() {
+fn test_relative_target_leaves_current_folder_alone() {
     let tmp = tempfile::TempDir::new().unwrap();
     let cwd = tmp.path().join("cwd");
     fs::create_dir_all(cwd.join("etc/hyprnux/hyprland.d")).unwrap();

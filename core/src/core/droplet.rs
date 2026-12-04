@@ -10,16 +10,16 @@ use super::types::{
 };
 use crate::error::DropletError;
 
-/// Most patches per droplet: its one `40-droplet-<name>.lua` (D1, D20).
+/// Most patches per droplet: its one `40-droplet-<name>.lua`.
 pub const MAX_PATCHES: usize = 1;
-/// Most `files:` entries per droplet (D20).
+/// Most `files:` entries per droplet.
 pub const MAX_FILES: usize = 16;
-/// Most package names per droplet, every list together (D20).
+/// Most package names per droplet, every list together.
 pub const MAX_PACKAGES: usize = 64;
 /// Most modules one `kernel.dkms_built` lists.
 pub const MAX_DKMS_MODULES: usize = 16;
 
-/// Why a droplet with `scripts:` never loads (D9).
+/// Why a droplet with `scripts:` never loads.
 const SCRIPTS_REFUSED: &str = "`scripts:` is refused: a droplet never runs scripts";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,7 +42,7 @@ pub struct Droplet {
     /// Read-only module checks on every bootable kernel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel: Option<KernelSpec>,
-    /// At most one: the droplet's own `40-droplet-<name>.lua` (D1).
+    /// At most one: the droplet's own `40-droplet-<name>.lua`.
     #[serde(default)]
     pub patches: BTreeMap<PatchTarget, PatchConfig>,
     /// Whole files the engine would create under the `files:` allow-list.
@@ -50,7 +50,7 @@ pub struct Droplet {
     pub files: Vec<FileSpec>,
     #[serde(default)]
     pub packages: PackageSpec,
-    /// Always empty: `scripts:` is refused on load in every source (D9).
+    /// Always empty: `scripts:` is refused on load in every source.
     /// The field stays until the script runner is removed.
     #[serde(default, skip_serializing, deserialize_with = "refuse_scripts")]
     pub scripts: ScriptSpec,
@@ -65,7 +65,7 @@ fn refuse_scripts<'de, D: Deserializer<'de>>(_: D) -> Result<ScriptSpec, D::Erro
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Conditions {
-    /// The closed list only (T83): any other word refuses the droplet.
+    /// The closed list only: any other word refuses the droplet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edition: Option<Vec<Edition>>,
     /// Checked on the bootable kernels (`/usr/lib/modules/<release>/` with a
@@ -133,9 +133,9 @@ pub struct DkmsBuilt {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PatchConfig {
-    /// `append` only (D1); the other modes are refused by `validate`.
+    /// `append` only; the other modes are refused by `validate`.
     pub mode: PatchMode,
-    /// Patch content, inside the droplet folder (D16).
+    /// Patch content, inside the droplet folder.
     pub file: RelPath,
     /// `pattern`, `start`, `end` and `comment_style` belong to the other
     /// modes: refused by `validate`.
@@ -182,7 +182,7 @@ impl PackageSpec {
 }
 
 /// One `files:` entry: a whole file copied from the droplet folder to an
-/// allowed target, created only (D3, D16).
+/// allowed target, created only.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileSpec {
@@ -502,10 +502,10 @@ mod kernel_schema_tests {
         assert!(droplet.needs_system_check());
     }
 
-    // T83: `conditions.edition` takes the closed list only; `core` (the
+    // `conditions.edition` takes the closed list only; `core` (the
     // old name of community) and any other word refuse the droplet.
     #[test]
-    fn test_t83_unknown_edition_in_conditions_refused() {
+    fn test_unknown_edition_in_conditions_refused() {
         for bad in ["core", "Pro", "x"] {
             let result = parse(&format!("conditions:\n  edition: [{bad}]\n"));
             assert!(result.is_err(), "{bad} accepted");
@@ -614,7 +614,7 @@ mod kernel_schema_tests {
     }
 }
 
-/// Load-time rules of lot 5, commit C1: names, patch targets, payload
+/// Load-time rules: names, patch targets, payload
 /// paths, `files:` entries, refused `scripts:` and bounds. Loading only
 /// parses: nothing here opens a payload or a target.
 #[cfg(test)]
@@ -661,10 +661,10 @@ mod load_rules_tests {
         found
     }
 
-    // T44: every patch key but the droplet's own 40-droplet file is
+    // Every patch key but the droplet's own 40-droplet file is
     // refused on load, and only `append` loads.
     #[test]
-    fn test_t44_patch_targets_outside_the_allow_list_refused() {
+    fn test_patch_targets_outside_the_allow_list_refused() {
         for key in [
             "hyprland.conf",
             "./x.lua",
@@ -717,16 +717,16 @@ mod load_rules_tests {
         }
     }
 
-    // T46 (red first, Q20): an absolute `file:` used to load, and the real
+    // An absolute `file:` used to load, and the real
     // install joined it to the droplet folder, which keeps the absolute
     // path: a file outside the droplet ended up in the target.
     #[test]
-    fn test_t46_patch_file_outside_the_droplet_refused_on_load() {
+    fn test_patch_file_outside_the_droplet_refused_on_load() {
         let tmp = tempfile::tempdir().unwrap();
         let droplet_dir = tmp.path().join("droplet");
         fs::create_dir(&droplet_dir).unwrap();
         let outside = tmp.path().join("outside.txt");
-        fs::write(&outside, "T46-OUTSIDE-CONTENT\n").unwrap();
+        fs::write(&outside, "OUTSIDE-CONTENT\n").unwrap();
         let own = "/etc/hyprnux/hyprland.d/40-droplet-t.lua";
         let yaml = format!(
             "{}patches:\n  \"{own}\":\n    mode: append\n    file: \"{}\"\n",
@@ -766,10 +766,10 @@ mod load_rules_tests {
         }
     }
 
-    // T53: the droplet name enters a root path: one ASCII shape only, on
+    // The droplet name enters a root path: one ASCII shape only, on
     // deserialization, in `name:` and in every list of names.
     #[test]
-    fn test_t53_droplet_names_validated_on_load() {
+    fn test_droplet_names_validated_on_load() {
         let long = "a".repeat(65);
         for name in [
             "../x",
@@ -795,9 +795,9 @@ mod load_rules_tests {
         }
     }
 
-    // T54, load part: a package name never reads as a pacman option.
+    // Load part: a package name never reads as a pacman option.
     #[test]
-    fn test_t54_package_names_validated_on_load() {
+    fn test_package_names_validated_on_load() {
         for list in ["install", "suggest_remove", "optional"] {
             for bad in ["--overwrite=*", "-dd", "a b", "A", ""] {
                 let yaml = format!("{}packages:\n  {list}: [\"{bad}\"]\n", head("t"));
@@ -815,9 +815,9 @@ mod load_rules_tests {
         assert_eq!(droplet.packages.optional[0].as_str(), "nvtop");
     }
 
-    // T55 (load part): `scripts:` is refused, whatever it holds.
+    // Load part: `scripts:` is refused, whatever it holds.
     #[test]
-    fn test_t55_scripts_refused_on_load() {
+    fn test_scripts_refused_on_load() {
         for tail in [
             "scripts:\n  post_apply: scripts/post-apply.sh\n",
             "scripts:\n  pre_remove: scripts/x.sh\n",
@@ -831,11 +831,11 @@ mod load_rules_tests {
         }
     }
 
-    // T77 (security addition on Q7): `files:` loads under the two allowed
+    // `files:` loads under the two allowed
     // folders only; the one sub-folder under /etc/libcamera/ipa/ follows
     // the file name rule (no `.`, `..` or empty part, never two levels).
     #[test]
-    fn test_t77_files_sub_folder_follows_the_name_rule() {
+    fn test_files_sub_folder_follows_the_name_rule() {
         let entry = |target: &str| {
             format!(
                 "{}files:\n  - source: files/x.yaml\n    target: \"{target}\"\n",
@@ -866,7 +866,7 @@ mod load_rules_tests {
         }
     }
 
-    // D3, D16, D20 on load: `files:` target, source and mode.
+    // On load: `files:` target, source and mode.
     #[test]
     fn test_files_entries_validated_on_load() {
         let entry = |source: &str, target: &str, mode: &str| {
@@ -941,7 +941,7 @@ mod load_rules_tests {
         assert!(parse(&unknown).is_err());
     }
 
-    // D20 on load: 16 files and 64 package names at most.
+    // On load: 16 files and 64 package names at most.
     #[test]
     fn test_bounds_refused_on_load() {
         let files = |n: usize| {
@@ -980,11 +980,11 @@ mod load_rules_tests {
         assert!(parse(&split).is_err());
     }
 
-    // T49: every fixture under tests/fixtures loads, its patch targets are
+    // Every fixture under tests/fixtures loads, its patch targets are
     // in the allow-list; every case under tests/fixtures-invalid is refused
     // with its own reason.
     #[test]
-    fn test_t49_fixtures_load_and_invalid_fixtures_refused() {
+    fn test_fixtures_load_and_invalid_fixtures_refused() {
         let valid = cases("fixtures");
         assert!(valid.len() >= 3, "{valid:?}");
         for (case, file) in &valid {
@@ -1029,10 +1029,10 @@ mod load_rules_tests {
         }
     }
 
-    // T50 (P6, Q17): every `.lua` patch of a fixture, wrapped in the
+    // Every `.lua` patch of a fixture, wrapped in the
     // patcher markers, parses with /usr/bin/luac -p. A missing luac fails.
     #[test]
-    fn test_t50_fixture_lua_patches_parse_with_luac() {
+    fn test_fixture_lua_patches_parse_with_luac() {
         let tmp = tempfile::tempdir().unwrap();
         let mut checked = 0;
         for (case, file) in cases("fixtures") {

@@ -1,6 +1,6 @@
-//! The one payload reader (Q27, Q15, D16, D20): the `file:` of a patch and
+//! The one payload reader: the `file:` of a patch and
 //! the `source` of `files:` are read here, and nowhere else, for the real
-//! install (C8).
+//! install.
 //!
 //! A payload is opened from the folder its `droplet.yaml` was read from,
 //! still open since discovery: never by a path string reopened, so the
@@ -13,7 +13,7 @@
 //! same file, and read once, up to the bound. The same buffer is hashed and
 //! handed on to be written.
 //!
-//! Only the system source keeps its folders open (D8): a droplet of a git
+//! Only the system source keeps its folders open: a droplet of a git
 //! cache or of `--droplets-dir` has no [`PayloadAccess`], so its payloads
 //! can never be read.
 
@@ -29,9 +29,9 @@ use super::discovery::{at_os, is_link, open_dir, read_yaml, Trust};
 use super::types::{DropletName, RelPath};
 use crate::error::DropletError;
 
-/// Largest payload, in bytes (D20).
+/// Largest payload, in bytes.
 pub const MAX_PAYLOAD_BYTES: u64 = 64 * 1024;
-/// Flags of the one open that reads a payload (Q27): never through a link,
+/// Flags of the one open that reads a payload: never through a link,
 /// never waiting on a FIFO, never inherited by a program.
 pub const PAYLOAD_OPEN_FLAGS: libc::c_int = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
 /// Flags of the hold that checks a payload before it is opened: names the
@@ -77,7 +77,7 @@ impl PayloadAccess {
     }
 
     /// Reads `droplet.yaml` again from the same folder and checks it is
-    /// still the one planned (T66): changed, missing or refused → error.
+    /// still the one planned: changed, missing or refused → error.
     pub fn check_yaml(&self) -> Result<(), DropletError> {
         let refuse = |reason: String| DropletError::PayloadRefused {
             path: format!("droplet.yaml of droplet '{}'", self.droplet),
@@ -262,9 +262,9 @@ mod tests {
         }
     }
 
-    // T73: the flags of the one open that reads a payload.
+    // The flags of the one open that reads a payload.
     #[test]
-    fn test_t73_open_flags() {
+    fn test_payload_open_flags() {
         assert_eq!(
             PAYLOAD_OPEN_FLAGS,
             libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC
@@ -272,7 +272,7 @@ mod tests {
         assert_eq!(HOLD_FLAGS & libc::O_PATH, libc::O_PATH);
     }
 
-    // Q27: a regular payload is read whole; the sha256 is that of the
+    // A regular payload is read whole; the sha256 is that of the
     // same bytes.
     #[test]
     fn test_payload_read_and_hashed() {
@@ -283,9 +283,9 @@ mod tests {
         assert_eq!(payload.sha256, hex::encode(Sha256::digest(b"a: 1\n")));
     }
 
-    // T73: exactly 64 KiB is read; one byte more is refused.
+    // Exactly 64 KiB is read; one byte more is refused.
     #[test]
-    fn test_t73_payload_bound() {
+    fn test_payload_bound() {
         let (tmp, cam) = system_tree();
         let access = access(&tmp);
         put(
@@ -303,18 +303,18 @@ mod tests {
         assert_refused(access.read(&rel("files/a.yaml")), "larger than 65536 bytes");
     }
 
-    // T73: a payload that is a link is refused, never followed.
+    // A payload that is a link is refused, never followed.
     #[test]
-    fn test_t73_payload_link_refused() {
+    fn test_payload_link_refused() {
         let (tmp, cam) = system_tree();
         put(&cam.join("real.yaml"), b"a: 1\n");
         symlink(cam.join("real.yaml"), cam.join("files/a.yaml")).unwrap();
         assert_refused(access(&tmp).read(&rel("files/a.yaml")), "is a link");
     }
 
-    // T73: a folder on the way that is a link is refused too.
+    // A folder on the way that is a link is refused too.
     #[test]
-    fn test_t73_folder_link_refused() {
+    fn test_folder_link_refused() {
         let (tmp, cam) = system_tree();
         fs::create_dir(cam.join("files/real")).unwrap();
         put(&cam.join("files/real/a.yaml"), b"a: 1\n");
@@ -325,9 +325,9 @@ mod tests {
         );
     }
 
-    // T73: a FIFO without a writer is refused at once, never waited on.
+    // A FIFO without a writer is refused at once, never waited on.
     #[test]
-    fn test_t73_fifo_refused_without_waiting() {
+    fn test_fifo_refused_without_waiting() {
         let (tmp, cam) = system_tree();
         let path = CString::new(cam.join("files/a.yaml").as_os_str().as_bytes()).unwrap();
         // SAFETY: path is NUL-terminated and only read by mkfifo.
@@ -338,9 +338,9 @@ mod tests {
         );
     }
 
-    // T73: a payload with two hard links is refused.
+    // A payload with two hard links is refused.
     #[test]
-    fn test_t73_two_hard_links_refused() {
+    fn test_two_hard_links_refused() {
         let (tmp, cam) = system_tree();
         put(&cam.join("files/a.yaml"), b"a: 1\n");
         fs::hard_link(cam.join("files/a.yaml"), cam.join("files/b.yaml")).unwrap();
@@ -350,9 +350,9 @@ mod tests {
         );
     }
 
-    // T73: a payload writable by the group is refused.
+    // A payload writable by the group is refused.
     #[test]
-    fn test_t73_group_writable_payload_refused() {
+    fn test_group_writable_payload_refused() {
         let (tmp, cam) = system_tree();
         put(&cam.join("files/a.yaml"), b"a: 1\n");
         fs::set_permissions(cam.join("files/a.yaml"), fs::Permissions::from_mode(0o664)).unwrap();
@@ -362,9 +362,9 @@ mod tests {
         );
     }
 
-    // T73: `files/` writable by the group is refused, before the file.
+    // `files/` writable by the group is refused, before the file.
     #[test]
-    fn test_t73_group_writable_folder_refused() {
+    fn test_group_writable_folder_refused() {
         let (tmp, cam) = system_tree();
         put(&cam.join("files/a.yaml"), b"a: 1\n");
         fs::set_permissions(cam.join("files"), fs::Permissions::from_mode(0o775)).unwrap();
@@ -374,11 +374,11 @@ mod tests {
         );
     }
 
-    // T73: a payload of an owner the source does not trust is refused. The
+    // A payload of an owner the source does not trust is refused. The
     // tests cannot make a file of another owner, so the trust is taken
     // away from the user running them after discovery.
     #[test]
-    fn test_t73_untrusted_owner_refused() {
+    fn test_untrusted_owner_refused() {
         let (tmp, cam) = system_tree();
         put(&cam.join("a.yaml"), b"a: 1\n");
         let mut access = access(&tmp);
@@ -391,7 +391,7 @@ mod tests {
         );
     }
 
-    // T66 (reader side): the yaml read again from the same folder must be
+    // Reader side: the yaml read again from the same folder must be
     // the one planned; replaced, it is refused.
     #[test]
     fn test_yaml_checked_again_from_the_same_folder() {
@@ -406,7 +406,7 @@ mod tests {
         assert!(error.contains("changed since the plan"), "{error}");
     }
 
-    // Q27: the folder is the one discovery read, never a path reopened:
+    // The folder is the one discovery read, never a path reopened:
     // moving the droplet folder away does not change what is read.
     #[test]
     fn test_payload_read_from_the_folder_discovery_opened() {

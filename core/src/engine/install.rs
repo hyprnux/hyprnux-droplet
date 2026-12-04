@@ -1,4 +1,4 @@
-//! The real install (C8, Q28, Q29): the steps of the
+//! The real install: the steps of the
 //! shared [`Plan`], in its order, and nothing else.
 //!
 //! The caller holds the run lock and has read, at `/`, in this same run,
@@ -14,7 +14,7 @@
 //!    install is refused, nothing is written;
 //! 2. [`prepare`]: every payload read by the one payload reader, then every
 //!    `droplet.yaml` read again from its open folder and compared with the
-//!    one planned (T66) → any refusal stops the install before any write;
+//!    one planned → any refusal stops the install before any write;
 //! 3. [`apply`]: each droplet journaled by [`journal::apply_droplet_in`],
 //!    in order, under one command id. A droplet the state already records
 //!    (an upgrade, a downgrade or a repair) is taken out first by
@@ -25,10 +25,9 @@
 //!    journal a failure leaves behind stops the loop: the next run finishes
 //!    that one first.
 //!
-//! Patches, `files:` and packages are all written since C9, which lifted
-//! the guard of lot 5 once both security conditions held: this install
-//! reads the system source only, and disable removes only the packages an
-//! install added. [`crate::engine::disable::undo`] reverts the last one.
+//! Patches, `files:` and packages are all written: this install reads the
+//! system source only, and disable removes only the packages an install
+//! added. [`crate::engine::disable::undo`] reverts the last one.
 //!
 //! With `local_apply` set by root in repos.yaml, the
 //! `local_dirs` folders are read first and their droplets are applied like
@@ -92,7 +91,7 @@ pub fn install(
 }
 
 /// The droplets of the plan's steps, in its order, as discovered, after
-/// the last checks before any write (Q29). Pure.
+/// the last checks before any write. Pure.
 pub fn select_for_install<'a>(
     plan: &Plan,
     discovery: &'a Discovery,
@@ -150,7 +149,7 @@ pub fn select_for_install<'a>(
 }
 
 /// Reads every payload of `selected` by its open folder, then checks every
-/// `droplet.yaml` is still the one planned (T66). Writes nothing.
+/// `droplet.yaml` is still the one planned. Writes nothing.
 pub fn prepare(selected: &[&DiscoveredDroplet]) -> Result<Vec<DropletWrites>, DropletError> {
     let mut all = Vec::new();
     for found in selected {
@@ -725,10 +724,10 @@ mod tests {
         }
     }
 
-    // T75 (i): the real install applies exactly the steps of the plan the
+    // The real install applies exactly the steps of the plan the
     // dry run prints, in the same order, and records each one.
     #[test]
-    fn test_t75_real_install_applies_the_plan_steps_in_order() {
+    fn test_real_install_applies_the_plan_steps_in_order() {
         let b = Bench::new();
         b.system("c-base", "packages:\n  install: [t-base]\n");
         b.system(
@@ -779,11 +778,11 @@ mod tests {
         }
     }
 
-    // T56, T65: a git droplet next to the system one is listed excluded by
+    // A git droplet next to the system one is listed excluded by
     // the plan, never applied; its packages never reach pacman. The system
     // copy is applied.
     #[test]
-    fn test_t56_t65_git_droplet_listed_never_applied() {
+    fn test_git_droplet_listed_never_applied() {
         let b = Bench::new();
         b.system("cam", "packages:\n  install: [t-cam]\n");
         b.droplet(
@@ -834,11 +833,11 @@ mod tests {
             .is_applied(&DropletName::new("gitcam".to_string()).unwrap()));
     }
 
-    // T65: a plan whose step is not a system droplet (a `--droplets-dir`
+    // A plan whose step is not a system droplet (a `--droplets-dir`
     // preview, a git droplet) is refused whole by the real install, before
     // anything is written or installed.
     #[test]
-    fn test_t65_non_system_step_refused_nothing_written() {
+    fn test_non_system_step_refused_nothing_written() {
         let b = Bench::new();
         b.droplet(
             "home/local",
@@ -936,10 +935,10 @@ mod tests {
         );
     }
 
-    // T74 (i): the pacman database cannot be read → a droplet with
+    // The pacman database cannot be read → a droplet with
     // packages is refused, pacman never started, nothing written.
     #[test]
-    fn test_t74_unreadable_package_db_refuses_droplet_with_packages() {
+    fn test_unreadable_package_db_refuses_droplet_with_packages() {
         let b = Bench::new();
         b.system("plain", "");
         b.system("cam", "packages:\n  install: [t-cam]\n");
@@ -979,10 +978,10 @@ mod tests {
         assert!(b.state().applied_droplets.is_empty());
     }
 
-    // T74 (iii): a kernel too old excludes the droplet from the plan, so
+    // A kernel too old excludes the droplet from the plan, so
     // from the real install too: nothing applied.
     #[test]
-    fn test_t74_kernel_too_old_excluded_on_both_sides() {
+    fn test_kernel_too_old_excluded_on_both_sides() {
         let b = Bench::new();
         b.system(
             "cam",
@@ -1020,11 +1019,11 @@ mod tests {
         assert!(pacman.calls.borrow().is_empty());
     }
 
-    // T75 (iii): facts on which the droplet's checks do not pass (here the
+    // Facts on which the droplet's checks do not pass (here the
     // package database turned unreadable) refuse the planned step, before
     // anything is written.
     #[test]
-    fn test_t75_unchecked_verdict_refused_nothing_written() {
+    fn test_unchecked_verdict_refused_nothing_written() {
         let b = Bench::new();
         b.system("cam", "packages:\n  absent: [t-old-dkms]\n");
         let discovery = b.discover(false);
@@ -1064,10 +1063,10 @@ mod tests {
         assert!(b.state().applied_droplets.is_empty());
     }
 
-    // T66: the droplet.yaml changed after the plan → refused before any
+    // The droplet.yaml changed after the plan → refused before any
     // write; the packages never reach pacman.
     #[test]
-    fn test_t66_yaml_changed_since_the_plan_refused() {
+    fn test_yaml_changed_since_the_plan_refused() {
         let b = Bench::new();
         let folder = b.system("cam", "packages:\n  install: [t-cam]\n");
         let discovery = b.discover(false);
@@ -1124,10 +1123,10 @@ mod tests {
         )
     }
 
-    // Q27: the payloads are read from the folder the yaml was read from,
+    // The payloads are read from the folder the yaml was read from,
     // and the buffers read are the ones handed on to be written.
     #[test]
-    fn test_q27_prepare_reads_each_payload_from_the_open_folder() {
+    fn test_prepare_reads_each_payload_from_the_open_folder() {
         let b = Bench::new();
         let folder = payload_droplet(&b);
         let discovery = b.discover(false);
@@ -1142,10 +1141,10 @@ mod tests {
         assert_eq!(writes[0].repo, "system");
     }
 
-    // T66, T73: a payload turned into a link, or a yaml changed, after the
+    // A payload turned into a link, or a yaml changed, after the
     // plan → refused before any write.
     #[test]
-    fn test_t66_payload_or_yaml_changed_after_the_plan_refused() {
+    fn test_payload_or_yaml_changed_after_the_plan_refused() {
         let b = Bench::new();
         let folder = payload_droplet(&b);
         let discovery = b.discover(false);
@@ -1169,10 +1168,10 @@ mod tests {
         assert!(error.contains("changed since the plan"), "{error}");
     }
 
-    // C9, the guard of lot 5 lifted: a planned droplet with patches and
+    // A planned droplet with patches and
     // files is applied by the real install, its patch and file written.
     #[test]
-    fn test_c9_planned_droplet_with_payloads_applied() {
+    fn test_planned_droplet_with_payloads_applied() {
         let b = Bench::new();
         payload_droplet(&b);
         let discovery = b.discover(false);
@@ -1256,11 +1255,11 @@ mod tests {
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
     }
 
-    // T34: install then undo → the tree and the packages of before. The
+    // Install then undo → the tree and the packages of before. The
     // package installed before the install stays; the history ends with
     // the undo, so a second undo has nothing to undo.
     #[test]
-    fn test_t34_install_then_undo_gives_back_the_tree_and_packages() {
+    fn test_install_then_undo_gives_back_the_tree_and_packages() {
         let b = Bench::new();
         full_droplet(&b);
         let w = b.writer();
@@ -1305,11 +1304,11 @@ mod tests {
         ));
     }
 
-    // T60 (ii), D5: a file changed since the install is kept by undo: its
+    // A file changed since the install is kept by undo: its
     // droplet stays partial with that file, its folder and its packages;
     // the rest of the install is undone, and undo says what was kept.
     #[test]
-    fn test_t60_undo_keeps_a_changed_file_partial() {
+    fn test_undo_keeps_a_changed_file_partial() {
         let b = Bench::new();
         full_droplet(&b);
         let w = b.writer();
@@ -1351,7 +1350,7 @@ mod tests {
         assert_eq!(state.history.last().unwrap().operation, "install");
     }
 
-    // Security C1: two droplets of the same name stop the install.
+    // Two droplets of the same name stop the install.
     #[test]
     fn test_duplicate_name_refused() {
         let b = Bench::new();
@@ -1546,11 +1545,11 @@ mod tests {
         assert!(state_names(&b).is_empty());
     }
 
-    // T47: a state record whose patch target is relative, or not the
+    // A state record whose patch target is relative, or not the
     // droplet's own file, is never written by disable: every file stays
     // as it was, whatever the record says.
     #[test]
-    fn test_t47_disable_writes_nothing_to_a_bad_recorded_target() {
+    fn test_disable_writes_nothing_to_a_bad_recorded_target() {
         let b = Bench::new();
         let w = b.writer();
         fs::create_dir_all(b.dir.path().join("etc/x")).unwrap();
@@ -2349,7 +2348,7 @@ mod tests {
         assert_eq!(sorted(&now.packages_added), ["t-keep", "t-new"]);
     }
 
-    // T58 for a replacement: a cut at each checkpoint of the laying
+    // For a replacement: a cut at each checkpoint of the laying
     // down, once the old version is out, then the next run: the journal is
     // resumed, the plan says install (nothing recorded), repair (partial) or
     // nothing (the cut came after the record), and the run after it ends with

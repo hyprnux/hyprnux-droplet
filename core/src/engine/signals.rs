@@ -1,4 +1,4 @@
-//! Signals noted while the package manager runs (D11, Q9).
+//! Signals noted while the package manager runs.
 //!
 //! While pacman runs, `SIGINT`, `SIGTERM`, `SIGHUP` and `SIGQUIT` sent to
 //! the engine are noted, never ignored: a handler records them, so the
@@ -136,10 +136,10 @@ mod tests {
         current.sa_sigaction
     }
 
-    // Q9: while noting, each signal has the noting handler, never
+    // While noting, each signal has the noting handler, never
     // SIG_IGN; nested values keep it; the last one puts the old back.
     #[test]
-    fn test_q9_signals_noted_never_ignored_then_restored() {
+    fn test_signals_noted_never_ignored_then_restored() {
         let _serial = serial();
         let before: Vec<_> = NOTED.iter().map(|s| action(*s)).collect();
         let handler = note as extern "C" fn(libc::c_int) as libc::sighandler_t;

@@ -328,13 +328,11 @@ mod acpi_tests {
         hw
     }
 
-    // T1
     #[test]
     fn test_acpi_present_node_matches() {
         assert!(acpi("OVTI08F4", AcpiStatusRule::Present).matches(&fixture()));
     }
 
-    // T2
     #[test]
     fn test_acpi_status_zero_never_matches() {
         let hw = fixture();
@@ -342,14 +340,12 @@ mod acpi_tests {
         assert!(!acpi("INT3472", AcpiStatusRule::Functional).matches(&hw));
     }
 
-    // T3
     #[test]
     fn test_acpi_one_instance_out_of_several_is_enough() {
         let hw = with_nodes(vec![node("INT3472", Some(0)), node("INT3472", Some(15))]);
         assert!(acpi("INT3472", AcpiStatusRule::Present).matches(&hw));
     }
 
-    // T4
     #[test]
     fn test_acpi_missing_status_counts_as_present() {
         let hw = fixture();
@@ -364,7 +360,6 @@ mod acpi_tests {
         assert!(!acpi("PNP0C02", AcpiStatusRule::Present).matches(&fixture()));
     }
 
-    // T5
     #[test]
     fn test_acpi_status_rules() {
         use AcpiStatusRule::{Functional, Present};
@@ -402,7 +397,6 @@ mod acpi_tests {
         assert_eq!(back, selector);
     }
 
-    // T6
     #[test]
     fn test_acpi_yaml_invalid_hid_refused() {
         for hid in ["ovti08f4", "OVTI08F", "\"OVTI*\""] {
@@ -414,7 +408,7 @@ mod acpi_tests {
         }
     }
 
-    // T8 (acpi part; the DMI glob check is left to a later lot)
+    // ACPI part; the DMI glob check is left for later.
     #[test]
     fn test_acpi_yaml_unknown_field_refused() {
         for extra in ["vendor: \"8086\"", "uid: \"0\"", "glob: true"] {
@@ -428,7 +422,6 @@ mod acpi_tests {
         assert!(serde_yaml::from_str::<Selector>(yaml).is_err());
     }
 
-    // T9
     #[test]
     fn test_pci_and_acpi_selectors_together() {
         let yaml = r#"

@@ -1,4 +1,4 @@
-//! The run lock (D12, Q11, review S1). One run that writes at a time:
+//! The run lock. One run that writes at a time:
 //! `flock(LOCK_EX | LOCK_NB)` on the descriptor of the staging folder
 //! `/etc/hyprnux/droplets/staging`, with no lock file. That folder is
 //! root's, `0700`: no other account can open it, so none can hold the
@@ -20,7 +20,7 @@ use crate::engine::atomic_write::STAGING_DIR;
 use crate::error::DropletError;
 
 /// The folder whose descriptor holds the lock: the staging folder, root's
-/// only (`0700`), never a folder other accounts can open (review S1).
+/// only (`0700`), never a folder other accounts can open.
 pub const LOCK_DIR: &str = STAGING_DIR;
 
 /// Proof that this run holds the lock: the runs that write take one.
@@ -54,7 +54,7 @@ impl RunLock {
         &self.root
     }
 
-    /// The locked descriptor (T80 reads its flags).
+    /// The locked descriptor (a test reads its flags).
     #[cfg(test)]
     pub(crate) fn dir(&self) -> &File {
         &self.dir
@@ -94,10 +94,10 @@ mod tests {
         names
     }
 
-    // T57: a held lock refuses a second run at once; nothing is written,
+    // A held lock refuses a second run at once; nothing is written,
     // and the lock is free again once the first run ends.
     #[test]
-    fn test_t57_second_run_refused_while_the_lock_is_held() {
+    fn test_second_run_refused_while_the_lock_is_held() {
         let (dir, uid) = bench();
         let first = writer(&dir, uid).lock().unwrap();
         let before = names(&dir.path().join("etc/hyprnux/droplets"));
@@ -115,11 +115,11 @@ mod tests {
         writer(&dir, uid).lock().unwrap();
     }
 
-    // T80: the engine folder on the way to the lock as a link, writable by
+    // The engine folder on the way to the lock as a link, writable by
     // group or others, or of another owner (policy) is refused, and
     // nothing is locked.
     #[test]
-    fn test_t80_lock_folder_link_writable_or_foreign_refused() {
+    fn test_lock_folder_link_writable_or_foreign_refused() {
         let (dir, uid) = bench();
         let droplets = dir.path().join("etc/hyprnux/droplets");
 
@@ -139,10 +139,10 @@ mod tests {
         assert!(refused.contains("without following links"), "{refused}");
     }
 
-    // T80, Q11: the descriptor that holds the lock is O_DIRECTORY |
+    // The descriptor that holds the lock is O_DIRECTORY |
     // O_NOFOLLOW | O_CLOEXEC, as the kernel reports it.
     #[test]
-    fn test_t80_lock_descriptor_flags() {
+    fn test_lock_descriptor_flags() {
         let (dir, uid) = bench();
         let lock = writer(&dir, uid).lock().unwrap();
         let info =
@@ -161,11 +161,11 @@ mod tests {
         }
     }
 
-    // S1 (security review): the lock is held on the staging folder, which
+    // The lock is held on the staging folder, which
     // only its owner (root in production) can open: no bit for group or
     // others, so no other account can take or hold the lock.
     #[test]
-    fn test_s1_lock_held_on_a_folder_only_its_owner_opens() {
+    fn test_lock_held_on_a_folder_only_its_owner_opens() {
         let (dir, uid) = bench();
         let lock = writer(&dir, uid).lock().unwrap();
         let held = lock.dir().metadata().unwrap();
@@ -186,11 +186,11 @@ mod tests {
         );
     }
 
-    // S1: in place of the staging folder, a link, a file or a folder open
+    // In place of the staging folder, a link, a file or a folder open
     // to group or others is refused with its reason, never repaired, and
     // nothing is locked.
     #[test]
-    fn test_s1_lock_refuses_a_link_a_file_or_an_open_staging() {
+    fn test_lock_refuses_a_link_a_file_or_an_open_staging() {
         type Setup = fn(&Path);
         let cases: [(&str, Setup, &str); 4] = [
             (

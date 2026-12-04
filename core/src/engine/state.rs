@@ -10,7 +10,7 @@ use crate::error::DropletError;
 
 /// Where the applied droplets are recorded (read by `install --dry-run`
 /// under `--sysroot` too). Read and written as [`EngineFile::State`] only:
-/// `0644 root:root`, no link, at most 1 MiB, no backup copy (D13, W8).
+/// `0644 root:root`, no link, at most 1 MiB, no backup copy.
 pub const STATE_FILE: &str = "/etc/hyprnux/droplets/state.yaml";
 
 /// The schema this version writes. Version 1 is still read.
@@ -32,27 +32,27 @@ pub struct AppliedDroplet {
     pub applied_at: DateTime<Utc>,
     pub patches: Vec<AppliedPatch>,
     /// Packages the install of this droplet added: absent before it, then
-    /// installed by it. The only packages a disable removes (security condition 2).
+    /// installed by it. The only packages a disable removes.
     #[serde(default)]
     pub packages_added: Vec<PackageName>,
     /// Packages listed without proof of being added: the whole `packages`
     /// list of a version-1 state, or names asked while nothing proves
-    /// what pacman added. Never removed by the engine (T79).
+    /// what pacman added. Never removed by the engine.
     #[serde(default, rename = "packages", skip_serializing_if = "Vec::is_empty")]
     pub packages_listed: Vec<PackageName>,
     pub repo: String,
-    /// Whole files created for `files:` (C4 and later).
+    /// Whole files created for `files:`.
     #[serde(default)]
     pub files: Vec<AppliedFile>,
-    /// Folders of D6 created for them, outermost first (C4 and later).
+    /// Folders created for them, outermost first.
     #[serde(default)]
     pub dirs: Vec<AppliedDir>,
     /// `partial`: a run or a disable left some of it in place, and these
-    /// records are only what is left (D14, review R2).
+    /// records are only what is left.
     #[serde(default)]
     pub status: DropletStatus,
-    /// The run that wrote this record, 32 lower-case hex digits (C6 and
-    /// later; empty before). A resume knows by it that its run ended.
+    /// The run that wrote this record, 32 lower-case hex digits (empty in
+    /// older records). A resume knows by it that its run ended.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub run: String,
 }
@@ -72,11 +72,11 @@ pub enum DropletStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppliedPatch {
     pub target: PathBuf,
-    /// sha256 of the file written (before C3: of the block alone).
+    /// sha256 of the file written (older records: of the block alone).
     pub checksum: String,
-    /// True only for a file the patcher created (C3 and later): only such
-    /// a file is ever removed, and only while it matches the proof below
-    /// (D5). A record from before C3 loads as false.
+    /// True only for a file the patcher created: only such
+    /// a file is ever removed, and only while it matches the proof below.
+    /// A record from an older install loads as false.
     #[serde(default)]
     pub created: bool,
     #[serde(default)]
@@ -115,8 +115,8 @@ impl AppliedPatch {
     }
 }
 
-/// A whole file created for a `files:` entry (W3). Only created files are
-/// recorded; one is removed only while it matches this proof (D5).
+/// A whole file created for a `files:` entry. Only created files are
+/// recorded; one is removed only while it matches this proof.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppliedFile {
     pub target: PathBuf,
@@ -155,8 +155,8 @@ impl AppliedFile {
     }
 }
 
-/// A folder of D6 created for a `files:` target (W4); removed only while
-/// it is empty (W10).
+/// A folder created for a `files:` target; removed only while
+/// it is empty.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppliedDir {
     pub path: PathBuf,
@@ -172,7 +172,7 @@ impl AppliedDir {
 }
 
 /// A record a disable keeps, and why: what is still in place and what to
-/// do about it (reviews R2, S1).
+/// do about it.
 #[derive(Debug, Clone)]
 pub struct Kept<T> {
     pub record: T,
@@ -220,8 +220,8 @@ pub struct StateSnapshot {
     pub droplets: Vec<String>,
     /// The command that wrote this entry, 32 lower-case hex digits: one
     /// `install` command writes one entry, plus one `rollback` entry if a
-    /// droplet failed with something kept (C9). Empty when the command is
-    /// not one undo reverts, or before C9.
+    /// droplet failed with something kept. Empty when the command is
+    /// not one undo reverts, or by an older install.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub command: String,
 }
@@ -253,7 +253,7 @@ impl State {
 
     /// Schema 1 or 2; a version-1 file loads in schema 2, its package names
     /// as listed, never as added. A package name that is not valid refuses
-    /// the whole file (T71 (ii)).
+    /// the whole file.
     fn parse(bytes: &[u8]) -> Result<Self, DropletError> {
         let parse_error = |source| DropletError::StateParse {
             path: STATE_FILE.to_string(),
@@ -317,8 +317,7 @@ impl State {
     /// Ends a disable of `name`, `left` holding what it left in place. With
     /// nothing left, the droplet leaves the state and is returned.
     /// Otherwise it stays `partial`, with only the kept records and its
-    /// packages, and the error names each one with its reason (reviews R2,
-    /// S1).
+    /// packages, and the error names each one with its reason.
     pub fn finish_disable(
         &mut self,
         name: &DropletName,
@@ -497,11 +496,11 @@ mod tests {
         assert_eq!(state.history.len(), 0);
     }
 
-    // W8: the state is written in schema 2, 0644, owned by the policy's
+    // The state is written in schema 2, 0644, owned by the policy's
     // owner, through the staging folder; no backup copy, nothing left in
     // the staging folder. A second save replaces the first.
     #[test]
-    fn test_w8_state_written_0644_without_backup() {
+    fn test_state_written_0644_without_backup() {
         let root = Root::new();
         let mut state = State::new();
         let mut droplet = create_test_droplet("cam");
@@ -539,7 +538,7 @@ mod tests {
 
     // A failure before the rename leaves the previous state whole.
     #[test]
-    fn test_w8_failure_before_rename_keeps_previous_state() {
+    fn test_failure_before_rename_keeps_previous_state() {
         let root = Root::new();
         let mut state = State::new();
         state.add_droplet(create_test_droplet("cam"));
@@ -553,10 +552,10 @@ mod tests {
         assert_eq!(root.names(), vec!["staging", "state.yaml"]);
     }
 
-    // T61 (state): a link is refused by the reader and by the writer, never
+    // State: a link is refused by the reader and by the writer, never
     // followed nor replaced; what it points to is left as it is.
     #[test]
-    fn test_t61_state_link_refused_nothing_written() {
+    fn test_state_link_refused_nothing_written() {
         let root = Root::new();
         let other = root.dir.path().join("other.yaml");
         put(&other, b"version: 2\n");
@@ -572,10 +571,10 @@ mod tests {
         assert_eq!(root.names(), vec!["state.yaml"]);
     }
 
-    // T61 (state): writable by group or others, or larger than 1 MiB →
+    // State: writable by group or others, or larger than 1 MiB →
     // refused by the reader and the writer, the file left as it is.
     #[test]
-    fn test_t61_state_writable_or_too_large_refused_nothing_written() {
+    fn test_state_writable_or_too_large_refused_nothing_written() {
         for (mode, size, what) in [
             (0o664, 10, "writable by group or others"),
             (0o646, 10, "writable by group or others"),
@@ -593,10 +592,10 @@ mod tests {
         }
     }
 
-    // T61 (state): a state file of another owner is refused, and so is a
+    // State: a state file of another owner is refused, and so is a
     // folder of another owner on the way (the policy names the owner).
     #[test]
-    fn test_t61_state_of_another_owner_refused() {
+    fn test_state_of_another_owner_refused() {
         let root = Root::new();
         State::new().save_with(&root.writer()).unwrap();
         let meta = fs::symlink_metadata(root.file()).unwrap();
@@ -625,10 +624,10 @@ mod tests {
         assert!(root.names().is_empty(), "{:?}", root.names());
     }
 
-    // T79: a version-1 state loads in schema 2; its package names are
+    // A version-1 state loads in schema 2; its package names are
     // listed, never added, so no disable passes them to pacman.
     #[test]
-    fn test_t79_version_1_packages_are_listed_never_added() {
+    fn test_version_1_packages_are_listed_never_added() {
         let yaml = "version: 1\nlast_updated: 2026-01-01T00:00:00Z\napplied_droplets:\n\
                     - name: cam\n  version: 1\n  applied_at: 2026-01-01T00:00:00Z\n  \
                     patches: []\n  packages: [libcamera-ipa]\n  \
@@ -646,10 +645,10 @@ mod tests {
         assert!(removed.packages_added.is_empty());
     }
 
-    // T71 (ii): a package name that is a pacman option refuses the whole
+    // A package name that is a pacman option refuses the whole
     // file, in either list; so does a schema this version does not know.
     #[test]
-    fn test_t71_invalid_package_name_or_schema_refuses_the_state() {
+    fn test_invalid_package_name_or_schema_refuses_the_state() {
         let head = "last_updated: 2026-01-01T00:00:00Z\napplied_droplets:\n\
                     - name: cam\n  version: 1\n  applied_at: 2026-01-01T00:00:00Z\n  \
                     patches: []\n  repo: official\n";
@@ -738,7 +737,7 @@ mod tests {
         assert_eq!(state.history[0].operation, "op5");
     }
 
-    // C9: one command writes one entry per operation, its droplets in the
+    // One command writes one entry per operation, its droplets in the
     // order done; another command, another operation or no command opens
     // a new entry. The command survives a save and a load.
     #[test]
@@ -795,10 +794,10 @@ mod tests {
         assert_eq!(loaded.applied_droplets[0].name.as_str(), "nvidia");
     }
 
-    // A patch recorded before C3 (backup by base name, no proof) still
-    // loads, as not created: its file is never removed (D5).
+    // A patch recorded by an older install (backup by base name, no proof) still
+    // loads, as not created: its file is never removed.
     #[test]
-    fn test_applied_patch_recorded_before_c3_loads_without_proof() {
+    fn test_applied_patch_from_an_older_install_loads_without_proof() {
         let yaml = "target: /etc/hyprnux/hyprland.d/40-droplet-t.lua\nchecksum: abc\n\
                     backup_path: /var/lib/hyprnux/droplets/backups/40-droplet-t.lua\n";
         let old: AppliedPatch = serde_yaml::from_str(yaml).unwrap();
@@ -831,10 +830,10 @@ mod tests {
         }
     }
 
-    // A droplet recorded before C4 (no `files` or `dirs`) still loads,
+    // A droplet recorded by an older install (no `files` or `dirs`) still loads,
     // with nothing to remove.
     #[test]
-    fn test_applied_droplet_recorded_before_c4_loads_without_files() {
+    fn test_applied_droplet_from_an_older_install_loads_without_files() {
         let yaml = "name: t\nversion: 1\napplied_at: 2026-11-14T00:00:00Z\n\
                     patches: []\npackages: []\nrepo: official\n";
         let old: AppliedDroplet = serde_yaml::from_str(yaml).unwrap();
@@ -871,12 +870,12 @@ mod tests {
         }
     }
 
-    // Reviews R2, S1: a droplet whose disable left recorded `files:` or
+    // A droplet whose disable left recorded `files:` or
     // folders in place stays in the state, with only those, and the error
     // names each one with its reason. Nothing left: the droplet leaves the
     // state.
     #[test]
-    fn test_r2_finish_disable_keeps_droplet_with_recorded_files() {
+    fn test_finish_disable_keeps_droplet_with_recorded_files() {
         let target = SystemPath::new("/etc/libcamera/ipa/simple/x.yaml".to_string()).unwrap();
         let proof = FileProof {
             sha256: "b".repeat(64),

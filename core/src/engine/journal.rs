@@ -1,19 +1,18 @@
-//! The journal of a run, its rollback and its resume (D13, D14, W7;
-//! C6).
+//! The journal of a run, its rollback and its resume.
 //!
 //! A run that writes holds the [`RunLock`]. Before each step it writes
 //! the journal `/etc/hyprnux/droplets/journal.yaml` (`0600`, through
 //! [`Writer::replace`]): a folder before its `mkdir`, a file before its
 //! rename (with its staged name and its proof), the packages before the
-//! package step runs (review R4). Once the state is written and synced,
-//! the journal is deleted and its folder synced (W7).
+//! package step runs. Once the state is written and synced,
+//! the journal is deleted and its folder synced.
 //!
 //! A run that fails is rolled back at once from its journal. A run that
 //! was cut (power, kill) is resumed by the next run, once it holds the
-//! lock. Either way each file and folder is removed only with its proof
-//! (D5, W9, W10): one that is not what was written is kept, and the
-//! droplet is recorded `partial` with it. A resume never removes a
-//! package: the droplet is `partial` with its packages listed (D14). The
+//! lock. Either way each file and folder is removed only with its proof:
+//! one that is not what was written is kept, and the droplet is recorded
+//! `partial` with it. A resume never removes a
+//! package: the droplet is `partial` with its packages listed. The
 //! staging folder is cleaned of the names the journal holds only; any
 //! other name there is kept and reported.
 //!
@@ -42,7 +41,7 @@ use crate::engine::state::{
 };
 use crate::error::{package_list, DropletError};
 
-/// Where the run in progress writes its steps (D13, W7).
+/// Where the run in progress writes its steps.
 pub const JOURNAL_FILE: &str = "/etc/hyprnux/droplets/journal.yaml";
 /// The journal schema this version writes and reads.
 pub const JOURNAL_SCHEMA: u32 = 1;
@@ -69,7 +68,7 @@ pub enum Written {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "step", rename_all = "lowercase")]
 pub enum Step {
-    /// A missing folder of D6, about to be created.
+    /// A missing folder of the closed list, about to be created.
     Dir { path: String },
     /// A file staged as `staged` in the staging folder, owned, moded and
     /// synced, about to be renamed to `target`.
@@ -196,8 +195,8 @@ pub struct DropletWrites {
     pub requires: Vec<DropletName>,
 }
 
-/// The package step of a run, given by the caller (C7 runs the system
-/// package manager behind it; tests give a fake). Its removal takes back
+/// The package step of a run, given by the caller (the system
+/// package manager runs behind it; tests give a fake). Its removal takes back
 /// what a droplet added when its DKMS modules are not built.
 pub trait PackageStep: PackageRemoval {
     /// Installs `names` and returns those it added: absent before, present
@@ -283,7 +282,7 @@ pub fn apply_droplet(
 
 /// [`apply_droplet`] as one droplet of the install `command` (32 hex
 /// digits): its history entry is the command's, so that undo reverts the
-/// whole command (C9, D15). `None`: the run id names the command.
+/// whole command. `None`: the run id names the command.
 pub fn apply_droplet_in(
     writer: &Writer,
     lock: &RunLock,
@@ -309,7 +308,7 @@ pub fn apply_droplet_in(
 /// droplet with its run id) is only removed. Otherwise every file and
 /// folder of the journal is removed with its proof, the packages are kept,
 /// and the droplet is recorded `partial` if anything is kept. The state is
-/// written before the journal is removed (W7).
+/// written before the journal is removed.
 pub fn resume(
     writer: &Writer,
     lock: &RunLock,
@@ -897,7 +896,7 @@ fn undo_staged(writer: &Writer, staged: &str, proof: &FileProof, undone: &mut Un
 }
 
 /// Records what `undone` kept (`partial`), writes the state if it changed,
-/// then removes the journal (W7). `operation` and `command` name the
+/// then removes the journal. `operation` and `command` name the
 /// history entry (an empty command: one undo never reverts).
 fn finish(
     writer: &Writer,
@@ -1189,7 +1188,7 @@ mod tests {
         assert_eq!(recorded.status, DropletStatus::Applied);
     }
 
-    // D13, W7: while the package step runs, the journal is 0600 and holds
+    // While the package step runs, the journal is 0600 and holds
     // every step so far, in order, packages last.
     #[test]
     fn test_journal_0600_holds_each_step_before_it_is_done() {
@@ -1218,10 +1217,10 @@ mod tests {
         assert_eq!(step.calls.get(), 1);
     }
 
-    // T23: the package step fails after the files are in place: files and
+    // The package step fails after the files are in place: files and
     // folders are removed, the droplet is not recorded, the journal is gone.
     #[test]
-    fn test_t23_package_failure_rolls_back_files_and_folders() {
+    fn test_package_failure_rolls_back_files_and_folders() {
         let b = Bench::new();
         let before = b.tree(false);
         let w = b.writer();
@@ -1243,7 +1242,7 @@ mod tests {
         assert!(b.staging_names().is_empty());
     }
 
-    // D5 in a rollback: a file changed since it was written is kept, and
+    // In a rollback: a file changed since it was written is kept, and
     // so are its folders; the droplet is recorded partial with them only.
     #[test]
     fn test_rollback_keeps_a_changed_file_partial() {
@@ -1276,14 +1275,14 @@ mod tests {
         assert!(!b.journal_exists());
     }
 
-    // T58: a cut after each checkpoint, then the next run resumes: files
+    // A cut after each checkpoint, then the next run resumes: files
     // and folders proved are removed, the journal is gone, and the state
     // is either without the droplet, the droplet applied (the cut came
     // after the state was written), or partial with its packages listed,
     // never removed. The tree outside the engine's folder is the one
     // before, or the applied one.
     #[test]
-    fn test_t58_cut_at_each_checkpoint_then_resume() {
+    fn test_cut_at_each_checkpoint_then_resume() {
         let mut seen = (0, 0, 0);
         for cut in 1.. {
             let b = Bench::new();
@@ -1338,11 +1337,11 @@ mod tests {
         assert!(seen.0 > 0 && seen.1 > 0 && seen.2 > 0, "{seen:?}");
     }
 
-    // T61 (journal): a journal that is a link, writable by group or
+    // Journal: a journal that is a link, writable by group or
     // others, with two links or too large, or under a root of another
     // owner (policy), is refused: nothing is done, the tree stays.
     #[test]
-    fn test_t61_journal_link_writable_or_large_refused_nothing_written() {
+    fn test_journal_link_writable_or_large_refused_nothing_written() {
         type Setup = fn(&Bench);
         let cases: [(&str, Setup); 4] = [
             ("link", |b| {
@@ -1367,7 +1366,7 @@ mod tests {
             let b = Bench::new();
             setup(&b);
             let w = b.writer();
-            // The lock makes the staging folder it holds (review S1).
+            // The lock makes the staging folder it holds.
             let lock = w.lock().unwrap();
             let before = b.tree(true);
             match resume(&w, &lock, &mut State::new()) {
@@ -1611,7 +1610,7 @@ mod tests {
             assert_ne!(changed, text, "{what}");
             fs::write(b.path(JOURNAL_FILE), changed).unwrap();
             let w = b.writer();
-            // The lock makes the staging folder it holds (review S1).
+            // The lock makes the staging folder it holds.
             let lock = w.lock().unwrap();
             let before = b.tree(true);
             match resume(&w, &lock, &mut State::new()) {
@@ -1622,7 +1621,7 @@ mod tests {
         }
     }
 
-    // C6: the resume starts no program; this file names none.
+    // The resume starts no program; this file names none.
     #[test]
     fn test_journal_starts_no_program() {
         let source = include_str!("journal.rs");

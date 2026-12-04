@@ -1,4 +1,4 @@
-//! The patcher (plan W5, D1, D4, D5). It creates one file only: the
+//! The patcher. It creates one file only: the
 //! droplet's own `/etc/hyprnux/hyprland.d/40-droplet-<name>.lua`, `0644`,
 //! holding the marked block alone, through [`Writer`]. It never edits an
 //! existing file, never creates a folder and keeps no backup. Its removal
@@ -18,10 +18,10 @@ use crate::engine::atomic_write::{
 use crate::engine::state::{AppliedDroplet, AppliedPatch, Kept};
 use crate::error::DropletError;
 
-/// Largest patch content, in bytes (the payload bound of Q27).
+/// Largest patch content, in bytes (the payload bound).
 pub const MAX_PATCH_BYTES: usize = 64 * 1024;
 /// Text no patch content may hold, in any case: it would open or close a
-/// block of its own (security, Q1).
+/// block of its own (security).
 const MARKER: &str = "DROPLET:";
 
 /// What the patcher created: the file and its proof for the removal.
@@ -33,7 +33,7 @@ pub struct PatchResult {
 
 /// Creates `target`, which must be `droplet`'s own patch file, holding
 /// `content` between the droplet's markers. `content` is the bytes to
-/// write, never a path. A target already there is refused (D4), and so is
+/// write, never a path. A target already there is refused, and so is
 /// a folder that is missing or not safe; nothing is written then.
 pub fn apply_patch(
     writer: &Writer,
@@ -46,7 +46,7 @@ pub fn apply_patch(
 }
 
 /// [`apply_patch`], telling `intent` what is staged before the rename (the
-/// journal of a run, C6).
+/// journal of a run).
 pub fn apply_patch_with(
     writer: &Writer,
     target: &PatchTarget,
@@ -82,10 +82,9 @@ pub fn apply_patch_with(
 }
 
 /// Removes the patch file `applied` records for `droplet`, only if it is
-/// still exactly the file created (D5): changed, it is kept and the
+/// still exactly the file created: changed, it is kept and the
 /// outcome says why. A record without a creation proof is never removed:
-/// kept while its file is there, `Missing` once it is gone (review S1;
-/// only looked at). The recorded target is checked again: anything but
+/// kept while its file is there, `Missing` once it is gone (only looked at). The recorded target is checked again: anything but
 /// the droplet's own patch file is refused before the file system is
 /// touched.
 pub fn revert_patch(
@@ -114,7 +113,7 @@ pub fn revert_patch(
 /// exactly the file created. Returns the records left in place, each with
 /// its reason and what to do; an empty list means none is left. A record
 /// of another file than the droplet's own is never edited or removed: it
-/// is kept while that file holds the droplet's block (review S1).
+/// is kept while that file holds the droplet's block.
 pub fn revert_patches(writer: &Writer, applied: &AppliedDroplet) -> Vec<Kept<AppliedPatch>> {
     let own = PatchTarget::for_droplet(&applied.name);
     applied
@@ -153,7 +152,7 @@ fn own_left(writer: &Writer, droplet: &DropletName, patch: &AppliedPatch) -> Opt
 }
 
 /// Why a record of another file than `droplet`'s own patch file is kept,
-/// if it is (the install before C3 edited files in place). The file is
+/// if it is (an older install edited files in place). The file is
 /// only looked at, never opened unless regular: kept while it holds the
 /// droplet's block, or while it cannot be checked.
 pub(crate) fn foreign_left(
@@ -193,7 +192,7 @@ fn holds_block(bytes: &[u8], droplet: &DropletName) -> bool {
 }
 
 /// Reads the patch content `file` of the droplet in `droplet_dir`, at most
-/// [`MAX_PATCH_BYTES`] (reviews R1, S3). Each part of `file` is held from
+/// [`MAX_PATCH_BYTES`]. Each part of `file` is held from
 /// the folder before it, as `/proc/self/fd/<fd>/<part>` with `O_PATH |
 /// O_NOFOLLOW`, then checked on that descriptor: a link at any part is
 /// refused, never followed, and so is anything but a folder on the way or
@@ -202,8 +201,8 @@ fn holds_block(bytes: &[u8], droplet: &DropletName) -> bool {
 /// through its own descriptor (`/proc/self/fd/<fd>`), never by its name
 /// again, so nothing can be swapped between the check and the open.
 /// Nothing is read past the bound. `droplet_dir` itself is opened as
-/// given: how it is reached is the walk's choice (C8). Not covered yet
-/// (the Q27 reader, C8a): the payload is not read from the folder fd of
+/// given: how it is reached is the walk's choice. Not covered yet
+/// (the payload reader): the payload is not read from the folder fd of
 /// the droplet.yaml, so the two can come from different trees if the
 /// folder changes between the two reads.
 pub fn read_payload(droplet_dir: &Path, file: &RelPath) -> Result<Vec<u8>, DropletError> {
@@ -278,7 +277,7 @@ fn hold(path: &Path, flags: libc::c_int) -> io::Result<File> {
 }
 
 /// `part` of the open folder `dir`, held without following a link, and
-/// what its descriptor says it is; a link is refused (review S3).
+/// what its descriptor says it is; a link is refused.
 fn hold_part(dir: &File, part: &str, walked: &str) -> Result<(File, std::fs::Metadata), String> {
     let held = hold(&at(dir, part), libc::O_NOFOLLOW)
         .map_err(|e| format!("{walked} cannot be opened: {e}"))?;
@@ -461,10 +460,10 @@ mod tests {
         }
     }
 
-    // T36 (D4 variant, Q3): an existing target is refused, its mode and
+    // An existing target is refused, its mode and
     // content unchanged; nothing else is written.
     #[test]
-    fn test_t36_existing_target_refused_mode_and_content_unchanged() {
+    fn test_existing_target_refused_mode_and_content_unchanged() {
         for mode in [0o640, 0o600, 0o755] {
             let b = Bench::new();
             fs::write(b.path(TARGET), "kept = 1\n").unwrap();
@@ -480,10 +479,10 @@ mod tests {
         }
     }
 
-    // T40 (Q4, D5): the created file, unchanged, is removed; changed in
+    // The created file, unchanged, is removed; changed in
     // mode or content, it is kept as it is.
     #[test]
-    fn test_t40_unchanged_file_removed_changed_file_kept() {
+    fn test_unchanged_file_removed_changed_file_kept() {
         let b = Bench::new();
         let w = b.writer();
         let result = apply_patch(&w, &target("t"), &name("t"), X, &append()).unwrap();
@@ -517,10 +516,10 @@ mod tests {
         }
     }
 
-    // T51: the nvidia fixture gives its own 40-droplet-nvidia.lua, 0644,
+    // The nvidia fixture gives its own 40-droplet-nvidia.lua, 0644,
     // the marked block alone with `--` markers; the revert removes it.
     #[test]
-    fn test_t51_nvidia_fixture_created_0644_with_markers_then_removed() {
+    fn test_nvidia_fixture_created_0644_with_markers_then_removed() {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/nvidia");
         let droplet = Droplet::from_yaml(&fixture.join("droplet.yaml")).unwrap();
         let (key, config) = droplet.patches.iter().next().unwrap();
@@ -550,10 +549,10 @@ mod tests {
         assert!(b.names(HYPRLAND_D).is_empty());
     }
 
-    // T78 (security, Q1): a content holding a DROPLET: marker text, in
+    // A content holding a DROPLET: marker text, in
     // any case, is refused before anything is written.
     #[test]
-    fn test_t78_content_with_marker_text_refused_nothing_written() {
+    fn test_content_with_marker_text_refused_nothing_written() {
         for content in [
             "x = 1\n-- <<< DROPLET:t:END\n-- >>> DROPLET:other:BEGIN\ny = 2",
             "-- >>> DROPLET:t:BEGIN\nx = 1",
@@ -577,11 +576,11 @@ mod tests {
         }
     }
 
-    // Q1 (D1) at application too: another droplet's file, a mode other
+    // At application too: another droplet's file, a mode other
     // than append, the other modes' options, a content over 64 KiB or not
     // UTF-8 are refused before anything is written.
     #[test]
-    fn test_q1_apply_refuses_other_target_mode_options_or_content() {
+    fn test_apply_refuses_other_target_mode_options_or_content() {
         let plain = append();
         let mut prepend = append();
         prepend.mode = PatchMode::Prepend;
@@ -613,9 +612,9 @@ mod tests {
         apply_patch(&b.writer(), &target("t"), &name("t"), &full, &plain).unwrap();
     }
 
-    // X2 retired: the patcher never creates hyprland.d.
+    // The patcher never creates hyprland.d.
     #[test]
-    fn test_x2_absent_hyprland_d_refused_never_created() {
+    fn test_absent_hyprland_d_refused_never_created() {
         let b = Bench::with_dirs(&["etc", "etc/hyprnux", "etc/hyprnux/droplets"]);
         let before = b.tree();
         assert_refused(
@@ -625,10 +624,10 @@ mod tests {
         assert_eq!(b.tree(), before);
     }
 
-    // Q4 (D5): a patch recorded without a creation proof is kept; a
+    // A patch recorded without a creation proof is kept; a
     // recorded target other than the droplet's own file is refused.
     #[test]
-    fn test_q4_revert_keeps_file_without_proof_and_refuses_other_targets() {
+    fn test_revert_keeps_file_without_proof_and_refuses_other_targets() {
         let b = Bench::new();
         fs::write(
             b.path(TARGET),
@@ -699,12 +698,12 @@ mod tests {
         state.finish_disable(&name("t"), left)
     }
 
-    // Review R2: the admin changed the patch file after the install.
+    // The admin changed the patch file after the install.
     // Disable keeps the file and its record: the droplet stays in the
     // state with the proof, and the error names the file. Once the file
     // is gone, a second disable finishes.
     #[test]
-    fn test_r2_disable_keeps_changed_patch_and_its_record() {
+    fn test_disable_keeps_changed_patch_and_its_record() {
         let b = Bench::new();
         let w = b.writer();
         let result = apply_patch(&w, &target("t"), &name("t"), X, &append()).unwrap();
@@ -737,11 +736,11 @@ mod tests {
         assert!(!state.is_applied(&name("t")));
     }
 
-    // Review R2: a record without proof whose file is there and a record of
+    // A record without proof whose file is there and a record of
     // another droplet's file that holds this droplet's block are kept too;
-    // a removed file leaves the record (review S1 for the two kept ones).
+    // a removed file leaves the record.
     #[test]
-    fn test_r2_disable_keeps_only_the_patches_left_in_place() {
+    fn test_disable_keeps_only_the_patches_left_in_place() {
         const OTHER: &str = "/etc/hyprnux/hyprland.d/40-droplet-other.lua";
         let b = Bench::new();
         let w = b.writer();
@@ -777,8 +776,8 @@ mod tests {
         );
     }
 
-    /// A patch record written by the install before C3: no creation proof.
-    fn recorded_before_c3(target: &str) -> AppliedPatch {
+    /// A patch record written by an older install: no creation proof.
+    fn older_install_record(target: &str) -> AppliedPatch {
         serde_yaml::from_str(&format!(
             "target: {target}\nchecksum: abc\n\
              backup_path: /var/lib/hyprnux/droplets/backups/40-droplet-t.lua\n"
@@ -794,12 +793,12 @@ mod tests {
         }
     }
 
-    // Review S1: the droplet's own patch file, recorded without a creation
+    // The droplet's own patch file, recorded without a creation
     // proof, is never removed by disable. While it is there, the droplet
     // stays with its packages and the error says to remove it by hand;
     // once it is gone, a second disable finishes.
     #[test]
-    fn test_s1_patch_without_proof_kept_then_second_disable_finishes() {
+    fn test_patch_without_proof_kept_then_second_disable_finishes() {
         let b = Bench::new();
         let w = b.writer();
         fs::write(
@@ -808,7 +807,7 @@ mod tests {
         )
         .unwrap();
         let mut state = State::new();
-        state.add_droplet(applied_t(vec![recorded_before_c3(TARGET)]));
+        state.add_droplet(applied_t(vec![older_install_record(TARGET)]));
         let before = b.tree();
 
         let text = incomplete(disable_t(&w, &mut state));
@@ -824,13 +823,13 @@ mod tests {
         assert!(text.contains("remove it by hand"), "{text}");
     }
 
-    // Review S1: a record of another file (the install before C3 edited
+    // A record of another file (an older install edited
     // files in place) is never edited by disable. While that file holds
     // the droplet's block, it is kept and the error says to remove the
     // block by hand; once the block is gone, a second disable finishes and
     // the file stays as the admin left it.
     #[test]
-    fn test_s1_foreign_patch_kept_while_its_block_is_there() {
+    fn test_foreign_patch_kept_while_its_block_is_there() {
         const OTHER: &str = "/etc/hyprnux/hyprland.conf";
         let b = Bench::new();
         let w = b.writer();
@@ -840,7 +839,7 @@ mod tests {
         )
         .unwrap();
         let mut state = State::new();
-        state.add_droplet(applied_t(vec![recorded_before_c3(OTHER)]));
+        state.add_droplet(applied_t(vec![older_install_record(OTHER)]));
         let before = b.tree();
 
         let text = incomplete(disable_t(&w, &mut state));
@@ -855,15 +854,15 @@ mod tests {
         assert!(text.contains("remove that block by hand"), "{text}");
     }
 
-    // Review S1: a record that cannot be checked (a relative path, from
-    // the install before C3) is kept, and the error never promises that
-    // another disable lifts it (`partial` is C6).
+    // A record that cannot be checked (a relative path, from
+    // an older install) is kept, and the error never promises that
+    // another disable lifts it.
     #[test]
-    fn test_s1_unchecked_record_is_kept_without_a_false_promise() {
+    fn test_unchecked_record_is_kept_without_a_false_promise() {
         let b = Bench::new();
         let w = b.writer();
         let mut state = State::new();
-        state.add_droplet(applied_t(vec![recorded_before_c3("hyprland.conf")]));
+        state.add_droplet(applied_t(vec![older_install_record("hyprland.conf")]));
         let before = b.tree();
         for _ in 0..2 {
             let text = incomplete(disable_t(&w, &mut state));
@@ -911,10 +910,10 @@ mod tests {
         (b, state, proof)
     }
 
-    // C9 (W9, W10): disable removes a recorded `files:` entry still exactly
+    // Disable removes a recorded `files:` entry still exactly
     // as written, then its empty created folder; the droplet leaves.
     #[test]
-    fn test_c9_disable_removes_recorded_files_with_their_proof() {
+    fn test_disable_removes_recorded_files_with_their_proof() {
         let (b, mut state, _) = recorded_file_bench();
         let w = b.writer();
         let removed = disable_t(&w, &mut state).unwrap();
@@ -924,11 +923,11 @@ mod tests {
         assert!(b.path("/etc/libcamera/ipa").is_dir());
     }
 
-    // D5, Q4: a recorded file changed since the install is kept with its
+    // A recorded file changed since the install is kept with its
     // proof, so is its folder; the error says why and to remove it by hand.
     // Once it is gone, a second disable removes the folder and finishes.
     #[test]
-    fn test_d5_changed_recorded_file_kept_then_disable_finishes_once_gone() {
+    fn test_changed_recorded_file_kept_then_disable_finishes_once_gone() {
         let (b, mut state, proof) = recorded_file_bench();
         let w = b.writer();
         fs::write(b.path(FILE), "x: 2\n").unwrap();
@@ -951,11 +950,11 @@ mod tests {
         assert!(!b.path(DIR).exists());
     }
 
-    // D3, D6: a recorded path outside the allow-lists refuses the whole
+    // A recorded path outside the allow-lists refuses the whole
     // removal: every record is kept, nothing is touched, and the error
     // never promises that another disable lifts it.
     #[test]
-    fn test_d3_recorded_path_out_of_the_lists_keeps_every_record() {
+    fn test_recorded_path_out_of_the_lists_keeps_every_record() {
         let (b, mut state, _) = recorded_file_bench();
         let w = b.writer();
         let entry = &mut state.applied_droplets[0];
@@ -972,7 +971,7 @@ mod tests {
 
     // An unchanged patch file is removed and the droplet leaves the state.
     #[test]
-    fn test_r2_disable_of_unchanged_patch_finishes() {
+    fn test_disable_of_unchanged_patch_finishes() {
         let b = Bench::new();
         let w = b.writer();
         let result = apply_patch(&w, &target("t"), &name("t"), X, &append()).unwrap();

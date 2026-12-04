@@ -1,6 +1,6 @@
 //! `install --dry-run`: what `install` does, read only and without root
 //! It prints the plan of the core library, the one
-//! the real `install` applies (C8): same discovery rules, same
+//! the real `install` applies: same discovery rules, same
 //! resolution, same checks, same steps in the same order. For each droplet
 //! to apply it lists the packages to add, the patches, the files and the
 //! checks run. It writes nothing and runs no process; the boot image
@@ -272,7 +272,7 @@ mod tests {
         .unwrap()
     }
 
-    // T17: `install --dry-run --json` on the fixtures, as a user, against a
+    // `install --dry-run --json` on the fixtures, as a user, against a
     // golden file: packages to add, checks run, boot image « not checked ».
     #[test]
     fn test_dry_run_json_matches_golden_file() {
@@ -289,7 +289,7 @@ mod tests {
         );
     }
 
-    // T17, text: the same facts, and the boot image is never called free.
+    // Text: the same facts, and the boot image is never called free.
     #[test]
     fn test_dry_run_text_lists_packages_and_checks() {
         let read = camera_options();
@@ -312,10 +312,10 @@ mod tests {
         assert!(!text.contains("free"), "{text}");
     }
 
-    // T75 (ii): the real install runs this same plan, so the dry run has no
+    // The real install runs this same plan, so the dry run has no
     // notice any more, in text or JSON; the golden file has none either.
     #[test]
-    fn test_t75_dry_run_has_no_notice() {
+    fn test_dry_run_has_no_notice() {
         let read = camera_options();
         let run = camera_run(&read.system_facts(), &State::new());
         assert!(dry_run_json(&run).get("notice").is_none());
@@ -553,11 +553,11 @@ mod tests {
             .contains("installed packages not readable"));
     }
 
-    // T52: the dry run of the nvidia fixture shows its one patch target,
+    // The dry run of the nvidia fixture shows its one patch target,
     // the droplet's own 40-droplet file, in the stable JSON; no script key
     // is left.
     #[test]
-    fn test_t52_dry_run_shows_the_40_droplet_target() {
+    fn test_dry_run_shows_the_40_droplet_target() {
         let facts = camera_options().system_facts();
         let droplet = Droplet::from_yaml(&fixture("nvidia/droplet.yaml")).unwrap();
         let discovery = nvidia_discovery(&droplet);
@@ -580,10 +580,10 @@ mod tests {
         ));
     }
 
-    // T83: the nvidia fixture now lists `community` (was `core`): it is
+    // The nvidia fixture now lists `community` (was `core`): it is
     // planned in the community edition too.
     #[test]
-    fn test_t83_nvidia_fixture_planned_in_community() {
+    fn test_nvidia_fixture_planned_in_community() {
         let facts = camera_options().system_facts();
         let droplet = Droplet::from_yaml(&fixture("nvidia/droplet.yaml")).unwrap();
         let mut hw = camera_options().hardware().unwrap();
@@ -672,11 +672,11 @@ mod tests {
         }
     }
 
-    // T72 (i), Q26: a system droplet `a` that requires `b`, where `b` comes
+    // A system droplet `a` that requires `b`, where `b` comes
     // from a git cache: `b` is left out before the resolution, so it does
     // not satisfy the requirement and `a` gets no step; the run names both.
     #[test]
-    fn test_t72_git_droplet_satisfies_no_requirement() {
+    fn test_git_droplet_satisfies_no_requirement() {
         let facts = camera_options().system_facts();
         let hw = camera_options().hardware().unwrap();
         let discovery = Discovery {
@@ -693,11 +693,11 @@ mod tests {
         assert!(error.contains("'a'") && error.contains("'b'"), "{error}");
     }
 
-    // T72 (i), Q26: a git droplet next to the system ones is listed in
+    // A git droplet next to the system ones is listed in
     // `excluded` with its source, never as a step, and conflicts with no
     // system droplet.
     #[test]
-    fn test_t72_git_droplet_listed_excluded_never_planned() {
+    fn test_git_droplet_listed_excluded_never_planned() {
         let facts = camera_options().system_facts();
         let hw = camera_options().hardware().unwrap();
         let discovery = Discovery {

@@ -1,5 +1,4 @@
-//! The edition of the system: one closed list, one function (Q30,
-//! C8).
+//! The edition of the system: one closed list, one function.
 //!
 //! The real install reads it only from `/usr/lib/hyprnux/os-release`, the
 //! file the edition package installs, key `VARIANT_ID`: every folder from
@@ -37,7 +36,7 @@ const EDITION_FILE_NAME: &str = "os-release";
 const VARIANT_KEY: &str = "VARIANT_ID=";
 
 /// One of the three editions. Also the only values `conditions.edition`
-/// of a droplet accepts (T83).
+/// of a droplet accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Edition {
@@ -233,9 +232,9 @@ mod tests {
         read_file(dir.path(), trust)
     }
 
-    // T76: the closed list, nothing else.
+    // The closed list, nothing else.
     #[test]
-    fn test_t76_closed_list() {
+    fn test_edition_closed_list() {
         for good in Edition::ALL {
             assert_eq!(good.as_str().parse::<Edition>().unwrap(), good);
         }
@@ -248,9 +247,9 @@ mod tests {
         }
     }
 
-    // T82: the file read as installed, bare or quoted, comments aside.
+    // The file read as installed, bare or quoted, comments aside.
     #[test]
-    fn test_t82_file_read() {
+    fn test_edition_file_read() {
         for (body, edition) in [
             (&b"NAME=Hyprnux\nVARIANT_ID=pro\n"[..], Edition::Pro),
             (
@@ -264,9 +263,9 @@ mod tests {
         }
     }
 
-    // T82: every bad content is refused, with why.
+    // Every bad content is refused, with why.
     #[test]
-    fn test_t82_bad_content_refused() {
+    fn test_edition_bad_content_refused() {
         for (body, why) in [
             (&b"NAME=Hyprnux\n"[..], "no VARIANT_ID line"),
             (b"VARIANT_ID=pro\nVARIANT_ID=pro\n", "more than once"),
@@ -282,9 +281,9 @@ mod tests {
         }
     }
 
-    // T82: a file of 4097 bytes is refused; 4096 is read.
+    // A file of 4097 bytes is refused; 4096 is read.
     #[test]
-    fn test_t82_size_bound() {
+    fn test_edition_file_size_bound() {
         let mut body = b"VARIANT_ID=pro\n".to_vec();
         body.resize(MAX_EDITION_FILE_BYTES as usize, b'#');
         let (dir, trust) = tree(&body);
@@ -294,10 +293,10 @@ mod tests {
         assert!(read(&dir, &trust).unwrap_err().contains("larger than 4096"));
     }
 
-    // T82: absent, a link, writable by others, another owner, a folder
+    // Absent, a link, writable by others, another owner, a folder
     // writable by others or a link on the way: refused.
     #[test]
-    fn test_t82_file_and_folders_checked() {
+    fn test_file_and_folders_checked() {
         let (dir, trust) = tree(b"VARIANT_ID=pro\n");
         fs::remove_file(file(&dir)).unwrap();
         assert!(read(&dir, &trust).is_err(), "absent");
@@ -331,10 +330,10 @@ mod tests {
         assert!(error.contains("symbolic link"), "{error}");
     }
 
-    // T82: the real install takes the file; the variable is never its
+    // The real install takes the file; the variable is never its
     // source, and a variable that differs refuses the install.
     #[test]
-    fn test_t82_real_install_file_first_variable_must_agree() {
+    fn test_real_install_file_first_variable_must_agree() {
         let (dir, trust) = tree(b"VARIANT_ID=pro\n");
         assert_eq!(
             real_install_at(dir.path(), &trust, None).unwrap(),
@@ -352,7 +351,7 @@ mod tests {
             "HYPRNUX_EDITION=enterprise differs from the system edition pro \
              (/usr/lib/hyprnux/os-release): nothing is installed"
         );
-        // T76 in the real install: a bad value is refused too.
+        // In the real install: a bad value is refused too.
         let error = real_install_at(dir.path(), &trust, Some("Pro".into()))
             .unwrap_err()
             .to_string();
@@ -372,10 +371,10 @@ mod tests {
         }
     }
 
-    // T76: the read-only commands take the variable first, refuse a bad
+    // The read-only commands take the variable first, refuse a bad
     // value, else read the file, else fail; never community in silence.
     #[test]
-    fn test_t76_reading_variable_then_file_never_a_default() {
+    fn test_reading_variable_then_file_never_a_default() {
         let (dir, trust) = tree(b"VARIANT_ID=enterprise\n");
         assert_eq!(
             reading_at(dir.path(), &trust, Some("pro".into())).unwrap(),
