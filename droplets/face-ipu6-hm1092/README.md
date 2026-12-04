@@ -39,7 +39,7 @@ The same selectors as camera-hm1092-ir. Both must match:
 
 | Selector | Part | Why |
 |---|---|---|
-| PCI `8086:7d19` | The image processing unit | The unit the driver and the profile were measured with |
+| PCI, any one of `8086:7d19`, `8086:a75d`, `8086:462e`, `8086:465d`, `8086:4e19`, `8086:9a19` (`or`) | The image processing unit | The six IDs of [camera-ipu6](../camera-ipu6/README.md); only `8086:7d19` is the unit the driver and the profile were measured with |
 | ACPI `HIMX1092` | The infrared sensor | `hm1092` binds `acpi*:HIMX1092:*` |
 
 ## Kernel condition
