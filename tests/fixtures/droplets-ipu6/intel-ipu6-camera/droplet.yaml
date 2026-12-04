@@ -1,0 +1,22 @@
+# Test fixture: the camera droplet, limited to the fields the engine reads
+# today (selectors, kernel checks, packages). Files and notices come with
+# later lots. Generic IDs and placeholder values only: the real `min` and
+# `absent` list are set by the shipped camera droplets.
+name: intel-ipu6-camera
+version: 1
+description: "Integrated IPU6 camera, free stack (kernel + libcamera)"
+selectors:
+  - type: pci
+    vendor: "8086"
+    device: "7d19"
+  - type: acpi
+    hid: OVTI08F4
+conditions:
+  kernel:
+    min: "6.19.8"
+kernel:
+  modules_in_tree: [ov08x40, usbio, gpio_usbio, i2c_usbio]
+  modules_not_external: [intel_ipu6_psys]
+packages:
+  install: [libcamera, libcamera-ipa, pipewire-libcamera]
+  absent: [example-camera-dkms]

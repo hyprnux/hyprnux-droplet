@@ -1,0 +1,11 @@
+# Invalid: `..` in `file:` leaves the droplet folder.
+name: file-dotdot
+version: 1
+description: "test"
+selectors:
+  - type: pci
+    vendor: "8086"
+patches:
+  /etc/hyprnux/hyprland.d/40-droplet-file-dotdot.lua:
+    mode: append
+    file: ../outside.lua

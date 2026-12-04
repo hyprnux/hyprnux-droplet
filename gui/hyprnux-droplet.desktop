@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Hyprnux Droplet Manager
+Comment=Manage hardware optimization droplets
+Exec=hyprnux-droplet-gui
+Icon=preferences-system
+Terminal=false
+Categories=System;Settings;
+Keywords=hardware;optimization;droplet;driver;

@@ -1,0 +1,75 @@
+# hyprnux-droplet-firstboot.service: applies the droplets that match this
+# machine's hardware, at boot, until it has done so once.
+#
+# Enabled by the package itself (its link in multi-user.target.wants), so
+# that a new installation and an installation that has the assistant's
+# marker and receives the package at an update both run it; pacman applies
+# no preset. A machine that never went through the assistant (installed by
+# hand, or before it existed) has no marker and never runs it: there,
+# `sudo hyprnux-droplet install` applies the droplets (README). To turn it
+# off: `systemctl mask hyprnux-droplet-firstboot.service`.
+#
+# When it runs: once the first-boot assistant is done (its marker, written
+# by hyprnux-firstboot), never in the live ISO (/run/archiso), and no more
+# once its own marker is written. A machine whose account the installer
+# made has the assistant's marker from its first boot on (the arming step
+# writes it, hence the After= below). On a machine that goes through the
+# assistant, which ends without a restart, the drop-ins this package adds
+# to hyprnux-firstboot.service and to hyprnux-firstboot-console.service
+# (the text fallback of the assistant) start it with OnSuccess= as soon as
+# the assistant is done, in the same boot; the link starts it at the
+# following boots.
+#
+# Never started by a .path unit: a path unit starts its service again as
+# soon as it stops while the path exists (systemd.path(5)), and it ignores
+# files whose name starts with a dot, which the assistant's marker does.
+#
+# DefaultDependencies=no: multi-user.target would otherwise wait for this
+# oneshot (a target orders itself after the units it wants), and nothing of
+# the boot, the login screen included, waits for a system update. The
+# orderings the default would give are written out instead.
+#
+# The script (/usr/lib/hyprnux-droplet/firstboot) reads first, runs pacman
+# and each install under a blocking shutdown inhibitor, changes nothing
+# offline and exits 0; three failed attempts per droplet and it stops
+# trying that droplet, five boots that fail before any droplet and it
+# pauses (see its header).
+
+[Unit]
+Description=Apply the hardware droplets that match this machine
+ConditionPathExists=/etc/hyprnux/.first-boot-done
+ConditionPathExists=!/var/lib/hyprnux/droplets/firstboot-done
+ConditionPathExists=!/run/archiso
+DefaultDependencies=no
+Requires=sysinit.target
+Wants=network-online.target
+After=sysinit.target basic.target network-online.target hyprnux-firstboot-arm.service
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/hyprnux-droplet/firstboot
+Environment=PATH=/usr/bin LC_ALL=C
+# A system update and a DKMS build: no time limit cuts pacman in the middle
+# of a transaction (a oneshot has none by default; said here on purpose).
+TimeoutStartSec=infinity
+# A stop (a shutdown that gets past the script's inhibitor, `systemctl
+# stop`) sends SIGINT to the script ALONE (KillMode=mixed), never to pacman
+# or its hooks (dkms, mkinitcpio): the script traps it, lets the pacman or
+# the install in progress end, and starts nothing more (nothing counted,
+# no marker; the next boot goes on). With the default control-group the
+# signal would reach every process of the unit and cut pacman in the
+# middle of a transaction. 20 minutes to finish a package, its hooks and a
+# DKMS build before systemd kills the whole group (SIGKILL, db.lck left
+# behind: the next boot removes that orphan lock).
+KillMode=mixed
+KillSignal=SIGINT
+TimeoutStopSec=20min
+# The session goes first for the CPU. No idle I/O class: it would stretch
+# the window in which the system is half updated.
+Nice=10
+SyslogLevelPrefix=yes
+
+[Install]
+WantedBy=multi-user.target

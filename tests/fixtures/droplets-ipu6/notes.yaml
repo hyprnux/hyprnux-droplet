@@ -1,0 +1,2 @@
+# Test fixture: a YAML file that is not a droplet. Discovery ignores it.
+notes: [not, a, droplet

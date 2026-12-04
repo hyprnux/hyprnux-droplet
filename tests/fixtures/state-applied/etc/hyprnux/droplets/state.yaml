@@ -1,0 +1,12 @@
+# Test fixture: a state file with one applied droplet, read under
+# --sysroot. Generic values only.
+version: 1
+last_updated: "2026-01-01T00:00:00Z"
+applied_droplets:
+  - name: intel-ipu6-camera
+    version: 1
+    applied_at: "2026-01-01T00:00:00Z"
+    patches: []
+    packages: [libcamera-ipa]
+    repo: official
+history: []

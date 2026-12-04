@@ -1,0 +1,10 @@
+# Invalid: the one sub-folder under /etc/libcamera/ipa/ is never `..`.
+name: files-sub-folder-dotdot
+version: 1
+description: "test"
+selectors:
+  - type: pci
+    vendor: "8086"
+files:
+  - source: files/x.yaml
+    target: /etc/libcamera/ipa/../x.yaml

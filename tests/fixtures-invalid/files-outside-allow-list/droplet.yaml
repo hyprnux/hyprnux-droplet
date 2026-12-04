@@ -1,0 +1,11 @@
+# Invalid: `files:` targets only /etc/libcamera/ipa/ and
+# /etc/wireplumber/wireplumber.conf.d/.
+name: files-outside-allow-list
+version: 1
+description: "test"
+selectors:
+  - type: pci
+    vendor: "8086"
+files:
+  - source: files/x.rules
+    target: /etc/udev/rules.d/x.rules

@@ -1,0 +1,18 @@
+# The fallback for the other built-in cameras behind an Intel imaging unit
+# (PCI vendor 8086, class 0480: multimedia, other): the stock libcamera of
+# Arch and its PipeWire plugin. libcamera pulls libcamera-ipa.
+# On an IPU6 that camera-ipu6 selects, camera-ipu6 excludes this droplet
+# (excludes_when_present, higher score): never both, since hyprnux-camera
+# conflicts with libcamera.
+# A USB webcam (UVC) needs nothing and is not seen: no USB selector.
+name: camera-libcamera
+version: 1
+description: "Built-in camera on another Intel imaging unit: stock libcamera and its PipeWire plugin"
+selectors:
+  - type: pci
+    vendor: "8086"
+    class: "0480"
+packages:
+  install:
+    - libcamera
+    - pipewire-libcamera

@@ -1,0 +1,7 @@
+# Invalid: a droplet name is lower-case ASCII, digits, '-' and '_'.
+name: Nvidia
+version: 1
+description: "test"
+selectors:
+  - type: pci
+    vendor: "8086"

@@ -1,0 +1,569 @@
+//! The plan of an install: one pure function, shared by `install --dry-run`
+//! and the real `install` (Q29, C8). The dry run prints it;
+//! the real install applies its steps, in its order, and nothing else.
+//!
+//! It reads nothing itself: discovery, hardware, system facts, state and
+//! edition are given. A non-system droplet is listed excluded, never a
+//! step (D8, Q26); a droplet whose checks do not pass is excluded or
+//! blocked, never a step.
+
+use crate::core::discovery::{DiscoveredDroplet, Discovery};
+use crate::core::droplet::Droplet;
+use crate::core::edition::Edition;
+use crate::core::hardware::Hardware;
+use crate::core::resolver::{self, ResolutionResult};
+use crate::core::system::{self, SystemFacts};
+use crate::core::types::DropletName;
+use crate::engine::state::{AppliedDroplet, DropletStatus, State};
+use crate::error::DropletError;
+
+/// One patch `install` applies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchStep {
+    pub target: String,
+    pub mode: String,
+    /// Patch file, relative to the droplet folder.
+    pub file: String,
+}
+
+/// One `files:` entry `install` creates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileStep {
+    pub target: String,
+    /// Four octal digits.
+    pub mode: String,
+    /// Source file, relative to the droplet folder.
+    pub source: String,
+}
+
+/// What `install` does with one droplet. The state decides:
+/// nothing recorded is an install; a record that is not whole is a repair;
+/// a whole record of another version than the copy shipped is an upgrade or
+/// a downgrade, whichever way the versions go (the shipped copy is the one
+/// that counts). A whole record of the same version has no step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropletAction {
+    Install,
+    Upgrade,
+    Downgrade,
+    Repair,
+}
+
+impl DropletAction {
+    /// The word the plan prints: `install`, `upgrade`, `downgrade`, `repair`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DropletAction::Install => "install",
+            DropletAction::Upgrade => "upgrade",
+            DropletAction::Downgrade => "downgrade",
+            DropletAction::Repair => "repair",
+        }
+    }
+
+    /// The action for a droplet of `shipped` version given the state's
+    /// record of it, with the version recorded (`None` for an install).
+    /// `None`: nothing to do, the record is whole and at that version.
+    pub fn for_record(
+        recorded: Option<&AppliedDroplet>,
+        shipped: u32,
+    ) -> Option<(DropletAction, Option<u32>)> {
+        let Some(record) = recorded else {
+            return Some((DropletAction::Install, None));
+        };
+        let action = if record.status == DropletStatus::Partial {
+            DropletAction::Repair
+        } else if record.version < shipped {
+            DropletAction::Upgrade
+        } else if record.version > shipped {
+            DropletAction::Downgrade
+        } else {
+            return None;
+        };
+        Some((action, Some(record.version)))
+    }
+}
+
+/// What `install` does with one droplet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropletStep {
+    pub name: String,
+    pub version: u32,
+    /// Install, upgrade, downgrade or repair.
+    pub action: DropletAction,
+    /// The version the state records, for everything but an install.
+    pub from_version: Option<u32>,
+    /// `system`, the repository name, or `local` (`--droplets-dir`).
+    pub source: String,
+    /// `packages.install` not installed yet, in droplet order.
+    pub packages_to_add: Vec<String>,
+    /// `packages.install` already installed: never added again.
+    pub packages_present: Vec<String>,
+    /// Sorted by target.
+    pub patches: Vec<PatchStep>,
+    /// In droplet order.
+    pub files: Vec<FileStep>,
+    /// Bootable kernels the module checks ran on (empty without checks).
+    pub checked_kernels: Vec<String>,
+}
+
+/// The whole plan.
+#[derive(Debug, Clone)]
+pub struct Plan {
+    pub result: ResolutionResult,
+    pub droplets: Vec<Droplet>,
+    /// Droplets `install` applies, in order.
+    pub steps: Vec<DropletStep>,
+    /// Selected droplets whose record in the state is whole and of the
+    /// shipped version: `install` skips them.
+    pub already_applied: Vec<String>,
+    /// False when the pacman database could not be read: every package is
+    /// then listed as to add, and the real install refuses every droplet
+    /// with packages (Q28, T74).
+    pub packages_known: bool,
+}
+
+/// Builds the plan from what was read. Reads nothing itself.
+pub fn plan(
+    discovery: &Discovery,
+    hardware: &Hardware,
+    system: &SystemFacts,
+    state: &State,
+    edition: Edition,
+) -> Result<Plan, DropletError> {
+    let droplets = discovery.to_droplets();
+    // D8 first (Q26): a non-system droplet is listed excluded, never a step.
+    let result = resolver::resolve_discovered(discovery, hardware, Some(system), edition)?;
+
+    let mut steps = Vec::new();
+    let mut already_applied = Vec::new();
+    for name in &result.to_apply {
+        let found = discovery
+            .droplets
+            .iter()
+            .find(|d| &d.droplet.name == name)
+            .ok_or_else(|| {
+                DropletError::InstallRefused(format!(
+                    "droplet '{name}' resolved but not discovered"
+                ))
+            })?;
+        // A droplet in the state is looked at again, by its status
+        // and its version; only a whole record of the shipped version is
+        // left alone.
+        let Some((action, from_version)) =
+            DropletAction::for_record(state.get_droplet(name), found.droplet.version.as_u32())
+        else {
+            already_applied.push(name.to_string());
+            continue;
+        };
+        steps.push(step(found, system, action, from_version)?);
+    }
+
+    Ok(Plan {
+        result,
+        droplets,
+        steps,
+        already_applied,
+        packages_known: system.packages.is_ok(),
+    })
+}
+
+/// `install --only <name>`: `plan` narrowed to the step of
+/// `name`, so that a caller applying droplets one by one (the first-boot
+/// script) lets one droplet's failure block only the droplets that require
+/// it, whatever its action: an install, an upgrade, a downgrade or a repair.
+/// Refused, before anything is written, when `name` has no step
+/// in this plan or when a droplet it requires is not applied whole: a
+/// requirement recorded `partial` (a cut or failed install that left
+/// something) does not count until it is repaired.
+pub fn only(
+    mut plan: Plan,
+    name: &DropletName,
+    state: &State,
+    edition: Edition,
+) -> Result<Plan, DropletError> {
+    let Some(at) = plan.steps.iter().position(|s| s.name == name.as_str()) else {
+        return Err(DropletError::InstallRefused(format!(
+            "droplet '{name}' is not to apply on this machine: {}",
+            why_no_step(&plan, name.as_str(), state, edition)
+        )));
+    };
+    let droplet = plan
+        .droplets
+        .iter()
+        .find(|d| &d.name == name)
+        .ok_or_else(|| {
+            DropletError::InstallRefused(format!("droplet '{name}' planned but not discovered"))
+        })?;
+    let missing = missing_requirements(droplet, state);
+    if !missing.is_empty() {
+        return Err(DropletError::InstallRefused(format!(
+            "droplet '{name}' requires {}, not applied yet",
+            missing.join(", ")
+        )));
+    }
+    plan.steps = vec![plan.steps.swap_remove(at)];
+    Ok(plan)
+}
+
+/// What `droplet` requires and the state does not hold applied whole, one
+/// text for each: a requirement recorded `partial` does not count. Empty
+/// when every requirement is applied.
+pub(crate) fn missing_requirements(droplet: &Droplet, state: &State) -> Vec<String> {
+    droplet
+        .requires
+        .iter()
+        .filter_map(|r| unmet_requirement(r, state))
+        .collect()
+}
+
+/// The text of `requirement` when the state does not hold it applied whole
+/// (its name alone when it is not recorded, with the way out when it is
+/// recorded `partial`), `None` when it counts.
+pub(crate) fn unmet_requirement(requirement: &DropletName, state: &State) -> Option<String> {
+    match state.get_droplet(requirement) {
+        None => Some(requirement.to_string()),
+        Some(d) if d.status != DropletStatus::Applied => Some(format!(
+            "{requirement} (recorded partial: repair it first with \
+             `hyprnux-droplet install --only {requirement}`)"
+        )),
+        Some(_) => None,
+    }
+}
+
+/// Why `name` has no step in `plan`, in a few words.
+fn why_no_step(plan: &Plan, name: &str, state: &State, edition: Edition) -> String {
+    if plan.already_applied.iter().any(|n| n == name) {
+        // A partial record has a step (a repair): only a whole record of
+        // the shipped version is filed here.
+        let version = state
+            .applied_droplets
+            .iter()
+            .find(|d| d.name.as_str() == name)
+            .map_or(String::new(), |d| format!(" at version {}", d.version));
+        return format!("it is already applied{version}");
+    }
+    if let Some(b) = plan.result.blocked.iter().find(|b| b.name.as_str() == name) {
+        return format!("it is blocked ({:?})", b.reasons);
+    }
+    if let Some(e) = plan
+        .result
+        .excluded
+        .iter()
+        .find(|e| e.name.as_str() == name)
+    {
+        return format!("it is excluded ({:?})", e.reason);
+    }
+    if plan
+        .droplets
+        .iter()
+        .any(|d| d.name.as_str() == name && !d.matches_edition(edition))
+    {
+        return format!("its conditions.edition does not list the {edition} edition");
+    }
+    "it does not match this machine's hardware or is not found".to_string()
+}
+
+fn step(
+    found: &DiscoveredDroplet,
+    system: &SystemFacts,
+    action: DropletAction,
+    from_version: Option<u32>,
+) -> Result<DropletStep, DropletError> {
+    let droplet = &found.droplet;
+
+    let install = names(&droplet.packages.install);
+    let (packages_present, packages_to_add): (Vec<String>, Vec<String>) = match &system.packages {
+        Ok(installed) => install
+            .into_iter()
+            .partition(|p| installed.contains(p.as_str())),
+        Err(_) => (Vec::new(), install),
+    };
+
+    let mut patches = Vec::new();
+    for (target, config) in &droplet.patches {
+        let mode = match serde_json::to_value(config.mode)? {
+            serde_json::Value::String(mode) => mode,
+            other => other.to_string(),
+        };
+        patches.push(PatchStep {
+            target: target.to_string(),
+            mode,
+            file: config.file.to_string(),
+        });
+    }
+    patches.sort_by(|a, b| a.target.cmp(&b.target));
+
+    let files = droplet
+        .files
+        .iter()
+        .map(|f| FileStep {
+            target: f.target.to_string(),
+            mode: f.mode.to_string(),
+            source: f.source.to_string(),
+        })
+        .collect();
+
+    let checks_modules = droplet.kernel.as_ref().is_some_and(|k| !k.is_empty());
+    let checked_kernels = if checks_modules || droplet.kernel_min().is_some() {
+        system::eligible_kernels(droplet, system)
+            .into_iter()
+            .map(|k| k.release.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    Ok(DropletStep {
+        name: droplet.name.to_string(),
+        version: droplet.version.as_u32(),
+        action,
+        from_version,
+        source: found.source.label(),
+        packages_to_add,
+        packages_present,
+        patches,
+        files,
+        checked_kernels,
+    })
+}
+
+/// The text form of each item.
+pub fn names<T: ToString>(items: &[T]) -> Vec<String> {
+    items.iter().map(ToString::to_string).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::types::DropletName;
+    use std::path::Path;
+
+    fn droplet(name: &str, requires: &str) -> Droplet {
+        Droplet::from_yaml_str(
+            &format!(
+                "name: {name}\nversion: 1\ndescription: \"test\"\n\
+                 selectors:\n  - type: pci\n    vendor: \"8086\"\n{requires}"
+            ),
+            Path::new("droplet.yaml"),
+        )
+        .unwrap()
+    }
+
+    fn bare_step(name: &str) -> DropletStep {
+        DropletStep {
+            name: name.to_string(),
+            version: 1,
+            action: DropletAction::Install,
+            from_version: None,
+            source: "system".to_string(),
+            packages_to_add: Vec::new(),
+            packages_present: Vec::new(),
+            patches: Vec::new(),
+            files: Vec::new(),
+            checked_kernels: Vec::new(),
+        }
+    }
+
+    /// The face/colour case: `colour`, then `face`, then `gaze` which
+    /// requires `face`; `old` already applied.
+    fn camera_plan() -> Plan {
+        Plan {
+            result: ResolutionResult {
+                to_apply: Vec::new(),
+                excluded: Vec::new(),
+                blocked: Vec::new(),
+                warnings: Vec::new(),
+            },
+            droplets: vec![
+                droplet("colour", ""),
+                droplet("face", ""),
+                droplet("gaze", "requires: [face]\n"),
+            ],
+            steps: vec![bare_step("colour"), bare_step("face"), bare_step("gaze")],
+            already_applied: vec!["old".to_string()],
+            packages_known: true,
+        }
+    }
+
+    fn applied(name: &str) -> AppliedDroplet {
+        applied_at(name, 1)
+    }
+
+    fn applied_at(name: &str, version: u32) -> AppliedDroplet {
+        AppliedDroplet {
+            name: DropletName::new(name.to_string()).unwrap(),
+            version,
+            applied_at: chrono::Utc::now(),
+            patches: Vec::new(),
+            packages_added: Vec::new(),
+            packages_listed: Vec::new(),
+            repo: "system".to_string(),
+            files: Vec::new(),
+            dirs: Vec::new(),
+            status: Default::default(),
+            run: String::new(),
+        }
+    }
+
+    fn steps(plan: &Plan) -> Vec<&str> {
+        plan.steps.iter().map(|s| s.name.as_str()).collect()
+    }
+
+    fn dn(name: &str) -> DropletName {
+        DropletName::new(name.to_string()).unwrap()
+    }
+
+    // `--only` keeps the one step asked for, whatever its place,
+    // and the rest of the plan as it was.
+    #[test]
+    fn test_only_keeps_the_one_step() {
+        for name in ["colour", "face"] {
+            let narrowed =
+                only(camera_plan(), &dn(name), &State::new(), Edition::Community).unwrap();
+            assert_eq!(steps(&narrowed), vec![name]);
+            assert_eq!(narrowed.droplets.len(), 3);
+            assert_eq!(narrowed.already_applied, vec!["old".to_string()]);
+        }
+    }
+
+    // A droplet whose requirement is not applied (it failed, or
+    // was never tried) is refused and names it; once it is applied, it goes.
+    #[test]
+    fn test_only_refuses_until_requirements_are_applied() {
+        let error = only(
+            camera_plan(),
+            &dn("gaze"),
+            &State::new(),
+            Edition::Community,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("'gaze' requires face"), "{error}");
+        assert!(error.contains("nothing is installed"), "{error}");
+
+        let mut state = State::new();
+        state.add_droplet(applied("face"));
+        let narrowed = only(camera_plan(), &dn("gaze"), &state, Edition::Community).unwrap();
+        assert_eq!(steps(&narrowed), vec!["gaze"]);
+    }
+
+    // A requirement recorded `partial` (a cut install
+    // the next run rolled back, or a failed install whose removal failed)
+    // is not applied: its dependant is refused and the reason says so.
+    #[test]
+    fn test_only_refuses_a_partial_requirement() {
+        let mut state = State::new();
+        let mut face = applied("face");
+        face.status = DropletStatus::Partial;
+        state.add_droplet(face);
+        let error = only(camera_plan(), &dn("gaze"), &state, Edition::Community)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("'gaze' requires face"), "{error}");
+        assert!(error.contains("recorded partial"), "{error}");
+        // The way out is a repair, named exactly.
+        assert!(
+            error.contains("`hyprnux-droplet install --only face`"),
+            "{error}"
+        );
+        assert!(!error.contains("disable it"), "{error}");
+    }
+
+    // The action follows the record: nothing recorded installs, a
+    // partial record repairs, another version upgrades or downgrades, and a
+    // whole record of the shipped version is left alone.
+    #[test]
+    fn test_action_follows_the_record() {
+        let whole = |version| applied_at("cam", version);
+        let mut partial = applied_at("cam", 6);
+        partial.status = DropletStatus::Partial;
+        assert_eq!(
+            DropletAction::for_record(None, 6),
+            Some((DropletAction::Install, None))
+        );
+        assert_eq!(DropletAction::for_record(Some(&whole(6)), 6), None);
+        assert_eq!(
+            DropletAction::for_record(Some(&whole(2)), 6),
+            Some((DropletAction::Upgrade, Some(2)))
+        );
+        assert_eq!(
+            DropletAction::for_record(Some(&whole(6)), 2),
+            Some((DropletAction::Downgrade, Some(6)))
+        );
+        // A partial record is a repair at the same version and at another.
+        for shipped in [2, 6, 9] {
+            assert_eq!(
+                DropletAction::for_record(Some(&partial), shipped),
+                Some((DropletAction::Repair, Some(6)))
+            );
+        }
+        for (action, word) in [
+            (DropletAction::Install, "install"),
+            (DropletAction::Upgrade, "upgrade"),
+            (DropletAction::Downgrade, "downgrade"),
+            (DropletAction::Repair, "repair"),
+        ] {
+            assert_eq!(action.as_str(), word);
+        }
+    }
+
+    // `--only` takes a step whatever its action, and a droplet
+    // that is whole at its shipped version says so, with that version.
+    #[test]
+    fn test_only_accepts_upgrade_downgrade_and_repair() {
+        for (action, from) in [
+            (DropletAction::Upgrade, Some(2)),
+            (DropletAction::Downgrade, Some(9)),
+            (DropletAction::Repair, Some(1)),
+        ] {
+            let mut plan = camera_plan();
+            plan.steps[0].action = action;
+            plan.steps[0].from_version = from;
+            let narrowed = only(plan, &dn("colour"), &State::new(), Edition::Community).unwrap();
+            assert_eq!(steps(&narrowed), vec!["colour"]);
+            assert_eq!(narrowed.steps[0].action, action);
+            assert_eq!(narrowed.steps[0].from_version, from);
+        }
+
+        let mut state = State::new();
+        state.add_droplet(applied_at("old", 4));
+        let error = only(camera_plan(), &dn("old"), &state, Edition::Community)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("it is already applied at version 4"),
+            "{error}"
+        );
+    }
+
+    // A droplet with no step is refused with the reason: already
+    // applied, or not matching this machine.
+    #[test]
+    fn test_only_refuses_a_droplet_with_no_step() {
+        for (name, why) in [
+            ("old", "already applied"),
+            ("nvidia", "does not match this machine"),
+        ] {
+            let error = only(camera_plan(), &dn(name), &State::new(), Edition::Community)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&format!("'{name}'")), "{error}");
+            assert!(error.contains(why), "{error}");
+        }
+    }
+
+    // A droplet the edition leaves out says the edition,
+    // not the hardware.
+    #[test]
+    fn test_only_names_the_edition_when_it_is_the_reason() {
+        let mut plan = camera_plan();
+        plan.droplets
+            .push(droplet("pro-only", "conditions:\n  edition: [pro]\n"));
+        let error = only(plan, &dn("pro-only"), &State::new(), Edition::Community)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("conditions.edition"), "{error}");
+        assert!(error.contains("community"), "{error}");
+        assert!(!error.contains("hardware"), "{error}");
+    }
+}

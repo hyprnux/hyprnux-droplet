@@ -1,0 +1,50 @@
+{
+  "already_applied": [],
+  "apply": [
+    {
+      "action": "install",
+      "checks": {
+        "kernel_min": "6.19.8",
+        "kernels": [
+          "7.3.0-1-test"
+        ],
+        "modules_in_tree": [
+          "ov08x40",
+          "usbio",
+          "gpio_usbio",
+          "i2c_usbio"
+        ],
+        "modules_not_external": [
+          "intel_ipu6_psys"
+        ],
+        "packages_absent": [
+          "example-camera-dkms"
+        ]
+      },
+      "files": [],
+      "from_version": null,
+      "name": "intel-ipu6-camera",
+      "packages": {
+        "add": [
+          "libcamera-ipa",
+          "pipewire-libcamera"
+        ],
+        "present": [
+          "libcamera"
+        ]
+      },
+      "patches": [],
+      "requires": [],
+      "source": "local",
+      "version": 1
+    }
+  ],
+  "blocked": [],
+  "boot_image": "not-checked",
+  "dry_run": true,
+  "excluded": [],
+  "installed_packages": "read",
+  "selected": [
+    "intel-ipu6-camera"
+  ]
+}

@@ -1,0 +1,11 @@
+# Invalid: only the append mode loads.
+name: mode-prepend
+version: 1
+description: "test"
+selectors:
+  - type: pci
+    vendor: "8086"
+patches:
+  /etc/hyprnux/hyprland.d/40-droplet-mode-prepend.lua:
+    mode: prepend
+    file: patches/x.lua

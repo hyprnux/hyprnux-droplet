@@ -1,0 +1,11 @@
+# Invalid: a file mode is "0644", "0640" or "0600".
+name: files-bad-mode
+version: 1
+description: "test"
+selectors:
+  - type: pci
+    vendor: "8086"
+files:
+  - source: files/x.yaml
+    target: /etc/libcamera/ipa/x.yaml
+    mode: "0666"

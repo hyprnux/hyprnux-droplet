@@ -1,0 +1,11 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = *
+
+[Action]
+Description = Checking droplet compatibility after package changes...
+When = PostTransaction
+Exec = /usr/bin/hyprnux-droplet check-compat --quiet

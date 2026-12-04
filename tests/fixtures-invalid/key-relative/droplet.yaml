@@ -1,0 +1,11 @@
+# Invalid: a relative patch key would be written under the current folder.
+name: key-relative
+version: 1
+description: "test"
+selectors:
+  - type: pci
+    vendor: "8086"
+patches:
+  hyprland.conf:
+    mode: append
+    file: patches/x.lua

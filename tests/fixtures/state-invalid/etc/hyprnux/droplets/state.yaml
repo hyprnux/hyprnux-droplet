@@ -1,0 +1,3 @@
+# Test fixture: a state file that does not parse (version is not a number).
+version: [not, a, number]
+applied_droplets: []

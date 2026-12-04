@@ -1,0 +1,40 @@
+# The libcamera route of the built-in camera on an Intel IPU6: our
+# libcamera (hyprnux-camera, with the Hyprnux fixes) and its PipeWire
+# plugin. It runs on every IPU6 machine the Rust camera stack does not
+# describe: another sensor (OV02E10 behind IVSC), the OV08X40 without the
+# CVS bridge, and the other IPU6 IDs.
+# Same selector as camera-ipu6: `or` of the PCI IDs intel_ipu6 binds.
+# requires: [camera-ipu6], which brings the shared settings and is applied
+# first. camera-ov08x40-cvs lists this droplet in excludes_when_present:
+# on its machines the Rust stack drives the camera, so the resolver drops
+# this droplet (score 105 against 60) and no libcamera is installed.
+# pipewire-libcamera depends on libcamera, which hyprnux-camera provides.
+name: camera-ipu6-libcamera
+version: 1
+description: "Built-in camera on an Intel IPU6 that the Rust camera stack does not describe: the Hyprnux libcamera and its PipeWire plugin, on top of camera-ipu6"
+selectors:
+  - type: or
+    or:
+      - type: pci
+        vendor: "8086"
+        device: "7d19"
+      - type: pci
+        vendor: "8086"
+        device: "a75d"
+      - type: pci
+        vendor: "8086"
+        device: "462e"
+      - type: pci
+        vendor: "8086"
+        device: "465d"
+      - type: pci
+        vendor: "8086"
+        device: "4e19"
+      - type: pci
+        vendor: "8086"
+        device: "9a19"
+requires: [camera-ipu6]
+packages:
+  install:
+    - hyprnux-camera
+    - pipewire-libcamera

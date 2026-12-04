@@ -1,0 +1,45 @@
+# The built-in camera on an Intel IPU6: the part every IPU6 machine shares.
+# hyprnux-camera-tuning holds the rule that hides the raw IPU6 video nodes,
+# the camera through PipeWire in browsers, and the camera I2C rule.
+# The picture itself comes from one of two routes, each in its own droplet:
+# - camera-ov08x40-cvs: the Hyprnux camera stack in Rust, on the OV08X40
+#   behind the CVS bridge (the only sensor its data describes);
+# - camera-ipu6-libcamera: our libcamera (hyprnux-camera) and its PipeWire
+#   plugin, on every other IPU6 machine. camera-ov08x40-cvs excludes it.
+# One selector, `or` of the PCI IDs the kernel driver intel_ipu6 binds
+# (modinfo -F alias intel_ipu6, kernel 7.3.4): any one of them matches.
+# Only 8086:7d19 has been measured.
+# excludes_when_present: on these machines camera-libcamera (Arch's
+# libcamera) is left out: it conflicts with hyprnux-camera, and on the Rust
+# stack's machines it would take the IPU6 graph. The resolver drops it
+# because this droplet scores higher (80 against 60).
+# The droplets of a sensor or a route add their part with
+# `requires: [camera-ipu6]`.
+name: camera-ipu6
+version: 2
+description: "Built-in camera on an Intel IPU6: the settings both picture routes share (browsers, raw nodes hidden, I2C rule)"
+selectors:
+  - type: or
+    or:
+      - type: pci
+        vendor: "8086"
+        device: "7d19"
+      - type: pci
+        vendor: "8086"
+        device: "a75d"
+      - type: pci
+        vendor: "8086"
+        device: "462e"
+      - type: pci
+        vendor: "8086"
+        device: "465d"
+      - type: pci
+        vendor: "8086"
+        device: "4e19"
+      - type: pci
+        vendor: "8086"
+        device: "9a19"
+excludes_when_present: [camera-libcamera]
+packages:
+  install:
+    - hyprnux-camera-tuning

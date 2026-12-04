@@ -1,0 +1,56 @@
+# The built-in OV08X40 camera behind the Intel CVS bridge: the fixed drivers
+# of hyprnux-camera-dkms (its README, « On which
+# machines ») and the Hyprnux camera stack in Rust, hyprnux-camera-stack
+# (its daemon, its PipeWire relay and its data describe this sensor, this
+# bridge and the IPU6 8086:7d19). The stack takes the place of libcamera:
+# excludes_when_present drops camera-ipu6-libcamera, our libcamera route,
+# because this droplet scores higher (105 against 60). No droplet requires
+# camera-ipu6-libcamera, so the plan stays valid without it.
+# The shared settings (hyprnux-camera-tuning, which hyprnux-camera-stack
+# also depends on) come from camera-ipu6, which this droplet requires: the
+# resolver refuses the plan if camera-ipu6 is not selected with it, and
+# orders camera-ipu6 first. camera-ipu6 always matches here, since 8086:7d19
+# is in its list.
+# All three selectors must match:
+# - PCI 8086:7d19, the Intel IPU6 these drivers were measured with;
+# - ACPI OVTI08F4, the OV08X40 sensor (ov08x40 binds acpi*:OVTI08F4:*);
+# - ACPI INTC10E0, the CVS bridge node intel_cvs binds (acpi*:INTC10E0:*).
+#   The engine has no USB selector: this node stands for the bridge, USB
+#   06cb:0701. Without it, the 2-lane binned mode the sensor driver drops
+#   would also go on OV08X40 machines without a CVS chip, where it works.
+# No plan-time kernel check: the DKMS copies in updates/dkms are the point.
+# kernel.dkms_built: once its packages are installed, ov08x40 and
+# intel_cvs must be built for every bootable 7.3 kernel, the series of
+# BUILD_EXCLUSIVE_KERNEL in hyprnux-camera-dkms; else the droplet fails, its
+# packages are removed and it is not recorded. With no bootable kernel of
+# that series at all, the droplet stops before pacman, installs and removes
+# nothing and exits 20, « not applicable », like the infrared and face
+# droplets (version 7). Version 6 applied it without
+# hyprnux-camera-dkms then (skip_when_uncovered): the colour camera worked
+# on the kernel's own drivers, but with the light off, and a camera that
+# records with no light is not acceptable. Headers missing on a 7.3 kernel
+# stays a failure, tried again at the next boot.
+# hyprnux-camera-relay (virtual camera for Discord and the apps that read
+# /dev/video*): it enables its own units, and the droplet runs nothing.
+name: camera-ov08x40-cvs
+version: 7
+description: "Built-in OV08X40 camera behind the Intel CVS bridge on IPU6: fixed drivers (DKMS) and the Hyprnux camera stack in place of libcamera, on top of camera-ipu6"
+selectors:
+  - type: pci
+    vendor: "8086"
+    device: "7d19"
+  - type: acpi
+    hid: OVTI08F4
+  - type: acpi
+    hid: INTC10E0
+requires: [camera-ipu6]
+excludes_when_present: [camera-ipu6-libcamera]
+kernel:
+  dkms_built:
+    series: "7.3"
+    modules: [ov08x40, intel_cvs]
+packages:
+  install:
+    - hyprnux-camera-dkms
+    - hyprnux-camera-stack
+    - hyprnux-camera-relay
