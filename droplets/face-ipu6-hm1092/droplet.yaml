@@ -8,18 +8,36 @@
 # turning the face off must keep the driver.
 # Same selectors as camera-hm1092-ir, which this droplet requires: the
 # resolver refuses the plan without it and orders it first.
-# - PCI 8086:7d19, the Intel IPU6 the driver was measured with;
+# - PCI, any one of the six IDs camera-ipu6 lists (`or`), the Intel IPU6;
+#   only 8086:7d19 is the unit the driver was measured with;
 # - ACPI HIMX1092, the sensor (hm1092 binds acpi*:HIMX1092:*).
 # conditions.kernel.min 7.3, the same as camera-hm1092-ir: on an older
 # kernel both are left out together. Without it, this droplet would match
 # alone and its `requires` would refuse the whole plan.
 name: face-ipu6-hm1092
-version: 1
+version: 2
 description: "Face authentication with the built-in HM1092 infrared camera on IPU6: Gaze and its camera profile, gazed left disabled, on top of camera-hm1092-ir"
 selectors:
-  - type: pci
-    vendor: "8086"
-    device: "7d19"
+  - type: or
+    or:
+      - type: pci
+        vendor: "8086"
+        device: "7d19"
+      - type: pci
+        vendor: "8086"
+        device: "a75d"
+      - type: pci
+        vendor: "8086"
+        device: "462e"
+      - type: pci
+        vendor: "8086"
+        device: "465d"
+      - type: pci
+        vendor: "8086"
+        device: "4e19"
+      - type: pci
+        vendor: "8086"
+        device: "9a19"
   - type: acpi
     hid: HIMX1092
 requires: [camera-hm1092-ir]

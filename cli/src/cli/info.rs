@@ -998,6 +998,26 @@ mod tests {
         );
         assert_eq!(packages_on(&other_ipu6), libcamera_route);
 
+        // The HIMX1092 on another IPU6 ID of camera-ipu6's list, with no
+        // colour sensor known: the infrared and face droplets match every
+        // IPU6, and the colour camera keeps the libcamera route.
+        let other_ir = machine(
+            &[("0000:00:05.0", "8086", "a75d", "048000")],
+            &[("HIMX1092:00", "HIMX1092", "15")],
+        );
+        assert_eq!(
+            plan_on(&other_ir),
+            (
+                strings(&[
+                    "camera-ipu6",
+                    "camera-hm1092-ir",
+                    "camera-ipu6-libcamera",
+                    "face-ipu6-hm1092",
+                ]),
+                fallback_out.clone()
+            )
+        );
+
         // On a 6.x kernel only, the infrared droplet is left out.
         // The face droplet with it, so its `requires` never
         // refuses the plan.
