@@ -879,7 +879,8 @@ mod tests {
 
     // Read through local_dirs: the OV08X40
     // with its CVS bridge gets camera-ipu6 then camera-ov08x40-cvs, the Rust
-    // camera stack and no libcamera (camera-ipu6-libcamera excluded);
+    // camera stack and no libcamera (camera-ipu6-libcamera excluded); the
+    // OV02E10 behind the IVSC bridge gets the same stack and no libcamera;
     // another sensor on the same IPU6, the OV08X40 without its bridge, and
     // another IPU6 ID get camera-ipu6 with camera-ipu6-libcamera, our
     // libcamera route; Arch's libcamera is excluded on every IPU6; a
@@ -956,24 +957,34 @@ mod tests {
                 strings(&[
                     "camera-ipu6",
                     "camera-hm1092-ir",
-                    "camera-ipu6-libcamera",
                     "camera-ov02e10-ivsc",
                     "face-ipu6-hm1092",
                 ]),
-                fallback_out.clone()
+                strings(&[
+                    "camera-libcamera ExcludedByMoreSpecific",
+                    "camera-ipu6-libcamera ExcludedByMoreSpecific",
+                ])
             )
         );
+        // The Rust camera stack, and no libcamera of any kind.
+        let second_packages = packages_on(&second);
         assert_eq!(
-            packages_on(&second),
+            second_packages,
             strings(&[
                 "hyprnux-camera-tuning",
                 "hyprnux-camera-ir-dkms",
-                "hyprnux-camera",
-                "pipewire-libcamera",
+                "hyprnux-camera-stack",
+                "hyprnux-camera-relay",
                 "hyprnux-gaze",
                 "hyprnux-gaze-profile-ipu6-hm1092",
             ])
         );
+        for libcamera in ["hyprnux-camera", "pipewire-libcamera", "libcamera"] {
+            assert!(
+                !second_packages.iter().any(|p| p == libcamera),
+                "{second_packages:?}"
+            );
+        }
 
         // The OV08X40 without its CVS bridge: the Rust stack does not
         // describe it, so the libcamera route stays.
@@ -1032,14 +1043,7 @@ mod tests {
             "6.18.9-arch1-1",
         );
         let (selected, excluded) = plan_on(&old);
-        assert_eq!(
-            selected,
-            strings(&[
-                "camera-ipu6",
-                "camera-ipu6-libcamera",
-                "camera-ov02e10-ivsc"
-            ])
-        );
+        assert_eq!(selected, strings(&["camera-ipu6", "camera-ov02e10-ivsc"]));
         assert!(
             excluded
                 .iter()

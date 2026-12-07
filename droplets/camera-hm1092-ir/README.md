@@ -19,7 +19,8 @@ this driver stays. The shared camera settings come from
 [camera-ipu6](../camera-ipu6/README.md): this droplet has
 `requires: [camera-ipu6]`, so the resolver refuses a plan without
 camera-ipu6 and applies camera-ipu6 first. The color camera's picture
-route ([camera-ipu6-libcamera](../camera-ipu6-libcamera/README.md) or
+route ([camera-ipu6-libcamera](../camera-ipu6-libcamera/README.md),
+[camera-ov02e10-ivsc](../camera-ov02e10-ivsc/README.md) or
 [camera-ov08x40-cvs](../camera-ov08x40-cvs/README.md)) does not change
 this droplet. It has no patch, no `files:`
 entry and no script. What `install`, `disable` and `undo` do is the same

@@ -1,34 +1,46 @@
 ---
 title: OV02E10 camera droplet
-description: "The camera-ov02e10-ivsc hardware droplet: the hardware it selects, why it installs nothing yet, what is not measured, and the two possible next steps."
+description: "The camera-ov02e10-ivsc hardware droplet: the hardware it selects, what it installs, what the trial on one machine showed and what is not measured, and the two possible next steps."
 audience: contributor
 ---
 
 # OV02E10 camera droplet
 
-State: **not measured.** Written from the record of the second machine
-(2026-11-17 13:26:33); it waits for that machine's report after the
-infrared driver is installed there.
+State: **tried on one machine.** The stack and its relay were tried on a
+tester's machine with this sensor behind the IVSC bridge on 2026-12-04:
+the camera works and the apps receive the picture. The maintainer then
+tuned the image settings of the sensor by eye on that machine. It is one
+machine only, and no figure (noise, colour) has been measured. Written
+from the record of the second machine (2026-11-17 13:26:33).
 
 The hardware droplet of the built-in OV02E10 camera behind the Intel IVSC
-bridge on an IPU6. It installs nothing today:
+bridge on an IPU6. It asks for two packages:
 
-- the sensor driver `ov02e10` is in Linux 7.3.4;
-- the picture comes from the libcamera route,
-  [camera-ipu6-libcamera](../camera-ipu6-libcamera/README.md)
-  (`hyprnux-camera` and `pipewire-libcamera`), which matches on the same
-  machines: the Rust camera stack does not describe this sensor.
+- `hyprnux-camera-stack`, the Hyprnux camera stack in Rust, whose data
+  describes this sensor (`data/sensors/ov02e10.yaml`);
+- `hyprnux-camera-relay`, the virtual camera that gives Discord and the
+  apps that read `/dev/video*` a device; it enables its own units, and the
+  droplet runs nothing.
 
-Its libcamera tuning file shipped in `hyprnux-camera-tuning` from
-20261117.5 to 20261119.2. The libcamera-free tuning of 20261120.1 has
-none, so libcamera runs this sensor with its default tuning (not
-measured).
+The stack takes the place of libcamera: the droplet lists
+[camera-ipu6-libcamera](../camera-ipu6-libcamera/README.md) in
+`excludes_when_present`, so the resolver drops that route on these
+machines and installs neither `hyprnux-camera` nor `pipewire-libcamera`.
+No droplet requires camera-ipu6-libcamera, so the plan stays valid
+without it. It is the same arrangement as
+[camera-ov08x40-cvs](../camera-ov08x40-cvs/README.md).
+
+No DKMS package is needed: the sensor driver `ov02e10` is in Linux 7.3.4.
+
+The stack was tried on this sensor behind the IVSC bridge on one machine
+only, with no figure measured (see « Proof »). Its sensor file is written
+for the sensor straight on an IPU6 CSI2 receiver, and the stack has a
+bridge file for the CVS bridge only.
 
 It has `requires: [camera-ipu6]`, so camera-ipu6 is planned with it and
-applied first. Applied, it is recorded in the state with nothing added, so
-`status` names the machine, and a later fix (below) lands in this droplet.
-The engine accepts a droplet with no package, patch or file: `install`
-records it and runs no pacman.
+applied first; the shared settings come from there. What `install`,
+`disable` and `undo` do is the same as for
+[camera-ov08x40-cvs](../camera-ov08x40-cvs/README.md#what-the-engine-does).
 
 ## Hardware it selects
 
@@ -55,34 +67,41 @@ an HM1092 would lose this droplet.
 
 ## Sources
 
-- Record of the second machine, 2026-11-17 13:26:33, and the
-  kernel reading (`ov02e10` asks for its node; only the IPU6 creates them).
+- Record of the second machine, 2026-11-17 13:26:33, and the kernel
+  reading of that machine (`ov02e10` asks for its node; only the IPU6
+  creates them).
+- The sensor file of the stack, `data/sensors/ov02e10.yaml` in
+  `hyprnux-camera-stack`, written from the mainline driver `ov02e10.c`.
 
 ## Proof
 
-None measured. Deduced: the plan on a fake sysroot with the second
-machine's PCI and ACPI IDs gives camera-ipu6, camera-hm1092-ir,
-camera-ipu6-libcamera and camera-ov02e10-ivsc, with `hyprnux-camera` and
-`pipewire-libcamera` and without `hyprnux-camera-stack`
-(`test_shipped_camera_plans_by_machine`).
+Tried on 2026-12-04, on one tester's machine with this sensor behind the
+IVSC bridge: the stack and its relay ran, the camera works and the apps
+receive the picture. The maintainer then tuned the image settings of the
+sensor by eye on that machine. No figure (noise, colour) was measured, and
+no other machine was tried. Deduced: the plan on a fake sysroot with the
+second machine's PCI and ACPI IDs gives camera-ipu6, camera-hm1092-ir,
+camera-ov02e10-ivsc and face-ipu6-hm1092, with `hyprnux-camera-stack` and
+`hyprnux-camera-relay` and without `hyprnux-camera` or
+`pipewire-libcamera` (`test_shipped_camera_plans_by_machine`).
 
 ## Next steps
 
-After the infrared driver is installed and the machine rebooted, the
-report decides:
+The camera worked in the trial of 2026-12-04. On a machine where it does
+not, once the infrared driver is installed and the machine rebooted, the
+report of that machine decides:
 
 1. **IVSC bridge patch.** If `ov02e10` still has no node with `hm1092`
    bound: a small patch of `ivsc-csi` (register the sub-device nodes in
    its `bound` callback), as a folder of `hyprnux-camera-dkms`; this
    droplet then installs that package.
-2. **Negative HBLANK of `ov02e10`.** If the node is there but libcamera
+2. **Negative HBLANK of `ov02e10`.** If the node is there but the stack
    refuses the sensor or the frames are wrong: the `ov02e10` driver
    reports a negative horizontal blanking; fix it the same way, as a DKMS
    driver of `hyprnux-camera-dkms`.
 
 ## When to drop it
 
-Date: none, the droplet goes on a condition. When neither fix is needed,
-this droplet holds nothing: drop it then. If the Rust camera stack comes
-to describe this sensor, the stack's droplet takes this machine instead. A machine where it is applied keeps its
-record until `disable`.
+Date: none, the droplet goes on a condition. If another droplet of the
+camera stack comes to cover this machine, it takes this one's place. A
+machine where it is applied keeps its record until `disable`.
