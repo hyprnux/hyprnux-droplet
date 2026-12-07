@@ -27,6 +27,7 @@
 name: camera-ov02e10-ivsc
 version: 3
 description: "Built-in OV02E10 camera behind the Intel IVSC bridge on IPU6: the Hyprnux camera stack in place of libcamera, on top of camera-ipu6"
+family: camera
 selectors:
   - type: pci
     vendor: "8086"

@@ -20,6 +20,7 @@
 name: camera-hm1092-ir
 version: 4
 description: "Built-in HM1092 infrared camera on IPU6: sensor driver (DKMS) for face authentication, on top of camera-ipu6"
+family: infrared
 selectors:
   - type: or
     or:

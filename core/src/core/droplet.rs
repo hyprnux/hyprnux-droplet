@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::edition::Edition;
+use super::family::Family;
 use super::selector::Selector;
 use super::types::{
     DropletName, DropletVersion, FileMode, KernelVersion, ModuleName, PackageName, PatchTarget,
@@ -28,6 +29,10 @@ pub struct Droplet {
     pub name: DropletName,
     pub version: DropletVersion,
     pub description: String,
+    /// What kind of hardware the droplet is about. Optional for the engine;
+    /// the closed list only, so any other word refuses the droplet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<Family>,
     pub selectors: Vec<Selector>,
     #[serde(default)]
     pub requires: Vec<DropletName>,
@@ -1066,5 +1071,49 @@ mod load_rules_tests {
             }
         }
         assert!(checked >= 1, "no .lua patch found in the fixtures");
+    }
+}
+
+#[cfg(test)]
+mod family_tests {
+    use super::*;
+
+    fn parse(extra: &str) -> Result<Droplet, DropletError> {
+        let yaml = format!(
+            "name: test\nversion: 1\ndescription: \"test\"\n{extra}\
+             selectors:\n  - type: pci\n    vendor: \"8086\"\n"
+        );
+        Droplet::from_yaml_str(&yaml, Path::new("droplet.yaml"))
+    }
+
+    // A known word loads, no key gives `None`, and a word outside the
+    // closed list refuses the droplet with the key named.
+    #[test]
+    fn test_family_key_accepted_unknown_refused() {
+        let camera = parse("family: camera\n").unwrap();
+        assert_eq!(camera.family, Some(Family::Camera));
+        assert_eq!(parse("").unwrap().family, None);
+
+        let text = parse("family: scanner\n").unwrap_err().to_string();
+        assert!(text.contains("scanner"), "{text}");
+        assert!(parse("family: Camera\n").is_err());
+    }
+
+    // The engine and the droplets ship in the same package, so every
+    // shipped droplet states its family.
+    #[test]
+    fn test_shipped_droplets_declare_a_family() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../droplets");
+        let mut seen = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let file = entry.unwrap().path().join("droplet.yaml");
+            if !file.is_file() {
+                continue;
+            }
+            let droplet = Droplet::from_yaml(&file).unwrap_or_else(|e| panic!("{file:?}: {e}"));
+            assert!(droplet.family.is_some(), "{}", droplet.name.as_str());
+            seen += 1;
+        }
+        assert!(seen >= 7, "only {seen} shipped droplets found");
     }
 }

@@ -199,6 +199,8 @@ mod tests {
             dmi: DmiInfo {
                 sys_vendor: "Dell Inc.".to_string(),
                 product_name: "Precision 7560".to_string(),
+                product_version: String::new(),
+                product_family: String::new(),
                 bios_version: "1.2.3".to_string(),
             },
             cpu: CpuInfo {

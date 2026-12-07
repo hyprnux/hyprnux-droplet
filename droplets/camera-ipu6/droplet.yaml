@@ -18,6 +18,7 @@
 name: camera-ipu6
 version: 2
 description: "Built-in camera on an Intel IPU6: the settings both picture routes share (browsers, raw nodes hidden, I2C rule)"
+family: camera
 selectors:
   - type: or
     or:

@@ -17,6 +17,7 @@
 name: face-ipu6-hm1092
 version: 2
 description: "Face authentication with the built-in HM1092 infrared camera on IPU6: Gaze and its camera profile, gazed left disabled, on top of camera-hm1092-ir"
+family: infrared
 selectors:
   - type: or
     or:

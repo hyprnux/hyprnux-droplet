@@ -35,6 +35,7 @@
 name: camera-ov08x40-cvs
 version: 7
 description: "Built-in OV08X40 camera behind the Intel CVS bridge on IPU6: fixed drivers (DKMS) and the Hyprnux camera stack in place of libcamera, on top of camera-ipu6"
+family: camera
 selectors:
   - type: pci
     vendor: "8086"

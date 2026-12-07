@@ -3,6 +3,7 @@ use clap::Subcommand;
 pub mod actions;
 pub mod dry_run;
 pub mod info;
+pub mod inventory;
 pub mod repo;
 pub mod sources;
 
@@ -18,6 +19,11 @@ pub enum Commands {
     },
     #[command(about = "Show hardware and active droplets")]
     Status,
+    #[command(about = "Show this computer's hardware and its droplets (for Settings)")]
+    Inventory {
+        #[command(flatten)]
+        read: ReadOptions,
+    },
     #[command(about = "List available droplets")]
     List {
         #[arg(long, help = "Show only droplets matching current hardware")]
@@ -110,7 +116,8 @@ pub enum LocalCommands {
 }
 
 /// `install --dry-run` only reads: it needs no root. Every other mutation
-/// command does, dry run or not.
+/// command does, dry run or not. `inventory` only reads too: Settings runs it
+/// as the user.
 pub fn requires_root(command: &Commands, dry_run: bool) -> bool {
     if matches!(command, Commands::Install { .. }) {
         return !dry_run;
@@ -180,6 +187,7 @@ pub fn execute(command: Commands, dry_run: bool, json: bool) -> anyhow::Result<(
             },
         },
         Commands::Status => info::cmd_status(json),
+        Commands::Inventory { read } => inventory::cmd_inventory(json, &read),
         Commands::List { matching, read } => info::cmd_list(matching, json, &read),
         Commands::Plan { verbose, read } => info::cmd_plan(verbose, json, &read),
         Commands::Install { only, read } => {
@@ -233,6 +241,12 @@ mod tests {
             assert!(requires_root(&command, false));
         }
         assert!(!requires_root(&Commands::Status, false));
+        // `inventory` only reads: no root, with or without --dry-run.
+        let inventory = Commands::Inventory {
+            read: ReadOptions::default(),
+        };
+        assert!(!requires_root(&inventory, false));
+        assert!(!requires_root(&inventory, true));
         // `install --only` is an install, same rule.
         let only = Commands::Install {
             only: Some(DropletName::new("x".to_string()).unwrap()),

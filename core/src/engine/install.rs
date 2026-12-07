@@ -619,6 +619,8 @@ mod tests {
             dmi: DmiInfo {
                 sys_vendor: String::new(),
                 product_name: String::new(),
+                product_version: String::new(),
+                product_family: String::new(),
                 bios_version: String::new(),
             },
             cpu: CpuInfo {

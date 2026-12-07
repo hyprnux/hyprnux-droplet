@@ -394,6 +394,8 @@ mod tests {
         hw.dmi = DmiInfo {
             sys_vendor: "Example Vendor".to_string(),
             product_name: "Example Product 1".to_string(),
+            product_version: "Example Laptop 1".to_string(),
+            product_family: "Example Family".to_string(),
             bios_version: "X.Y.Z".to_string(),
         };
         hw.cpu = CpuInfo {
@@ -422,6 +424,8 @@ mod tests {
         let markers = [
             "Example Vendor",
             "Example Product 1",
+            "Example Laptop 1",
+            "Example Family",
             "X.Y.Z",
             "ExampleCpuVendor",
             "Example CPU Model",
@@ -435,6 +439,8 @@ mod tests {
             "cpu",
             "sys_vendor",
             "product_name",
+            "product_version",
+            "product_family",
             "bios_version",
             "vendor_id",
             "model_name",
@@ -459,6 +465,77 @@ mod tests {
         assert!(!status_lines(&hw, &State::new())
             .join("\n")
             .contains("System:"));
+    }
+
+    // `inventory` names the maker and the model (the user reads their own
+    // computer in Settings) but, like `status`, never the BIOS or the CPU
+    #[test]
+    fn test_inventory_gives_model_not_bios_or_cpu() {
+        use super::super::inventory::inventory_lines;
+        use hyprnux_droplet_core::core::devices::DeviceScan;
+        use hyprnux_droplet_core::core::hardware::{CpuInfo, DmiInfo};
+        use hyprnux_droplet_core::core::inventory::assemble;
+        use hyprnux_droplet_core::core::system::SystemFacts;
+
+        let hw = Hardware {
+            pci_devices: Vec::new(),
+            acpi_devices: Vec::new(),
+            dmi: DmiInfo {
+                sys_vendor: "Example Vendor".to_string(),
+                product_name: "Example Product 1".to_string(),
+                product_version: "Example Laptop 1".to_string(),
+                product_family: "Example Family".to_string(),
+                bios_version: "X.Y.Z".to_string(),
+            },
+            cpu: CpuInfo {
+                vendor_id: "ExampleCpuVendor".to_string(),
+                family: 6,
+                model: 1,
+                model_name: "Example CPU Model".to_string(),
+            },
+        };
+        let system = SystemFacts {
+            kernels: Ok(Vec::new()),
+            packages: Ok(Default::default()),
+            notes: Vec::new(),
+        };
+        let inventory = assemble(
+            Edition::Community,
+            &hw,
+            &DeviceScan::default(),
+            &Discovery::default(),
+            &system,
+            &State::new(),
+        );
+        let hidden = ["X.Y.Z", "ExampleCpuVendor", "Example CPU Model"];
+
+        let json = serde_json::to_value(&inventory).unwrap();
+        assert_eq!(json["machine"]["vendor"], "Example Vendor");
+        assert_eq!(json["machine"]["model"], "Example Product 1");
+        let mut keys = Vec::new();
+        all_keys(&json, &mut keys);
+        for key in [
+            "bios_version",
+            "cpu",
+            "vendor_id",
+            "model_name",
+            "dmi",
+            "sys_vendor",
+            "product_name",
+        ] {
+            assert!(!keys.iter().any(|k| k == key), "{key} in {keys:?}");
+        }
+        let flat = json.to_string();
+        for marker in hidden {
+            assert!(!flat.contains(marker), "{marker} in {flat}");
+        }
+
+        let text = inventory_lines(&inventory).join("\n");
+        assert!(text.contains("Example Vendor"), "{text}");
+        assert!(text.contains("Example Product 1"), "{text}");
+        for marker in hidden {
+            assert!(!text.contains(marker), "{marker} in {text}");
+        }
     }
 
     // List

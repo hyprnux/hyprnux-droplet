@@ -11,7 +11,7 @@ These are contracts the rest of Hyprnux relies on. Breaking one is a bug, whatev
 - **Every write goes through the staging folder, then a rename.** Folders are opened without following a link, and a file is removed only while it is exactly what was written. Anything else is kept and the droplet stays `partial` with the reason.
 - **A droplet touches only what its own folder declares:** one Lua fragment (`40-droplet-<name>.lua`) and whole files under the closed allow-list, created and never overwritten. Packages the install added are the only ones a disable removes.
 - **Domain identifiers are validated newtypes**, never raw strings.
-- **Read commands need no root, and never write.** `status`, `list`, `plan`, `validate` and `install --dry-run` read only; the real `install` refuses `--droplets-dir` and `--sysroot`.
+- **Read commands need no root, and never write.** `status`, `inventory`, `list`, `plan`, `validate` and `install --dry-run` read only; the real `install` refuses `--droplets-dir` and `--sysroot`.
 - **A new droplet field, check or exit code is added to the schema, the docs and the tests in the same change.**
 - **No timers, no polling,** in the GUI or anywhere else: changes arrive by events.
 - **The GUI shows no mutation of its own.** Installation, enable, disable and repository changes show the command line to run.
@@ -75,17 +75,18 @@ CLI binary using clap derive.
 - `cli/mod.rs` — `Commands` and `RepoCommands` enums, dispatch
 - `cli/actions.rs` — install, enable, disable, cleanup, upgrade, undo, check-compat
 - `cli/info.rs` — status, list, plan, validate (read-only, no root); `status` shows device counts, never DMI or CPU
+- `cli/inventory.rs` — `inventory` (read-only, no root): the typed inventory of `core/inventory.rs` as JSON (schema 1, golden `tests/golden/inventory-v1.json`, contract in `SETTINGS-CONTRACT.md`) or as short text; `inventory --json` gives the vendor and the model; `status` gives neither, and neither shows the BIOS or the CPU
 - `cli/dry_run.rs` — `install --dry-run` (read-only, no root): the plan, then per droplet the packages to add, patches, files and checks run (golden JSON `tests/fixtures/golden/`)
 - `cli/sources.rs` — `ReadOptions` (`--droplets-dir`, `--sysroot`) shared by list, plan, validate, `install --dry-run`; adds the `local_dirs` folders of `repos.yaml` after the system source (owner root or the reading user; root alone when root reads; path not moved under `--sysroot`; with `local_apply`, local folders first and applied, `local_owners` trusted); discovery issues printed on stderr
 - `cli/repo.rs` — repo list, add, remove, sync
 
-**Key commands:** `status`, `list`, `plan`, `install`, `enable <name>`, `disable <name>`, `cleanup`, `upgrade`, `undo`, `validate`, `check-compat`, `repo {list,add,remove,sync}`
+**Key commands:** `status`, `inventory`, `list`, `plan`, `install`, `enable <name>`, `disable <name>`, `cleanup`, `upgrade`, `undo`, `validate`, `check-compat`, `repo {list,add,remove,sync}`
 
 **Root required for:** repo, install (not `install --dry-run`), enable, disable, cleanup, upgrade, undo
 
 **Global flags:** `--dry-run`, `--json`
 
-**Read flags (list, plan, validate, install --dry-run):** `--droplets-dir <DIR>` reads only that folder; `--sysroot <DIR>` reads hardware, `usr/share/hyprnux/droplets`, `etc/hyprnux/droplets/repos.yaml`, `etc/hyprnux/droplets/state.yaml` (dry run), `usr/lib/modules` and `var/lib/pacman/local` under DIR (a tree owned by the calling user is trusted there). A real `install` refuses both flags: it reads everything at `/`, after the run lock.
+**Read flags (inventory, list, plan, validate, install --dry-run):** `--droplets-dir <DIR>` reads only that folder; `--sysroot <DIR>` reads hardware, `usr/share/hyprnux/droplets`, `etc/hyprnux/droplets/repos.yaml`, `etc/hyprnux/droplets/state.yaml` (dry run), `usr/lib/modules` and `var/lib/pacman/local` under DIR (a tree owned by the calling user is trusted there). A real `install` refuses both flags: it reads everything at `/`, after the run lock.
 
 **Edition:** `community`, `pro` or `enterprise`, from `VARIANT_ID` in `/usr/lib/hyprnux/os-release` (root-owned, bounded read). Read commands take `HYPRNUX_EDITION` first; the real install reads the file and refuses when the variable disagrees. Never a default.
 
@@ -208,6 +209,10 @@ tests/units/test-units.sh
 # Run CLI
 ./target/release/hyprnux-droplet status
 
+# Rewrite the golden file of `inventory --json` after a reviewed change of the
+# contract (then read the diff of tests/golden/inventory-v1.json)
+HYPRNUX_BLESS_INVENTORY=1 cargo test -p hyprnux-droplet test_inventory_matches_golden_file
+
 # Run GUI
 ./target/release/hyprnux-droplet-gui
 ```
@@ -225,7 +230,7 @@ The split PKGBUILD (in the hyprnux-packages repository, folder `hyprnux-droplet`
 - **Serialization:** `serde` + `serde_yaml` for droplets, config and state, `serde_json` for JSON output
 - **Newtypes with validation:** All domain identifiers use validated newtypes (not raw strings)
 - **Marker-based patching:** Config file patches are tracked with comment markers for idempotent apply/remove
-- **Root separation:** Info commands (status, list, plan, validate) and `install --dry-run` don't require root; mutation commands do
+- **Root separation:** Info commands (status, inventory, list, plan, validate) and `install --dry-run` don't require root; mutation commands do
 - **GUI actions:** Installation, enable/disable, and repo changes are not implemented in GUI — show CLI fallback messages
 
 ## Environment Variables

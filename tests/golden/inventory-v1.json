@@ -1,0 +1,173 @@
+{
+  "schema": 1,
+  "edition": "community",
+  "resolution_error": false,
+  "machine": {
+    "vendor": "Example Vendor",
+    "model": "21XX0000",
+    "version": "Example Laptop 1",
+    "family": null
+  },
+  "devices": [
+    {
+      "id": "pci:0000:00:05.0",
+      "family": "camera",
+      "name": "Intel Corporation Example IPU Camera Bridge",
+      "bus": "pci",
+      "hw_id": "8086:7d19",
+      "driver": "intel-ipu6",
+      "state": "applied",
+      "droplet": "camera-ipu6",
+      "droplet_state": "applied"
+    },
+    {
+      "id": "acpi:HIMX1092",
+      "family": "infrared",
+      "name": "Built-in infrared camera (HIMX1092)",
+      "bus": "acpi",
+      "hw_id": "HIMX1092",
+      "driver": null,
+      "state": "available",
+      "droplet": "camera-hm1092-ir",
+      "droplet_state": "available"
+    },
+    {
+      "id": "pci:0000:00:02.0",
+      "family": "graphics",
+      "name": "Intel Corporation Example Integrated Graphics",
+      "bus": "pci",
+      "hw_id": "8086:7d55",
+      "driver": "i915",
+      "state": "kernel_driver",
+      "droplet": null,
+      "droplet_state": null
+    },
+    {
+      "id": "pci:0000:00:14.3",
+      "family": "wifi",
+      "name": "Intel Corporation Example Wi-Fi Adapter",
+      "bus": "pci",
+      "hw_id": "8086:272b",
+      "driver": "iwlwifi",
+      "state": "kernel_driver",
+      "droplet": "wifi-pro-tuning",
+      "droplet_state": "other_edition"
+    }
+  ],
+  "droplets": [
+    {
+      "name": "camera-ipu6",
+      "state": "applied",
+      "family": "camera",
+      "source": "system",
+      "shipped": true,
+      "withdrawn": null,
+      "catalog_unavailable": false,
+      "description": "Camera settings for the Intel IPU6 camera bridge",
+      "blocked": [],
+      "editions": [
+        "community",
+        "pro",
+        "enterprise"
+      ],
+      "targets": [
+        {
+          "kind": "pci",
+          "id": "8086:7d19"
+        }
+      ],
+      "device_ids": [
+        "pci:0000:00:05.0"
+      ],
+      "requires": [],
+      "required_by": [],
+      "changes": {
+        "packages": [
+          "hyprnux-camera-stack"
+        ],
+        "files": [],
+        "patches": []
+      }
+    },
+    {
+      "name": "camera-hm1092-ir",
+      "state": "available",
+      "family": "infrared",
+      "source": "system",
+      "shipped": true,
+      "withdrawn": null,
+      "catalog_unavailable": false,
+      "description": "Built-in infrared camera behind the IPU6 camera bridge",
+      "blocked": [],
+      "editions": [
+        "community",
+        "pro",
+        "enterprise"
+      ],
+      "targets": [
+        {
+          "kind": "pci",
+          "id": "8086:7d19"
+        },
+        {
+          "kind": "acpi",
+          "id": "HIMX1092"
+        }
+      ],
+      "device_ids": [
+        "acpi:HIMX1092"
+      ],
+      "requires": [
+        "camera-ipu6"
+      ],
+      "required_by": [],
+      "changes": {
+        "packages": [
+          "hyprnux-camera-ir-dkms"
+        ],
+        "files": [],
+        "patches": []
+      }
+    },
+    {
+      "name": "wifi-pro-tuning",
+      "state": "other_edition",
+      "family": "wifi",
+      "source": "system",
+      "shipped": true,
+      "withdrawn": null,
+      "catalog_unavailable": false,
+      "description": "Wi-Fi tuning for managed fleets",
+      "blocked": [],
+      "editions": [
+        "pro"
+      ],
+      "targets": [
+        {
+          "kind": "pci",
+          "id": "8086:272b"
+        }
+      ],
+      "device_ids": [
+        "pci:0000:00:14.3"
+      ],
+      "requires": [],
+      "required_by": [],
+      "changes": {
+        "packages": [
+          "hyprnux-wifi-tuning"
+        ],
+        "files": [],
+        "patches": []
+      }
+    }
+  ],
+  "last_run": {
+    "at": "2026-12-07T09:30:00Z",
+    "droplets": [
+      "camera-ipu6"
+    ],
+    "undoable": true,
+    "reason": null
+  }
+}

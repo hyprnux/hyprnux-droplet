@@ -141,6 +141,7 @@ lscpu | grep "Model name"
 name: my-hardware
 version: 1
 description: "Brief description of what this droplet does"
+family: graphics   # What kind of hardware this is, see "Family"
 
 selectors:
   - type: pci
@@ -190,6 +191,32 @@ version: 1                   # Integer version number
 description: "What it does"  # Brief description
 selectors: [...]             # At least one selector required
 ```
+
+### Family
+
+```yaml
+family: camera               # One word from the closed list below
+```
+
+`family` says what kind of hardware the droplet is about. `inventory` groups
+devices and droplets by it, and Settings shows it as the droplet's subtitle.
+The list is closed:
+
+| Value | Hardware |
+|-------|----------|
+| `camera` | Color cameras, built-in or external |
+| `infrared` | Infrared sensors, such as the one face authentication reads |
+| `fingerprint` | Fingerprint readers |
+| `graphics` | Graphics cards and integrated graphics |
+| `wifi` | Wi-Fi adapters |
+| `audio` | Sound cards and audio codecs |
+
+The key is optional for the engine: a droplet without it loads, and its
+family is `null` in the inventory. Every droplet this package ships sets it,
+and a test fails when one does not, so set it on yours too. An unknown value
+(`family: scanner`, `family: Camera`) fails to load, like an unknown edition:
+a typo never puts a droplet in a group nobody sees. The family has no effect
+on which droplets match or in what order they apply.
 
 ### Selectors
 
@@ -502,7 +529,13 @@ hyprnux-droplet install --dry-run --json --droplets-dir /path/to/droplets --sysr
 
 # Check hardware detection (device counts only: status never shows DMI or CPU)
 hyprnux-droplet status --json | jq .hardware
+
+# What the Settings app reads: devices, droplets and their states (no root)
+hyprnux-droplet inventory --json | jq '.droplets[] | {name, state}'
 ```
+
+`inventory --json` gives the vendor and the model; `status` gives neither.
+The fields of `inventory --json` are described in `SETTINGS-CONTRACT.md`.
 
 ### Testing in VM
 

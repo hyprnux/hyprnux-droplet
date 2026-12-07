@@ -100,6 +100,10 @@ hyprnux-droplet-gui
 # Show system status and applied droplets
 hyprnux-droplet status
 
+# Show this computer's hardware and its droplets, as the Settings app reads
+# them (no root; --json for the contract in SETTINGS-CONTRACT.md)
+hyprnux-droplet inventory
+
 # List available droplets
 hyprnux-droplet list
 
@@ -550,6 +554,7 @@ hyprnux-droplet/
 │           ├── actions.rs  # install, enable, disable, etc.
 │           ├── dry_run.rs  # install --dry-run
 │           ├── info.rs     # status, list, plan, validate
+│           ├── inventory.rs # inventory (hardware and droplets for Settings)
 │           ├── mod.rs      # Command routing
 │           ├── repo.rs     # Repository commands
 │           └── sources.rs  # --droplets-dir and --sysroot options

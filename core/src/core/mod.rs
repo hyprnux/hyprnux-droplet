@@ -1,7 +1,10 @@
+pub mod devices;
 pub mod discovery;
 pub mod droplet;
 pub mod edition;
+pub mod family;
 pub mod hardware;
+pub mod inventory;
 pub mod payload;
 pub mod resolver;
 pub mod selector;

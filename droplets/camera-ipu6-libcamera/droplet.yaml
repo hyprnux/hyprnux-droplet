@@ -12,6 +12,7 @@
 name: camera-ipu6-libcamera
 version: 1
 description: "Built-in camera on an Intel IPU6 that the Rust camera stack does not describe: the Hyprnux libcamera and its PipeWire plugin, on top of camera-ipu6"
+family: camera
 selectors:
   - type: or
     or:

@@ -8,6 +8,7 @@
 name: camera-libcamera
 version: 1
 description: "Built-in camera on another Intel imaging unit: stock libcamera and its PipeWire plugin"
+family: camera
 selectors:
   - type: pci
     vendor: "8086"

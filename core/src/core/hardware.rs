@@ -10,6 +10,21 @@ use crate::error::DropletError;
 /// content means the node is ignored.
 const ACPI_ATTR_MAX: u64 = 64;
 
+/// What vendors leave in a DMI text field they never filled in. Compared
+/// trimmed and without case by `dmi_text`.
+pub const DMI_PLACEHOLDERS: [&str; 10] = [
+    "To Be Filled By O.E.M.",
+    "Default string",
+    "System Version",
+    "System Product Name",
+    "None",
+    "Not Applicable",
+    "N/A",
+    "0123456789",
+    "Type1ProductConfigId",
+    "Not Specified",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Hardware {
     pub pci_devices: Vec<PciDevice>,
@@ -42,7 +57,30 @@ pub struct PciDevice {
 pub struct DmiInfo {
     pub sys_vendor: String,
     pub product_name: String,
+    /// The model name the maker prints on the box, for example a laptop
+    /// range. World-readable like the fields above.
+    #[serde(default)]
+    pub product_version: String,
+    /// The product line, when the firmware names one.
+    #[serde(default)]
+    pub product_family: String,
     pub bios_version: String,
+}
+
+/// A DMI text as something worth showing: `None` when it is empty or one of
+/// the `DMI_PLACEHOLDERS` vendors leave behind, else the text trimmed.
+/// Firmware fills these fields badly, and a title such as "Default string"
+/// tells the user nothing.
+pub fn dmi_text(value: &str) -> Option<&str> {
+    let value = value.trim();
+    if value.is_empty()
+        || DMI_PLACEHOLDERS
+            .iter()
+            .any(|placeholder| placeholder.eq_ignore_ascii_case(value))
+    {
+        return None;
+    }
+    Some(value)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -194,6 +232,8 @@ fn detect_dmi_info(root: &Path) -> Result<DmiInfo, DropletError> {
     Ok(DmiInfo {
         sys_vendor: read_sysfs_string(&base.join("sys_vendor")).unwrap_or_default(),
         product_name: read_sysfs_string(&base.join("product_name")).unwrap_or_default(),
+        product_version: read_sysfs_string(&base.join("product_version")).unwrap_or_default(),
+        product_family: read_sysfs_string(&base.join("product_family")).unwrap_or_default(),
         bios_version: read_sysfs_string(&base.join("bios_version")).unwrap_or_default(),
     })
 }
@@ -279,6 +319,11 @@ mod tests {
 
         fs::write(dmi_dir.join("sys_vendor"), "Dell Inc.\n")?;
         fs::write(dmi_dir.join("product_name"), "Precision 7560\n")?;
+        fs::write(dmi_dir.join("product_version"), "Example Laptop 1\n")?;
+        fs::write(dmi_dir.join("product_family"), "Example Family\n")?;
+        // Root-only files: never read.
+        fs::write(dmi_dir.join("product_serial"), "SERIAL-NEVER-READ\n")?;
+        fs::write(dmi_dir.join("product_uuid"), "UUID-NEVER-READ\n")?;
         fs::write(dmi_dir.join("bios_version"), "1.2.3\n")?;
 
         let proc_dir = temp_dir.join("proc");
@@ -315,6 +360,68 @@ mod tests {
 
         let result = read_sysfs_string(&test_file).unwrap();
         assert_eq!(result, "Dell Inc.");
+    }
+
+    // The model fields are read from the 0444 files only: the serial
+    // number and the UUID never reach the struct.
+    #[test]
+    fn test_detect_dmi_reads_model_never_serial() {
+        let temp_dir = TempDir::new().unwrap();
+        create_mock_sysfs(temp_dir.path()).unwrap();
+
+        let dmi = detect_dmi_info(temp_dir.path()).unwrap();
+        assert_eq!(dmi.sys_vendor, "Dell Inc.");
+        assert_eq!(dmi.product_name, "Precision 7560");
+        assert_eq!(dmi.product_version, "Example Laptop 1");
+        assert_eq!(dmi.product_family, "Example Family");
+        let flat = serde_json::to_string(&dmi).unwrap();
+        assert!(!flat.contains("NEVER-READ"), "{flat}");
+    }
+
+    // A missing file gives an empty text, not an error.
+    #[test]
+    fn test_detect_dmi_missing_model_files_are_empty() {
+        let temp_dir = TempDir::new().unwrap();
+        let dmi_dir = temp_dir.path().join("sys/class/dmi/id");
+        fs::create_dir_all(&dmi_dir).unwrap();
+        fs::write(dmi_dir.join("sys_vendor"), "Dell Inc.\n").unwrap();
+
+        let dmi = detect_dmi_info(temp_dir.path()).unwrap();
+        assert_eq!(dmi.sys_vendor, "Dell Inc.");
+        assert!(dmi.product_version.is_empty());
+        assert!(dmi.product_family.is_empty());
+    }
+
+    // An old state or JSON without the new keys still loads.
+    #[test]
+    fn test_dmi_without_model_keys_deserializes() {
+        let dmi: DmiInfo = serde_json::from_str(
+            r#"{"sys_vendor":"Dell Inc.","product_name":"P","bios_version":"1"}"#,
+        )
+        .unwrap();
+        assert!(dmi.product_version.is_empty());
+        assert!(dmi.product_family.is_empty());
+    }
+
+    #[test]
+    fn test_dmi_text_drops_empty_and_placeholders() {
+        assert_eq!(dmi_text("Example Laptop 1"), Some("Example Laptop 1"));
+        assert_eq!(dmi_text("  Example Laptop 1\n"), Some("Example Laptop 1"));
+        assert_eq!(dmi_text(""), None);
+        assert_eq!(dmi_text("   \n"), None);
+        for placeholder in DMI_PLACEHOLDERS {
+            assert_eq!(dmi_text(placeholder), None, "{placeholder}");
+            assert_eq!(dmi_text(&placeholder.to_uppercase()), None, "{placeholder}");
+            assert_eq!(
+                dmi_text(&format!("  {}\n", placeholder.to_lowercase())),
+                None
+            );
+        }
+        // A placeholder inside a longer text is a real text.
+        assert_eq!(
+            dmi_text("None of your business"),
+            Some("None of your business")
+        );
     }
 
     #[test]
@@ -376,6 +483,8 @@ mod acpi_tests {
         // Paths are relative to the root: nothing is read from the host.
         assert!(hw.dmi.sys_vendor.is_empty());
         assert!(hw.dmi.product_name.is_empty());
+        assert!(hw.dmi.product_version.is_empty());
+        assert!(hw.dmi.product_family.is_empty());
         assert!(hw.dmi.bios_version.is_empty());
         assert!(hw.cpu.vendor_id.is_empty());
         assert!(hw.cpu.model_name.is_empty());

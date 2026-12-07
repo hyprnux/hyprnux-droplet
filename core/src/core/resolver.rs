@@ -331,6 +331,8 @@ mod tests {
             dmi: DmiInfo {
                 sys_vendor: "Dell Inc.".to_string(),
                 product_name: "Precision 7560".to_string(),
+                product_version: String::new(),
+                product_family: String::new(),
                 bios_version: "1.2.3".to_string(),
             },
             cpu: CpuInfo {
@@ -347,6 +349,7 @@ mod tests {
             name: DropletName::new(name.to_string()).unwrap(),
             version: DropletVersion::new(1),
             description: format!("{} droplet", name),
+            family: None,
             selectors: vec![Selector::Pci {
                 vendor: PciVendorId::new(vendor.to_string()).unwrap(),
                 device: None,
@@ -573,6 +576,8 @@ mod system_tests {
             dmi: crate::core::hardware::DmiInfo {
                 sys_vendor: String::new(),
                 product_name: String::new(),
+                product_version: String::new(),
+                product_family: String::new(),
                 bios_version: String::new(),
             },
             cpu: crate::core::hardware::CpuInfo {
