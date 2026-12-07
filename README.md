@@ -176,6 +176,11 @@ After the `-Syu` that brings this package to a machine that has the marker,
 `sudo systemctl start hyprnux-droplet-firstboot.service` runs the unit at
 once; otherwise it starts at the next boot.
 
+A run that a power cut or a crash left half done is finished at the next boot by
+`hyprnux-droplet-resume.service` (`hyprnux-droplet resume`), which starts only
+when the journal `/etc/hyprnux/droplets/journal.yaml` exists, before the unit
+above.
+
 Its script, `/usr/lib/hyprnux-droplet/firstboot`, first reads
 `hyprnux-droplet install --dry-run --json`: the droplets to apply, in order
 (required ones first), each with its `requires` and its `action` (`install`,

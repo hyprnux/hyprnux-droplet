@@ -69,6 +69,26 @@ pub struct Skipped {
     pub why: String,
 }
 
+/// Told, by an install or an undo, each droplet its run has finished with,
+/// so that a caller can show how far the run is without the engine knowing
+/// what shows it. The grain is the droplet: nothing is said while one is
+/// being laid down, since a package manager step has no known length.
+pub trait Progress {
+    /// `name` was handled: applied, failed or skipped by an install, taken
+    /// out by an undo. `done` counts the droplets handled so far, this one
+    /// included (1 to `total`); `total` is every droplet the run handles.
+    fn droplet_done(&mut self, name: &DropletName, done: usize, total: usize);
+}
+
+/// The observer that ignores everything, for the callers that show no
+/// progress.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoProgress;
+
+impl Progress for NoProgress {
+    fn droplet_done(&mut self, _name: &DropletName, _done: usize, _total: usize) {}
+}
+
 /// Selects, prepares and applies the steps of `plan` (see the module).
 /// `Err` means nothing was written.
 pub fn install(
@@ -80,6 +100,32 @@ pub fn install(
     system: &SystemFacts,
     packages: &dyn PackageStep,
 ) -> Result<InstallOutcome, DropletError> {
+    install_observed(
+        writer,
+        lock,
+        state,
+        plan,
+        discovery,
+        system,
+        packages,
+        &mut NoProgress,
+    )
+}
+
+/// [`install`], telling `progress` each droplet the run has finished with
+/// (see [`apply_observed`]). Nothing is said when the install is refused
+/// before any write.
+#[allow(clippy::too_many_arguments)]
+pub fn install_observed(
+    writer: &Writer,
+    lock: &RunLock,
+    state: &mut State,
+    plan: &Plan,
+    discovery: &Discovery,
+    system: &SystemFacts,
+    packages: &dyn PackageStep,
+    progress: &mut dyn Progress,
+) -> Result<InstallOutcome, DropletError> {
     let selected = select_for_install(plan, discovery, system)?;
     let writes = prepare(&selected)?;
     let command = random_name("").map_err(|source| DropletError::WriteFailed {
@@ -87,7 +133,9 @@ pub fn install(
         step: "naming the install",
         source,
     })?;
-    Ok(apply(writer, lock, state, &writes, packages, &command))
+    Ok(apply_observed(
+        writer, lock, state, &writes, packages, &command, progress,
+    ))
 }
 
 /// The droplets of the plan's steps, in its order, as discovered, after
@@ -215,6 +263,31 @@ pub fn apply(
     packages: &dyn PackageStep,
     command: &str,
 ) -> InstallOutcome {
+    apply_observed(
+        writer,
+        lock,
+        state,
+        writes,
+        packages,
+        command,
+        &mut NoProgress,
+    )
+}
+
+/// [`apply`], telling `progress` after each droplet of `writes` that it has
+/// been handled, whether it was applied, failed or skipped (so a skipped
+/// droplet counts: `done` reaches `writes.len()` at the end of every run).
+/// It is told once the droplet's state is written, never in the middle of
+/// one.
+pub fn apply_observed(
+    writer: &Writer,
+    lock: &RunLock,
+    state: &mut State,
+    writes: &[DropletWrites],
+    packages: &dyn PackageStep,
+    command: &str,
+    progress: &mut dyn Progress,
+) -> InstallOutcome {
     let mut outcome = InstallOutcome {
         applied: Vec::new(),
         failed: Vec::new(),
@@ -222,7 +295,7 @@ pub fn apply(
         notes: Vec::new(),
     };
     let mut journal_left_by: Option<DropletName> = None;
-    for droplet in writes {
+    for (index, droplet) in writes.iter().enumerate() {
         let why = match &journal_left_by {
             Some(by) => Some(format!(
                 "the run of '{by}' left its journal: the next run finishes it first"
@@ -234,6 +307,7 @@ pub fn apply(
                 name: droplet.name.clone(),
                 why,
             });
+            progress.droplet_done(&droplet.name, index + 1, writes.len());
             continue;
         }
         match apply_one(writer, lock, state, droplet, packages, command) {
@@ -248,6 +322,7 @@ pub fn apply(
                 }
             }
         }
+        progress.droplet_done(&droplet.name, index + 1, writes.len());
     }
     outcome
 }
@@ -1464,6 +1539,100 @@ mod tests {
         assert_eq!(calls, ["t-a", "t-bad", "t-e"]);
         assert_eq!(state_names(&b), ["a", "e"]);
         assert!(!b.journal_exists());
+    }
+
+    /// The droplets an observer was told about, with the counts.
+    #[derive(Default)]
+    struct Told(Vec<(String, usize, usize)>);
+
+    impl Progress for Told {
+        fn droplet_done(&mut self, name: &DropletName, done: usize, total: usize) {
+            self.0.push((name.to_string(), done, total));
+        }
+    }
+
+    // The observer is told each droplet once, in the plan's order, whether it
+    // was applied (a), failed (b) or skipped (c requires the failed b), and
+    // the count reaches the total.
+    #[test]
+    fn test_install_observed_counts_applied_failed_and_skipped() {
+        let b = Bench::new();
+        b.system("a", "packages:\n  install: [t-a]\n");
+        b.system("b", "packages:\n  install: [t-bad]\n");
+        b.system("c", "requires: [b]\npackages:\n  install: [t-c]\n");
+        b.system("d", "packages:\n  install: [t-d]\n");
+        let w = b.writer();
+        let mut run = start(&b, &w);
+        let pacman = FakePacman {
+            fail_on: Some("t-bad"),
+            ..FakePacman::default()
+        };
+        let discovery = b.discover(false);
+        let system = facts(Ok(&[]));
+        let planned = plan(
+            &discovery,
+            &hardware(),
+            &system,
+            &run.state,
+            Edition::Community,
+        )
+        .unwrap();
+        let mut told = Told::default();
+        let outcome = install_observed(
+            &w,
+            &run.lock,
+            &mut run.state,
+            &planned,
+            &discovery,
+            &system,
+            &pacman,
+            &mut told,
+        )
+        .unwrap();
+        assert_eq!(failed_names(&outcome), ["b"]);
+        assert_eq!(outcome.skipped.len(), 1, "{:?}", outcome.skipped);
+        let expected: Vec<(String, usize, usize)> = step_names(&planned)
+            .iter()
+            .enumerate()
+            .map(|(at, name)| (name.to_string(), at + 1, 4))
+            .collect();
+        assert_eq!(expected.len(), 4);
+        assert_eq!(told.0, expected);
+    }
+
+    // A refused install tells nothing: it wrote nothing either.
+    #[test]
+    fn test_install_observed_tells_nothing_when_refused() {
+        let b = Bench::new();
+        b.system("a", "packages:\n  install: [t-a]\n");
+        let w = b.writer();
+        let mut run = start(&b, &w);
+        let pacman = FakePacman::default();
+        let mut discovery = b.discover(false);
+        let system = facts(Ok(&[]));
+        let planned = plan(
+            &discovery,
+            &hardware(),
+            &system,
+            &run.state,
+            Edition::Community,
+        )
+        .unwrap();
+        discovery.droplets.push(discovery.droplets[0].clone());
+        let mut told = Told::default();
+        let result = install_observed(
+            &w,
+            &run.lock,
+            &mut run.state,
+            &planned,
+            &discovery,
+            &system,
+            &pacman,
+            &mut told,
+        );
+        assert!(result.is_err());
+        assert!(told.0.is_empty());
+        assert!(pacman.calls.borrow().is_empty());
     }
 
     // The first droplet has no kernel of its

@@ -7,6 +7,8 @@
 //! step; a droplet whose checks do not pass is excluded or
 //! blocked, never a step.
 
+use std::collections::HashSet;
+
 use crate::core::discovery::{DiscoveredDroplet, Discovery};
 use crate::core::droplet::Droplet;
 use crate::core::edition::Edition;
@@ -182,10 +184,7 @@ pub fn only(
     edition: Edition,
 ) -> Result<Plan, DropletError> {
     let Some(at) = plan.steps.iter().position(|s| s.name == name.as_str()) else {
-        return Err(DropletError::InstallRefused(format!(
-            "droplet '{name}' is not to apply on this machine: {}",
-            why_no_step(&plan, name.as_str(), state, edition)
-        )));
+        return Err(no_step_error(&plan, name, state, edition));
     };
     let droplet = plan
         .droplets
@@ -203,6 +202,81 @@ pub fn only(
     }
     plan.steps = vec![plan.steps.swap_remove(at)];
     Ok(plan)
+}
+
+/// `install --only <name> --with-requirements`: `plan` narrowed to the step
+/// of `name` and the steps of every droplet it requires, directly or through
+/// another, that the state does not hold applied whole, in the plan's order.
+/// A caller that applies one droplet and what it needs (the Settings app
+/// through `op install`) cannot guess the order of the requirements, so the
+/// plan gives it; the whole run is one install command, which `undo` then
+/// reverts as one.
+///
+/// A requirement recorded `partial` is kept: its step is a repair, and the
+/// droplet that requires it goes after it. A requirement applied whole is
+/// left out, whatever the shipped version. Refused, before anything is
+/// written, like [`only`], when `name` has no step while it is not applied
+/// whole, or when a requirement that is not applied whole has no step
+/// (it does not match this machine, or it is not found): the run could not
+/// make `name` work.
+///
+/// When `name` has no step because it is applied whole, the plan keeps only
+/// the steps of its requirements that are not: a partial requirement is
+/// repaired. With none, there is nothing to do: the plan returned has no
+/// step, which is no error.
+pub fn only_with_requirements(
+    mut run: Plan,
+    name: &DropletName,
+    state: &State,
+    edition: Edition,
+) -> Result<Plan, DropletError> {
+    // The requirements the state does not hold whole, found by walking every
+    // requirement, in the order they are met. A droplet the plan does not
+    // know has no requirements to follow here: it is refused below when it
+    // is not applied whole.
+    let mut reached: Vec<DropletName> = Vec::new();
+    let mut seen: HashSet<DropletName> = HashSet::from([name.clone()]);
+    let mut to_walk = vec![name.clone()];
+    while let Some(current) = to_walk.pop() {
+        let Some(droplet) = run.droplets.iter().find(|d| d.name == current) else {
+            continue;
+        };
+        for requirement in &droplet.requires {
+            if seen.insert(requirement.clone()) {
+                to_walk.push(requirement.clone());
+                if unmet_requirement(requirement, state).is_some() {
+                    reached.push(requirement.clone());
+                }
+            }
+        }
+    }
+
+    let has_step = |plan: &Plan, n: &str| plan.steps.iter().any(|s| s.name == n);
+    if !has_step(&run, name.as_str()) {
+        // Applied whole, `name` needs nothing more; what is left is the
+        // repair of its requirements, if any is recorded `partial`.
+        if unmet_requirement(name, state).is_some() {
+            return Err(no_step_error(&run, name, state, edition));
+        }
+    } else if !run.droplets.iter().any(|d| &d.name == name) {
+        return Err(DropletError::InstallRefused(format!(
+            "droplet '{name}' planned but not discovered"
+        )));
+    }
+    if let Some(lost) = reached.iter().find(|r| !has_step(&run, r.as_str())) {
+        return Err(no_step_error(&run, lost, state, edition));
+    }
+    run.steps
+        .retain(|s| s.name == name.as_str() || reached.iter().any(|r| r.as_str() == s.name));
+    Ok(run)
+}
+
+/// The refusal for a droplet that has no step in `plan`, with the reason.
+fn no_step_error(plan: &Plan, name: &DropletName, state: &State, edition: Edition) -> DropletError {
+    DropletError::InstallRefused(format!(
+        "droplet '{name}' is not to apply on this machine: {}",
+        why_no_step(plan, name.as_str(), state, edition)
+    ))
 }
 
 /// What `droplet` requires and the state does not hold applied whole, one
@@ -565,5 +639,169 @@ mod tests {
         assert!(error.contains("conditions.edition"), "{error}");
         assert!(error.contains("community"), "{error}");
         assert!(!error.contains("hardware"), "{error}");
+    }
+
+    /// A plan of `droplets` whose steps are `step_names`, in that order.
+    fn plan_of(droplets: Vec<Droplet>, step_names: &[&str]) -> Plan {
+        let mut plan = camera_plan();
+        plan.droplets = droplets;
+        plan.steps = step_names.iter().map(|n| bare_step(n)).collect();
+        plan.already_applied = Vec::new();
+        plan
+    }
+
+    // A requirement applied whole is left out of the narrowed plan, whatever
+    // else the plan holds.
+    #[test]
+    fn test_only_with_requirements_leaves_out_a_whole_requirement() {
+        let mut state = State::new();
+        state.add_droplet(applied("face"));
+        let narrowed =
+            only_with_requirements(camera_plan(), &dn("gaze"), &state, Edition::Community).unwrap();
+        assert_eq!(steps(&narrowed), vec!["gaze"]);
+        assert_eq!(narrowed.droplets.len(), 3);
+        assert_eq!(narrowed.already_applied, vec!["old".to_string()]);
+    }
+
+    // A requirement recorded `partial` is kept, to be repaired before the
+    // droplet that needs it.
+    #[test]
+    fn test_only_with_requirements_keeps_a_partial_requirement() {
+        let mut state = State::new();
+        let mut face = applied("face");
+        face.status = DropletStatus::Partial;
+        state.add_droplet(face);
+        let mut plan = camera_plan();
+        plan.steps[1].action = DropletAction::Repair;
+        plan.steps[1].from_version = Some(1);
+        let narrowed =
+            only_with_requirements(plan, &dn("gaze"), &state, Edition::Community).unwrap();
+        assert_eq!(steps(&narrowed), vec!["face", "gaze"]);
+        assert_eq!(narrowed.steps[0].action, DropletAction::Repair);
+    }
+
+    // A requirement nothing records is in, and the droplets the asked one
+    // does not need are out.
+    #[test]
+    fn test_only_with_requirements_adds_a_missing_requirement() {
+        let narrowed = only_with_requirements(
+            camera_plan(),
+            &dn("gaze"),
+            &State::new(),
+            Edition::Community,
+        )
+        .unwrap();
+        assert_eq!(steps(&narrowed), vec!["face", "gaze"]);
+
+        // A droplet with no requirement is narrowed to itself.
+        let narrowed = only_with_requirements(
+            camera_plan(),
+            &dn("colour"),
+            &State::new(),
+            Edition::Community,
+        )
+        .unwrap();
+        assert_eq!(steps(&narrowed), vec!["colour"]);
+    }
+
+    // The plan's order is kept, requirements met through another droplet
+    // included, and a whole one in the middle of the chain is left out.
+    #[test]
+    fn test_only_with_requirements_keeps_the_plan_order() {
+        let droplets = || {
+            vec![
+                droplet("a", ""),
+                droplet("x", ""),
+                droplet("b", "requires: [a]\n"),
+                droplet("c", "requires: [b]\n"),
+            ]
+        };
+        let narrowed = only_with_requirements(
+            plan_of(droplets(), &["a", "x", "b", "c"]),
+            &dn("c"),
+            &State::new(),
+            Edition::Community,
+        )
+        .unwrap();
+        assert_eq!(steps(&narrowed), vec!["a", "b", "c"]);
+
+        let mut state = State::new();
+        state.add_droplet(applied("b"));
+        let narrowed = only_with_requirements(
+            plan_of(droplets(), &["a", "x", "b", "c"]),
+            &dn("c"),
+            &state,
+            Edition::Community,
+        )
+        .unwrap();
+        assert_eq!(steps(&narrowed), vec!["a", "c"]);
+    }
+
+    // A name with no step is refused with the reason, as `only` does, and so
+    // is a requirement that is neither applied whole nor in the plan.
+    #[test]
+    fn test_only_with_requirements_refuses_what_it_cannot_apply() {
+        let error = only_with_requirements(
+            camera_plan(),
+            &dn("nvidia"),
+            &State::new(),
+            Edition::Community,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("'nvidia'"), "{error}");
+        assert!(error.contains("does not match this machine"), "{error}");
+
+        // `old` is filed as applied by the plan, but the state does not
+        // hold it, so there is nothing safe to do with it.
+        let error =
+            only_with_requirements(camera_plan(), &dn("old"), &State::new(), Edition::Community)
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("'old'"), "{error}");
+
+        let plan = plan_of(vec![droplet("gaze", "requires: [ghost]\n")], &["gaze"]);
+        let error = only_with_requirements(plan, &dn("gaze"), &State::new(), Edition::Community)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("'ghost'"), "{error}");
+        assert!(error.contains("does not match this machine"), "{error}");
+    }
+
+    // Everything applied whole is nothing to do: an empty plan, no error.
+    // A requirement that is not whole, with no step, still refuses.
+    #[test]
+    fn test_only_with_requirements_gives_an_empty_plan_when_all_is_applied() {
+        let droplets = || vec![droplet("face", ""), droplet("gaze", "requires: [face]\n")];
+        let mut state = State::new();
+        state.add_droplet(applied("face"));
+        state.add_droplet(applied("gaze"));
+        let mut plan = plan_of(droplets(), &[]);
+        plan.already_applied = vec!["face".to_string(), "gaze".to_string()];
+        let narrowed =
+            only_with_requirements(plan, &dn("gaze"), &state, Edition::Community).unwrap();
+        assert!(narrowed.steps.is_empty());
+        assert_eq!(narrowed.droplets.len(), 2);
+
+        let mut state = State::new();
+        state.add_droplet(applied("gaze"));
+        let mut face = applied("face");
+        face.status = DropletStatus::Partial;
+        state.add_droplet(face);
+        let mut plan = plan_of(droplets(), &[]);
+        plan.already_applied = vec!["gaze".to_string()];
+        let error = only_with_requirements(plan, &dn("gaze"), &state, Edition::Community)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("'face'"), "{error}");
+
+        // The same partial requirement with its repair planned: `gaze`, whole,
+        // has no step, and the run is the repair of `face` alone.
+        let mut plan = plan_of(droplets(), &["face"]);
+        plan.already_applied = vec!["gaze".to_string()];
+        plan.steps[0].action = DropletAction::Repair;
+        let narrowed =
+            only_with_requirements(plan, &dn("gaze"), &state, Edition::Community).unwrap();
+        assert_eq!(steps(&narrowed), vec!["face"]);
     }
 }

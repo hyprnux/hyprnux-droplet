@@ -13,6 +13,7 @@ pub mod files;
 pub mod install;
 pub mod journal;
 pub mod lock;
+pub mod operation;
 pub mod packages;
 pub mod patcher;
 pub mod plan;
@@ -24,9 +25,10 @@ pub mod state;
 mod tests {
     use std::path::Path;
 
-    /// The only program the engine starts: the package manager's path,
-    /// which is `PACMAN` outside the tests (checked below).
-    const PROGRAMS: [&str; 1] = ["&self.program"];
+    /// The only programs the engine starts: the package manager's path,
+    /// which is `PACMAN` outside the tests (checked below), and the shutdown
+    /// inhibitor of `op`, by its fixed path (`SYSTEMD_INHIBIT`).
+    const PROGRAMS: [&str; 2] = ["&self.program", "SYSTEMD_INHIBIT"];
 
     /// Each engine source file and its code before its test module.
     fn engine_code() -> Vec<(String, String)> {
@@ -102,6 +104,26 @@ mod tests {
         for code in cli_code() {
             assert!(!code.contains("\"-Q\"") && !code.contains("with_program"));
         }
+    }
+
+    // The inhibitor `op` holds is started by its fixed absolute path, and so
+    // is the program it runs; nothing builds either path from the
+    // environment, and the engine names no other program.
+    #[test]
+    fn test_inhibitor_programs_are_fixed_paths() {
+        use super::operation::{CAT, SYSTEMD_INHIBIT};
+        assert_eq!(SYSTEMD_INHIBIT, "/usr/bin/systemd-inhibit");
+        assert_eq!(CAT, "/usr/bin/cat");
+        let code: String = engine_code()
+            .into_iter()
+            .filter(|(file, _)| file.ends_with("/operation.rs"))
+            .map(|(_, code)| code)
+            .collect();
+        assert!(code.contains("pub const SYSTEMD_INHIBIT: &str = \"/usr/bin/systemd-inhibit\";"));
+        assert!(code.contains("pub const CAT: &str = \"/usr/bin/cat\";"));
+        assert_eq!(code.matches("Command::new(").count(), 1);
+        assert!(code.contains("Command::new(SYSTEMD_INHIBIT)"));
+        assert!(!code.contains("env::var"));
     }
 
     /// The CLI's source files, test modules left out.

@@ -4,6 +4,7 @@ pub mod actions;
 pub mod dry_run;
 pub mod info;
 pub mod inventory;
+pub mod op;
 pub mod repo;
 pub mod sources;
 
@@ -72,6 +73,35 @@ pub enum Commands {
         #[arg(long)]
         quiet: bool,
     },
+    #[command(
+        about = "Run one change for the Settings app and keep its operation file",
+        hide = true
+    )]
+    Op {
+        #[command(subcommand)]
+        action: OpCommands,
+    },
+    #[command(
+        about = "Replay the journal an interrupted run left, if any (boot unit)",
+        hide = true
+    )]
+    Resume,
+}
+
+/// `op`: one change for the Settings app. Each writes the operation file
+/// (`SETTINGS-CONTRACT.md`) from the first moment to the last. The names are
+/// plain text on purpose: a name that is not a droplet name still gets its
+/// file, closed `refused`, instead of a usage error nobody would read.
+#[derive(Subcommand)]
+pub enum OpCommands {
+    #[command(about = "Install a droplet and the droplets it requires")]
+    Install { name: String },
+    #[command(about = "Remove a droplet nothing else requires")]
+    Remove { name: String },
+    #[command(about = "Undo the last install")]
+    Undo,
+    #[command(about = "Close an operation file that still says running (ExecStopPost)")]
+    Finish,
 }
 
 #[derive(Subcommand)]
@@ -117,20 +147,28 @@ pub enum LocalCommands {
 
 /// `install --dry-run` only reads: it needs no root. Every other mutation
 /// command does, dry run or not. `inventory` only reads too: Settings runs it
-/// as the user.
+/// as the user. `op` and `resume` change the machine and need root. The match
+/// names every command, with no catch-all, so that a command added later
+/// cannot slip through without a root check: it does not compile until it is
+/// placed here.
 pub fn requires_root(command: &Commands, dry_run: bool) -> bool {
-    if matches!(command, Commands::Install { .. }) {
-        return !dry_run;
-    }
-    matches!(
-        command,
+    match command {
+        Commands::Install { .. } => !dry_run,
+        Commands::Status
+        | Commands::List { .. }
+        | Commands::Plan { .. }
+        | Commands::Validate { .. }
+        | Commands::Inventory { .. }
+        | Commands::CheckCompat { .. } => false,
         Commands::Repo { .. }
-            | Commands::Enable { .. }
-            | Commands::Disable { .. }
-            | Commands::Cleanup
-            | Commands::Upgrade
-            | Commands::Undo
-    )
+        | Commands::Enable { .. }
+        | Commands::Disable { .. }
+        | Commands::Cleanup
+        | Commands::Upgrade
+        | Commands::Undo
+        | Commands::Op { .. }
+        | Commands::Resume => true,
+    }
 }
 
 /// Exit code of `install` when a droplet's DKMS package builds for no kernel
@@ -151,6 +189,19 @@ impl std::fmt::Display for KernelSeriesNotCovered {
 }
 
 impl std::error::Error for KernelSeriesNotCovered {}
+
+/// The failure of a run that stopped on a signal noted while pacman ran. The
+/// exit code stays 1; `op` reads the type to write the result `interrupted`.
+#[derive(Debug)]
+pub struct RunInterrupted(pub String);
+
+impl std::fmt::Display for RunInterrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RunInterrupted {}
 
 /// The exit code a failure asks for, when it is not the default 1.
 pub fn special_exit_code(error: &anyhow::Error) -> Option<i32> {
@@ -205,6 +256,11 @@ pub fn execute(command: Commands, dry_run: bool, json: bool) -> anyhow::Result<(
         Commands::Undo => actions::cmd_undo(dry_run),
         Commands::Validate { read } => info::cmd_validate(json, &read),
         Commands::CheckCompat { quiet } => actions::cmd_check_compat(quiet),
+        Commands::Op { .. } | Commands::Resume if dry_run => {
+            anyhow::bail!("op and resume change the machine: they take no --dry-run")
+        }
+        Commands::Op { action } => op::cmd_op(action),
+        Commands::Resume => op::cmd_resume(),
     }
 }
 
@@ -254,6 +310,204 @@ mod tests {
         };
         assert!(!requires_root(&only, true));
         assert!(requires_root(&only, false));
+    }
+
+    /// A number for each command, from a match with no catch-all: a command
+    /// added to the enum stops this file from compiling until it is here.
+    fn number(command: &Commands) -> usize {
+        match command {
+            Commands::Repo { .. } => 0,
+            Commands::Status => 1,
+            Commands::Inventory { .. } => 2,
+            Commands::List { .. } => 3,
+            Commands::Plan { .. } => 4,
+            Commands::Install { .. } => 5,
+            Commands::Enable { .. } => 6,
+            Commands::Disable { .. } => 7,
+            Commands::Cleanup => 8,
+            Commands::Upgrade => 9,
+            Commands::Undo => 10,
+            Commands::Validate { .. } => 11,
+            Commands::CheckCompat { .. } => 12,
+            Commands::Op { .. } => 13,
+            Commands::Resume => 14,
+        }
+    }
+
+    // Every command answers the root question, each as its own rule says:
+    // one value of every variant, with what it needs for a real run and for
+    // `--dry-run`. `op`, whatever it does, needs root, and so does `resume`.
+    #[test]
+    fn test_requires_root_covers_every_command() {
+        let name = || "x".to_string();
+        let read = ReadOptions::default;
+        // (command, root for a real run, root with --dry-run)
+        let cases = vec![
+            (
+                Commands::Repo {
+                    action: RepoCommands::List,
+                },
+                true,
+                true,
+            ),
+            (Commands::Status, false, false),
+            (Commands::Inventory { read: read() }, false, false),
+            (
+                Commands::List {
+                    matching: false,
+                    read: read(),
+                },
+                false,
+                false,
+            ),
+            (
+                Commands::Plan {
+                    verbose: false,
+                    read: read(),
+                },
+                false,
+                false,
+            ),
+            (
+                Commands::Install {
+                    only: None,
+                    read: read(),
+                },
+                true,
+                false,
+            ),
+            (Commands::Enable { name: name() }, true, true),
+            (Commands::Disable { name: name() }, true, true),
+            (Commands::Cleanup, true, true),
+            (Commands::Upgrade, true, true),
+            (Commands::Undo, true, true),
+            (Commands::Validate { read: read() }, false, false),
+            (Commands::CheckCompat { quiet: false }, false, false),
+            (
+                Commands::Op {
+                    action: OpCommands::Finish,
+                },
+                true,
+                true,
+            ),
+            (Commands::Resume, true, true),
+        ];
+        let mut numbers: Vec<usize> = cases.iter().map(|(c, _, _)| number(c)).collect();
+        numbers.sort_unstable();
+        assert_eq!(numbers, (0..cases.len()).collect::<Vec<_>>());
+        for (command, real, dry) in &cases {
+            let at = number(command);
+            assert_eq!(requires_root(command, false), *real, "command {at}, real");
+            assert_eq!(requires_root(command, true), *dry, "command {at}, dry run");
+        }
+        for action in [
+            OpCommands::Install { name: name() },
+            OpCommands::Remove { name: name() },
+            OpCommands::Undo,
+            OpCommands::Finish,
+        ] {
+            let command = Commands::Op { action };
+            assert!(requires_root(&command, false));
+            assert!(requires_root(&command, true));
+        }
+    }
+
+    #[derive(clap::Parser)]
+    struct Wrap {
+        #[command(subcommand)]
+        command: Commands,
+    }
+
+    /// The command line `args` after the program name, parsed.
+    fn parse(args: &[&str]) -> Result<Commands, clap::Error> {
+        use clap::Parser;
+        let all = std::iter::once("hyprnux-droplet").chain(args.iter().copied());
+        Wrap::try_parse_from(all).map(|wrap| wrap.command)
+    }
+
+    // The command lines of the Settings helper's unit: `op` takes a verb and
+    // a plain name, `resume` nothing. A name that is not a droplet name
+    // parses (the file then says `refused`); everything else is a usage
+    // error, which exits with 2.
+    #[test]
+    fn test_op_and_resume_command_lines() {
+        assert!(matches!(
+            parse(&["op", "install", "camera-ipu6"]),
+            Ok(Commands::Op {
+                action: OpCommands::Install { name }
+            }) if name == "camera-ipu6"
+        ));
+        assert!(matches!(
+            parse(&["op", "remove", "camera-ipu6"]),
+            Ok(Commands::Op {
+                action: OpCommands::Remove { name }
+            }) if name == "camera-ipu6"
+        ));
+        assert!(matches!(
+            parse(&["op", "undo"]),
+            Ok(Commands::Op {
+                action: OpCommands::Undo
+            })
+        ));
+        assert!(matches!(
+            parse(&["op", "finish"]),
+            Ok(Commands::Op {
+                action: OpCommands::Finish
+            })
+        ));
+        assert!(matches!(parse(&["resume"]), Ok(Commands::Resume)));
+        assert!(matches!(
+            parse(&["op", "install", "../X y"]),
+            Ok(Commands::Op {
+                action: OpCommands::Install { name }
+            }) if name == "../X y"
+        ));
+        for bad in [
+            &["op"][..],
+            &["op", "install"],
+            &["op", "remove"],
+            &["op", "sync"],
+            &["op", "bogus"],
+            &["op", "undo", "x"],
+            &["op", "finish", "x"],
+            &["op", "install", "a", "b"],
+            &["resume", "x"],
+        ] {
+            match parse(bad) {
+                Err(error) => assert_eq!(error.exit_code(), 2, "{bad:?}"),
+                Ok(_) => panic!("{bad:?} accepted"),
+            }
+        }
+    }
+
+    // `op` and `resume` are not in the help: they are for the unit and the
+    // helper, not for a person.
+    #[test]
+    fn test_op_and_resume_are_hidden() {
+        use clap::CommandFactory;
+        let command = Wrap::command();
+        for name in ["op", "resume"] {
+            let sub = command.find_subcommand(name).unwrap();
+            assert!(sub.is_hide_set(), "{name}");
+        }
+    }
+
+    // `--dry-run` never turns `op` or `resume` into a real run by being
+    // ignored: both refuse it before they touch anything.
+    #[test]
+    fn test_op_and_resume_refuse_dry_run() {
+        for command in [
+            Commands::Resume,
+            Commands::Op {
+                action: OpCommands::Undo,
+            },
+            Commands::Op {
+                action: OpCommands::Finish,
+            },
+        ] {
+            let error = execute(command, true, false).unwrap_err().to_string();
+            assert!(error.contains("--dry-run"), "{error}");
+        }
     }
 
     // A real `install` never reads another tree than this machine.

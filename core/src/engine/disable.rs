@@ -24,6 +24,7 @@ use chrono::{DateTime, Utc};
 use crate::core::types::{DropletName, PackageName};
 use crate::engine::atomic_write::Writer;
 use crate::engine::files;
+use crate::engine::install::{NoProgress, Progress};
 use crate::engine::journal::check_lock;
 use crate::engine::lock::RunLock;
 use crate::engine::packages::Pacman;
@@ -250,6 +251,22 @@ pub fn undo(
     plan: &UndoPlan,
     packages: &dyn PackageRemoval,
 ) -> Result<Undone, DropletError> {
+    undo_observed(writer, lock, state, plan, packages, &mut NoProgress)
+}
+
+/// [`undo`], telling `progress` after each droplet of the plan has been
+/// handled, whether it was disabled or kept something (it stays `partial`):
+/// `done` counts the droplets handled so far, out of the plan's droplets.
+/// A droplet that stops the undo with another error is not told, and nothing
+/// is told when the undo is refused before any write.
+pub fn undo_observed(
+    writer: &Writer,
+    lock: &RunLock,
+    state: &mut State,
+    plan: &UndoPlan,
+    packages: &dyn PackageRemoval,
+    progress: &mut dyn Progress,
+) -> Result<Undone, DropletError> {
     check_lock(writer, lock)?;
     if undo_plan(state)? != *plan {
         return Err(DropletError::UndoRefused(
@@ -258,7 +275,7 @@ pub fn undo(
     }
     let mut reverted = Vec::new();
     let mut left = Vec::new();
-    for name in &plan.droplets {
+    for (index, name) in plan.droplets.iter().enumerate() {
         match take_out(writer, lock, state, name, packages) {
             Ok(done) => {
                 state.save_with(writer)?;
@@ -271,6 +288,7 @@ pub fn undo(
             }
             Err(e) => return Err(e),
         }
+        progress.droplet_done(name, index + 1, plan.droplets.len());
     }
     if !left.is_empty() {
         return Err(DropletError::UndoIncomplete {
@@ -597,6 +615,67 @@ mod tests {
             undo_plan(&state),
             Err(DropletError::NothingToUndo)
         ));
+    }
+
+    /// The droplets an observer was told about, with the counts.
+    #[derive(Default)]
+    struct Told(Vec<(String, usize, usize)>);
+
+    impl Progress for Told {
+        fn droplet_done(&mut self, name: &DropletName, done: usize, total: usize) {
+            self.0.push((name.to_string(), done, total));
+        }
+    }
+
+    // The observer is told each droplet in the undo's order, the one that
+    // kept something (b stays partial) as well as the ones taken out.
+    #[test]
+    fn test_undo_observed_counts_every_droplet() {
+        let root = Root::new();
+        let w = root.writer();
+        let lock = w.lock().unwrap();
+        let mut state = installed(&[("a", &["t-a"]), ("b", &["t-b"]), ("c", &["t-c"])]);
+        let plan = undo_plan(&state).unwrap();
+        let failing = FakeRemoval {
+            fail_on: Some("t-b"),
+            ..FakeRemoval::default()
+        };
+        let mut told = Told::default();
+        let error = undo_observed(&w, &lock, &mut state, &plan, &failing, &mut told).unwrap_err();
+        assert!(
+            matches!(error, DropletError::UndoIncomplete { .. }),
+            "{error}"
+        );
+        let expected: Vec<(String, usize, usize)> = plan
+            .droplets
+            .iter()
+            .enumerate()
+            .map(|(at, name)| (name.to_string(), at + 1, 3))
+            .collect();
+        assert_eq!(expected.len(), 3);
+        assert_eq!(told.0, expected);
+    }
+
+    // An undo refused before any write tells nothing.
+    #[test]
+    fn test_undo_observed_tells_nothing_when_refused() {
+        let root = Root::new();
+        let w = root.writer();
+        let lock = w.lock().unwrap();
+        let mut state = installed(&[("a", &[])]);
+        let mut plan = undo_plan(&state).unwrap();
+        plan.droplets.clear();
+        let mut told = Told::default();
+        let result = undo_observed(
+            &w,
+            &lock,
+            &mut state,
+            &plan,
+            &FakeRemoval::default(),
+            &mut told,
+        );
+        assert!(result.is_err());
+        assert!(told.0.is_empty());
     }
 
     // A plan made on another state is refused before anything is undone.

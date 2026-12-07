@@ -1,0 +1,54 @@
+# hyprnux-droplet-resume.service: finishes, at boot, the run a cut left.
+#
+# Every run that changes the system (install, disable, undo, the first-boot
+# script, a change asked from Settings) writes a journal before it touches
+# anything (/etc/hyprnux/droplets/journal.yaml) and removes it when it has
+# ended. A power cut, a kill or a crash leaves it behind. This unit replays
+# it: `hyprnux-droplet resume` takes the run lock, rolls back or completes
+# what the journal says, and exits. Without a journal the unit is skipped
+# (ConditionPathExists), so a normal boot never starts it.
+#
+# Enabled by the package itself (its link in multi-user.target.wants), like
+# the first-boot unit. Not meant to be started by hand, but harmless if it
+# is: with no journal, `resume` says "nothing to resume" and exits 0.
+#
+# Order: after the local filesystems (the journal and the state live under
+# /etc and /var), and before the first-boot unit, which would otherwise find
+# a half-applied droplet and either skip or repeat it. DefaultDependencies=no
+# so that it needs nothing but the filesystems (not sysinit.target or
+# basic.target); the orderings the default would give for shutdown are written
+# out instead. Unlike the first-boot unit, this one is short and has nothing to
+# wait for (no network), and a system left halfway is worth finishing before
+# the login screen: multi-user.target waits for it.
+#
+# No Restart= and no RemainAfterExit=: a failed replay is a failed unit,
+# visible in `systemctl --failed`, and the journal stays for the next boot.
+#
+# `resume` starts no program: it takes back, with their proof, the files the
+# cut run wrote, keeps the packages it added and records the droplet
+# `partial` when something is kept. A stop sends SIGINT to `resume` alone
+# (KillMode=mixed), the same stop signal as the other units of this package.
+
+[Unit]
+Description=Finish the droplet run that a cut left
+ConditionPathExists=/etc/hyprnux/droplets/journal.yaml
+DefaultDependencies=no
+After=local-fs.target
+Before=hyprnux-droplet-firstboot.service
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/hyprnux-droplet resume
+Environment=PATH=/usr/bin LC_ALL=C
+# No time limit cuts the replay in the middle of a file (a oneshot has none by
+# default; said here on purpose).
+TimeoutStartSec=infinity
+KillMode=mixed
+KillSignal=SIGINT
+TimeoutStopSec=20min
+SyslogLevelPrefix=yes
+
+[Install]
+WantedBy=multi-user.target

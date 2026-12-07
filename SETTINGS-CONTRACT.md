@@ -7,7 +7,8 @@ prints or writes in the formats below. Anything not described here is not part
 of the contract and can change in any release.
 
 The contract has one version number per document, `schema`. The inventory
-(`hyprnux-droplet inventory --json`) is at schema 1. The engine carries the
+(`hyprnux-droplet inventory --json`) and the operation file (section 4) are
+both at schema 1. The engine carries the
 contract in this file and in its golden file,
 [`tests/golden/inventory-v1.json`](tests/golden/inventory-v1.json), which the
 test `test_inventory_matches_golden_file` compares with the real output on a
@@ -287,5 +288,115 @@ effect cannot disagree).
 
 ## 4. Operation file and op commands
 
-This section is described with the op commands, in the document that
-introduces them.
+Settings changes the machine through `hyprnux-droplet op ...`, run as root by
+its helper, and learns how the change goes by reading one file. The commands
+are hidden from `--help`: they are part of this contract, not of the
+command-line interface for people (`install`, `disable` and `undo` are).
+
+### The file
+
+`/run/hyprnux-droplet/operation.json`, schema 1. Only `op` writes it; the
+engine keeps one file, for the operation in progress or the last one since the
+boot. The file is a single JSON object, the keys always in this order:
+
+| Key | Type | Meaning |
+|-----|------|---------|
+| `schema` | integer | `1`. |
+| `id` | string | 32 lower-case hex digits, new for each operation. |
+| `verb` | string | `install`, `remove`, `undo` (`sync` is reserved). |
+| `name` | string or `null` | The droplet asked for, as typed (cut to 64 characters); `null` for `undo`. |
+| `state` | string | `running`, `done` or `failed`. |
+| `step` | string or `null` | `queued`, `planning`, `applying`, `removing`, `finishing` (`fetching` is reserved); `null` once the operation has ended. |
+| `progress` | object or `null` | `{"done": n, "total": m}`: the droplets of the run handled so far, out of all of them. `null` until the run is planned. There is no percentage: a package build has no known length. |
+| `droplets` | array of strings | The droplets the run handles, in order; empty until the run is planned. For `install` they include the required droplets, which come first. |
+| `pid` | integer | The process id of `op`, the main process of its unit. |
+| `started_at` | string | RFC 3339, UTC, whole seconds, `Z`. |
+| `finished_at` | string or `null` | The same, `null` while the operation runs. |
+| `result` | string or `null` | `null` while it runs, then `ok`, `partial`, `busy`, `not_applicable`, `refused`, `failed` or `interrupted`. |
+
+`state` is `done` when `result` is `ok` or `not_applicable`, and `failed` for
+every other result. The results mean:
+
+| `result` | Meaning |
+|----------|---------|
+| `ok` | Everything asked was done. |
+| `partial` | A droplet of the run is left `partial`: trying again may finish it. |
+| `busy` | Another run (a command line, the first-boot script) holds the run lock. Nothing was changed. |
+| `not_applicable` | The droplet cannot work on this machine, whatever is tried again (no kernel of the series it covers). |
+| `refused` | Refused before anything was written: a name that is not a droplet name, a droplet that is not applied or that another applied droplet requires, nothing to undo, an install the engine will not make. |
+| `failed` | Anything else. |
+| `interrupted` | Stopped by a signal (the unit was stopped) noted while pacman ran. The engine let pacman end, then went back as it does for any failed run; `droplets` says what was in the run. |
+
+A droplet left `partial` by a run that was interrupted is `interrupted`, not
+`partial`: the signal is the cause worth showing.
+
+The file is written like this, so that a reader never sees half of it:
+
+- the folder `/run/hyprnux-droplet` is made at boot (`tmpfiles.d`), and `op`
+  makes it if it is missing. `op` writes nothing unless the folder is a real
+  folder (not a link) owned by root that nobody else can write in; otherwise
+  it says so on its standard error and the operation goes on without a file;
+- the file is written to a new name in that folder, synced, then renamed over
+  `operation.json`, and the folder is synced. Mode 0644, at most 4 KiB.
+- `op` writes the file at once (`state: running`, `step: queued`), before it
+  checks the name or takes the lock, so that even an operation that is
+  refused or busy leaves its result there. It is rewritten at each change: the
+  run is planned, a droplet ends, the operation ends. The final write happens
+  while `op` still holds the run lock.
+
+A reader accepts a regular file only, owned by root, of at most 64 KiB, and
+reads it without following links. Settings reads nothing else of the engine:
+`last_run` and `droplets[].state` in the inventory give the long-term picture,
+the file gives the operation in progress. Texts of the engine's own messages
+never go in the file; they go to the journal of the unit.
+
+### Commands
+
+All of them need root and none of them takes an option.
+
+| Command | What it does |
+|---------|--------------|
+| `/usr/bin/hyprnux-droplet op install <name>` | Installs `<name>` and the droplets it requires, and writes the file from the first moment to the last. Also the way to retry a `partial` droplet. |
+| `/usr/bin/hyprnux-droplet op remove <name>` | Disables `<name>`. Refused (`refused`) when it is not applied or when an applied or partial droplet requires it. |
+| `/usr/bin/hyprnux-droplet op undo` | Reverts the last install, as `undo` does (the `last_run` of the inventory says what that is). |
+| `/usr/bin/hyprnux-droplet op finish` | For `ExecStopPost`. Does nothing when the file is already closed. When it still says `running`, closes it as `failed` with `result: interrupted` and `finished_at`. Never touches the journal and always exits 0. |
+| `/usr/bin/hyprnux-droplet resume` | For `hyprnux-droplet-resume.service`: replays the journal a cut left, if there is one, otherwise says so and does nothing. |
+
+Rules for `op`:
+
+- The environment `PATH=/usr/bin` and `LC_ALL=C` is enough. The only other
+  variable the engine looks at is `HYPRNUX_EDITION`, as `install` does, and
+  only to check it against the machine's edition file when it is set.
+  `--dry-run` is refused (`op` has no preview).
+- The name is checked again (`^[a-z0-9][a-z0-9_-]{0,63}$`). A name that fails
+  gives `result: refused`.
+- `op` takes the engine's run lock and keeps it until it exits. When it is
+  already held, `op` writes `result: busy` at once and exits 1. A journal a
+  cut run left is replayed first, after the lock, as every run does.
+- `op` holds a blocking shutdown inhibitor for the whole run: a child
+  `/usr/bin/systemd-inhibit --what=shutdown --mode=block --who=hyprnux-droplet
+  --why=<reason> /usr/bin/cat`, connected by a pipe, which ends when `op`
+  exits or dies. The reason is "Modification des droplets en cours" when the
+  `LANG` of `/etc/locale.conf` starts with `fr`, and "Changing hardware
+  droplets" otherwise. When the inhibitor cannot start, `op` says so on its
+  standard error and goes on.
+- A SIGINT (the stop of the unit) is noted: the engine lets the pacman in
+  progress end, then goes back as it does for any failed run, and the result
+  is `interrupted`. The unit must send it to `op` alone (`KillMode=mixed`,
+  `KillSignal=SIGINT`), never to pacman or its hooks.
+- Exit codes: `0` for `ok` and `not_applicable`, `1` for every other
+  result, `2` for a command line the parser does not accept (no file is
+  written). Settings reads the file, not the code; `--collect` of the unit
+  keeps nothing else.
+- `resume` exits `0` when there was nothing to do or the replay worked, `1`
+  otherwise.
+
+### Units
+
+- `hyprnux-droplet-resume.service` (enabled by the package): runs
+  `hyprnux-droplet resume` at boot when `/etc/hyprnux/droplets/journal.yaml`
+  exists, after the local filesystems and before the first-boot unit.
+  A failed replay shows in the failed units, and the journal stays for the
+  next boot.
+- `tmpfiles.d/hyprnux-droplet.conf` makes `/run/hyprnux-droplet`
+  (`0755 root root`) at every boot.

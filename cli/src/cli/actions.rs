@@ -8,10 +8,11 @@ use hyprnux_droplet_core::core::hardware::Hardware;
 use hyprnux_droplet_core::core::system::{self, SystemFacts};
 use hyprnux_droplet_core::core::types::DropletName;
 use hyprnux_droplet_core::engine::atomic_write::Writer;
-use hyprnux_droplet_core::engine::disable::{disable_droplet, undo, undo_plan};
-use hyprnux_droplet_core::engine::install::{self, Skipped};
+use hyprnux_droplet_core::engine::disable::{disable_droplet, undo_observed, undo_plan, UndoPlan};
+use hyprnux_droplet_core::engine::install::{self, NoProgress, Progress, Skipped};
 use hyprnux_droplet_core::engine::journal;
 use hyprnux_droplet_core::engine::lock::RunLock;
+use hyprnux_droplet_core::engine::operation;
 use hyprnux_droplet_core::engine::packages::Pacman;
 use hyprnux_droplet_core::engine::plan::{self, plan, Plan};
 use hyprnux_droplet_core::engine::state::State;
@@ -23,6 +24,33 @@ use hyprnux_droplet_core::repo::config::{RepoConfig, CONFIG_FILE};
 use hyprnux_droplet_core::repo::git;
 use hyprnux_droplet_core::DropletError;
 
+/// Takes the run lock at `/`, then reads the state, then resumes the run a
+/// cut left, if any: what every run that writes does first. The journal
+/// report, when there was one, is returned and never printed here. The lock
+/// is held until the returned value is dropped.
+pub(super) fn resume_run(
+    writer: &Writer,
+) -> anyhow::Result<(RunLock, State, Option<journal::RunReport>)> {
+    let lock = writer.lock()?;
+    let mut state = State::load()?;
+    let report = journal::resume(writer, &lock, &mut state)?;
+    Ok((lock, state, report))
+}
+
+/// [`resume_run`], saying on stderr what it resumed. `op` and the commands
+/// that write take the lock through this one.
+pub(super) fn take_lock(writer: &Writer) -> anyhow::Result<(RunLock, State)> {
+    let (lock, state, report) = resume_run(writer)?;
+    if let Some(report) = report {
+        eprintln!(
+            "  {} resumed an interrupted run: {}",
+            "!".yellow(),
+            report.summary()
+        );
+    }
+    Ok((lock, state))
+}
+
 /// For a run that writes: takes the run lock at `/`, then reads the
 /// state, then resumes the run a cut left, if any. Without
 /// writes (`--dry-run`): the state only. The lock is held until the
@@ -31,16 +59,33 @@ fn lock_and_resume(writer: &Writer, writes: bool) -> anyhow::Result<(Option<RunL
     if !writes {
         return Ok((None, State::load()?));
     }
-    let lock = writer.lock()?;
-    let mut state = State::load()?;
-    if let Some(report) = journal::resume(writer, &lock, &mut state)? {
-        eprintln!(
-            "  {} resumed an interrupted run: {}",
-            "!".yellow(),
-            report.summary()
-        );
-    }
+    let (lock, state) = take_lock(writer)?;
     Ok((Some(lock), state))
+}
+
+/// What a caller can watch of an install: the droplets it handles once it is
+/// planned, and each droplet it has finished with. `op` shows both in the
+/// operation file; the commands that print watch nothing.
+pub(super) trait Watch: Progress {
+    /// The run is planned: it handles these droplets, in this order.
+    fn planned(&mut self, droplets: &[String]);
+}
+
+impl Watch for NoProgress {
+    fn planned(&mut self, _droplets: &[String]) {}
+}
+
+/// How far an install goes.
+#[derive(Clone, Copy)]
+pub(super) enum Scope<'a> {
+    /// Every droplet the plan holds.
+    All,
+    /// This droplet's step only, once the droplets it requires are applied
+    /// (the first-boot script).
+    Only(&'a DropletName),
+    /// This droplet's step and the steps of the droplets it requires that
+    /// are not applied whole (`op install`).
+    WithRequirements(&'a DropletName),
 }
 
 /// The real install: the lock, then everything read at `/`
@@ -54,6 +99,25 @@ pub fn cmd_install(only: Option<&DropletName>) -> anyhow::Result<()> {
     // The lock first, then the state and everything else.
     let (lock, mut state) = lock_and_resume(&writer, true)?;
     let lock = lock.ok_or_else(|| anyhow::anyhow!("the run lock was not taken"))?;
+    let scope = match only {
+        Some(name) => Scope::Only(name),
+        None => Scope::All,
+    };
+    install_locked(&writer, &lock, &mut state, scope, &mut NoProgress)
+}
+
+/// The install of a run that holds the lock and has read the state: the
+/// edition, the hardware and the system facts at `/`, the sources, the plan
+/// narrowed to `scope`, then the steps applied, each journaled. `watch` is
+/// told the droplets once the plan is made, then each one as it is done.
+/// What it prints is what `install` prints; a failure is the returned error.
+pub(super) fn install_locked<W: Watch>(
+    writer: &Writer,
+    lock: &RunLock,
+    state: &mut State,
+    scope: Scope<'_>,
+    watch: &mut W,
+) -> anyhow::Result<()> {
     let edition = Edition::for_real_install()?;
     let hardware = Hardware::detect()?;
     let system = SystemFacts::read(Path::new("/"));
@@ -69,10 +133,13 @@ pub fn cmd_install(only: Option<&DropletName>) -> anyhow::Result<()> {
         eprintln!("{} {}", "!".yellow(), note);
     }
 
-    let mut run = plan(&discovery, &hardware, &system, &state, edition)?;
-    if let Some(name) = only {
-        run = plan::only(run, name, &state, edition)?;
-    }
+    let mut run = plan(&discovery, &hardware, &system, state, edition)?;
+    run = match scope {
+        Scope::All => run,
+        Scope::Only(name) => plan::only(run, name, state, edition)?,
+        Scope::WithRequirements(name) => plan::only_with_requirements(run, name, state, edition)?,
+    };
+    watch.planned(&run.steps.iter().map(|s| s.name.clone()).collect::<Vec<_>>());
     println!(
         "{}",
         format!("Installing {} droplet(s)...", run.steps.len()).bold()
@@ -84,14 +151,15 @@ pub fn cmd_install(only: Option<&DropletName>) -> anyhow::Result<()> {
         eprintln!("{} {}", "!".yellow(), line);
     }
 
-    let outcome = install::install(
-        &writer,
-        &lock,
-        &mut state,
+    let outcome = install::install_observed(
+        writer,
+        lock,
+        state,
         &run,
         &discovery,
         &system,
         &Pacman::system(),
+        watch,
     )
     .map_err(|e| match e {
         DropletError::InstallRefused(_) => anyhow::Error::from(e),
@@ -135,6 +203,10 @@ pub fn cmd_install(only: Option<&DropletName>) -> anyhow::Result<()> {
 /// nothing a new try would change. As soon as one droplet failed
 /// for another reason it is 1, the default, so that a failure that can be
 /// tried again is never read as "not applicable".
+///
+/// A failure of a run that stopped on a signal noted while pacman ran keeps
+/// the exit code 1, and is of the type [`super::RunInterrupted`], which `op`
+/// reads to write the result `interrupted`.
 fn install_failure(
     failed: &[(DropletName, DropletError)],
     skipped: &[Skipped],
@@ -156,6 +228,9 @@ fn install_failure(
         !failed.is_empty() && failed.iter().all(|(_, e)| e.is_kernel_series_not_covered());
     if only_not_covered {
         return anyhow::Error::new(super::KernelSeriesNotCovered(text));
+    }
+    if failed.iter().any(|(_, e)| operation::is_interruption(e)) {
+        return anyhow::Error::new(super::RunInterrupted(text));
     }
     anyhow::anyhow!(text)
 }
@@ -246,9 +321,19 @@ pub fn cmd_disable(name: &str, dry_run: bool) -> anyhow::Result<()> {
     }
 
     let lock = lock.ok_or_else(|| anyhow::anyhow!("the run lock was not taken"))?;
-    // The core removes each file with its proof, keeps what changed, and
-    // removes only the packages the install added.
-    let done = disable_droplet(&writer, &lock, &mut state, &droplet_name, &Pacman::system())?;
+    disable_locked(&writer, &lock, &mut state, &droplet_name)
+}
+
+/// The disable of a run that holds the lock and has read the state: the
+/// core removes each file with its proof, keeps what changed, and removes
+/// only the packages the install added. It prints what was removed.
+pub(super) fn disable_locked(
+    writer: &Writer,
+    lock: &RunLock,
+    state: &mut State,
+    name: &DropletName,
+) -> anyhow::Result<()> {
+    let done = disable_droplet(writer, lock, state, name, &Pacman::system())?;
     if !done.packages_removed.is_empty() {
         println!(
             "  packages removed: {}",
@@ -345,6 +430,23 @@ pub fn cmd_undo(dry_run: bool) -> anyhow::Result<()> {
     // The lock first, then the state.
     let (lock, mut state) = lock_and_resume(&writer, !dry_run)?;
     let plan = undo_plan(&state)?;
+    print_undo_plan(&plan);
+    if dry_run {
+        println!(
+            "{}",
+            "[DRY RUN] Would disable these droplets: files kept if changed, only the \
+             packages their install added removed"
+                .yellow()
+        );
+        return Ok(());
+    }
+
+    let lock = lock.ok_or_else(|| anyhow::anyhow!("the run lock was not taken"))?;
+    undo_locked(&writer, &lock, &mut state, &plan, &mut NoProgress)
+}
+
+/// What an undo is about to revert: the install it undoes, then each droplet.
+pub(super) fn print_undo_plan(plan: &UndoPlan) {
     println!(
         "{}",
         format!(
@@ -357,18 +459,19 @@ pub fn cmd_undo(dry_run: bool) -> anyhow::Result<()> {
     for name in &plan.droplets {
         println!("  {name}");
     }
-    if dry_run {
-        println!(
-            "{}",
-            "[DRY RUN] Would disable these droplets: files kept if changed, only the \
-             packages their install added removed"
-                .yellow()
-        );
-        return Ok(());
-    }
+}
 
-    let lock = lock.ok_or_else(|| anyhow::anyhow!("the run lock was not taken"))?;
-    let done = undo(&writer, &lock, &mut state, &plan, &Pacman::system())?;
+/// The undo of a run that holds the lock and has planned it: each droplet
+/// disabled by the core, last applied first. `progress` is told after each
+/// one. It prints what was removed.
+pub(super) fn undo_locked(
+    writer: &Writer,
+    lock: &RunLock,
+    state: &mut State,
+    plan: &UndoPlan,
+    progress: &mut dyn Progress,
+) -> anyhow::Result<()> {
+    let done = undo_observed(writer, lock, state, plan, &Pacman::system(), progress)?;
     for disabled in &done.reverted {
         println!("  {} {}", "✓".green(), disabled.name);
         if !disabled.packages_removed.is_empty() {
@@ -418,13 +521,22 @@ mod tests {
         Ok(patcher::read_payload(droplet_dir, file)?)
     }
 
-    /// The body of `pub fn {name}(` in this file, without the tests.
+    /// The body of `fn {name}(` in this file, without the tests.
     fn body(name: &str) -> String {
         let source = include_str!("actions.rs");
         let code = source.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
-        let start = code.find(&format!("pub fn {name}(")).unwrap();
+        let start = code
+            .find(&format!("fn {name}("))
+            .or_else(|| code.find(&format!("fn {name}<")))
+            .unwrap();
         let rest = &code[start..];
         rest[..rest.find("\n}\n").unwrap()].to_string()
+    }
+
+    /// The real install: the command, then the function it hands the locked
+    /// run to (the one `op install` runs too).
+    fn install_code() -> String {
+        body("cmd_install") + &body("install_locked")
     }
 
     // The real install reads at `/` only: no read flag, no variable
@@ -433,7 +545,7 @@ mod tests {
     // path, the system writer.
     #[test]
     fn test_real_install_reads_at_root_only() {
-        let code = body("cmd_install");
+        let code = install_code();
         for absent in [
             "ReadOptions",
             "env::var",
@@ -451,7 +563,7 @@ mod tests {
             "Writer::system()",
             "Edition::for_real_install()",
             "plan(&discovery",
-            "install::install(",
+            "install::install_observed(",
         ] {
             assert!(code.contains(present), "{present} missing in cmd_install");
         }
@@ -618,7 +730,7 @@ mod tests {
     // the discovery, then the plan, then the install.
     #[test]
     fn test_lock_then_facts_then_discovery_then_plan() {
-        let code = body("cmd_install");
+        let code = install_code();
         let at = |marker: &str| {
             code.find(marker)
                 .unwrap_or_else(|| panic!("{marker} missing in cmd_install"))
@@ -631,7 +743,7 @@ mod tests {
             at("RepoConfig::for_real_install()"),
             at("discover(&install_sources_for("),
             at("plan(&discovery"),
-            at("install::install("),
+            at("install::install_observed("),
         ];
         assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
     }
@@ -666,14 +778,14 @@ mod tests {
     // the core writes. No text claims a revert the core did not do.
     #[test]
     fn test_disable_and_undo_run_the_core() {
-        let disable = body("cmd_disable");
+        let disable = body("cmd_disable") + &body("disable_locked");
         for present in ["Writer::system()", "disable_droplet(", "Pacman::system()"] {
             assert!(
                 disable.contains(present),
                 "{present} missing in cmd_disable"
             );
         }
-        let undo_code = body("cmd_undo");
+        let undo_code = body("cmd_undo") + &body("undo_locked");
         let at = |marker: &str| {
             undo_code
                 .find(marker)
@@ -684,7 +796,7 @@ mod tests {
             at("lock_and_resume("),
             at("undo_plan(&state)"),
             at("if dry_run"),
-            at("undo(&writer, &lock, &mut state, &plan, &Pacman::system())"),
+            at("undo_observed(writer, lock, state, plan, &Pacman::system(), progress)"),
         ];
         assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
         let source = include_str!("actions.rs");

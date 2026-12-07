@@ -175,5 +175,42 @@ grep -qF 'install -Dm644 systemd/hyprnux-firstboot-console-droplet.conf \' "$PKG
 fi
 group "the console fallback of the assistant starts the unit in the same boot too"
 
+# --- the resume unit finishes a cut run before the first-boot unit ---
+RESUME=$SD/hyprnux-droplet-resume.service
+for line in \
+    'Type=oneshot' \
+    'DefaultDependencies=no' \
+    'After=local-fs.target' \
+    'Before=hyprnux-droplet-firstboot.service' \
+    'Conflicts=shutdown.target' \
+    'Before=shutdown.target' \
+    'ConditionPathExists=/etc/hyprnux/droplets/journal.yaml' \
+    'ExecStart=/usr/bin/hyprnux-droplet resume' \
+    'Environment=PATH=/usr/bin LC_ALL=C' \
+    'WantedBy=multi-user.target'; do
+    need "$RESUME" "$line"
+done
+if active "$RESUME" | grep -E '^Before=' \
+    | grep -vxF -e 'Before=hyprnux-droplet-firstboot.service' -e 'Before=shutdown.target' | grep -q .; then
+    bad "the resume unit orders itself before something other than the first-boot unit and shutdown.target"
+fi
+if active "$RESUME" | grep -qE '^(Restart|RemainAfterExit)='; then
+    bad "the resume unit restarts itself or stays active: a failed replay must show as failed and end"
+fi
+need "$RESUME" 'KillMode=mixed'
+need "$RESUME" 'KillSignal=SIGINT'
+grep -qF 'pub const JOURNAL_FILE: &str = "/etc/hyprnux/droplets/journal.yaml";' "$PKG/core/src/engine/journal.rs" \
+    || bad "the resume unit's condition is not the engine's journal file"
+group "the resume unit replays the journal a cut left, at boot, before the first-boot unit, and never restarts"
+
+# --- the folder of the operation file is made at every boot ---
+TMPFILES=$PKG/tmpfiles.d/hyprnux-droplet.conf
+if [[ $(active "$TMPFILES") != 'd /run/hyprnux-droplet 0755 root root -' ]]; then
+    bad "hyprnux-droplet.conf (tmpfiles.d) must hold exactly the line 'd /run/hyprnux-droplet 0755 root root -'"
+fi
+grep -qF 'pub const OPERATION_DIR: &str = "/run/hyprnux-droplet";' "$PKG/core/src/engine/operation.rs" \
+    || bad "the tmpfiles.d folder is not the engine's OPERATION_DIR"
+group "tmpfiles.d makes the folder of the operation file, the one the engine writes in"
+
 (( have_recipe )) || echo "skipped: hyprnux-packages/hyprnux-droplet/PKGBUILD is only in the Hyprnux meta repository" >&2
 exit $(( fail > 0 ))
