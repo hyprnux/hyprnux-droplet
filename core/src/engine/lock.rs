@@ -10,8 +10,10 @@
 //!
 //! The descriptor is opened `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`: pacman,
 //! its hooks and anything they start never inherit it. The lock lasts as
-//! long as the [`RunLock`]; the kernel drops it with the descriptor, so a
-//! run that dies leaves no stale lock.
+//! long as the [`RunLock`]: dropping it unlocks explicitly, because a lock
+//! belongs to the open file description and a process forked by another
+//! thread keeps a copy of the descriptor until its `exec`. A run that dies
+//! leaves no stale lock: the kernel drops it with the descriptor.
 
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
@@ -26,8 +28,7 @@ pub const LOCK_DIR: &str = STAGING_DIR;
 /// Proof that this run holds the lock: the runs that write take one.
 #[derive(Debug)]
 pub struct RunLock {
-    /// Held, never read: closing it drops the lock.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The locked descriptor: unlocked, then closed, when the lock drops.
     dir: File,
     root: PathBuf,
 }
@@ -58,6 +59,15 @@ impl RunLock {
     #[cfg(test)]
     pub(crate) fn dir(&self) -> &File {
         &self.dir
+    }
+}
+
+impl Drop for RunLock {
+    /// Frees the lock for every copy of the descriptor: closing this one
+    /// alone would keep the lock while a child forked by another thread has
+    /// not yet reached its `exec`, and the next run would find it busy.
+    fn drop(&mut self) {
+        let _ = self.dir.unlock();
     }
 }
 
@@ -113,6 +123,59 @@ mod tests {
         assert_eq!(before, ["staging"], "no lock file: {before:?}");
         drop(first);
         writer(&dir, uid).lock().unwrap();
+    }
+
+    // A child forked by another thread holds a copy of every open
+    // descriptor until its exec (O_CLOEXEC closes at the exec only), and
+    // the lock belongs to the open file description: it must be free the
+    // moment the run drops it, copy or not. The child is held between
+    // fork and exec by `pre_exec`, so the window is not left to chance.
+    #[test]
+    fn test_lock_free_at_drop_while_a_forked_child_holds_a_copy() {
+        use std::io::{Read, Write};
+        use std::os::fd::{FromRawFd, RawFd};
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+
+        fn pipe() -> (File, File) {
+            let mut fds: [RawFd; 2] = [-1; 2];
+            // SAFETY: `fds` has room for the two descriptors pipe2 writes.
+            let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+            assert_eq!(rc, 0, "pipe2: {}", std::io::Error::last_os_error());
+            // SAFETY: both descriptors are new and owned by nothing else.
+            unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) }
+        }
+
+        let (dir, uid) = bench();
+        let (mut ready_r, ready_w) = pipe();
+        let (go_r, mut go_w) = pipe();
+        let lock = writer(&dir, uid).lock().unwrap();
+
+        let child = std::thread::spawn(move || {
+            let (ready, go) = (ready_w.as_raw_fd(), go_r.as_raw_fd());
+            let mut command = Command::new("/usr/bin/true");
+            // SAFETY: the closure only calls write(2) and read(2) on
+            // descriptors that live until `status` returns.
+            unsafe {
+                command.pre_exec(move || {
+                    let mut byte = 1u8;
+                    libc::write(ready, (&raw const byte).cast(), 1);
+                    libc::read(go, (&raw mut byte).cast(), 1);
+                    Ok(())
+                });
+            }
+            let status = command.status();
+            drop((ready_w, go_r));
+            status
+        });
+
+        // The child is now between fork and exec, with a copy of the lock.
+        ready_r.read_exact(&mut [0u8; 1]).unwrap();
+        drop(lock);
+        let again = writer(&dir, uid).lock().map(|_| ());
+        go_w.write_all(&[1]).unwrap();
+        assert!(child.join().unwrap().unwrap().success());
+        again.expect("the lock was still held after the run dropped it");
     }
 
     // The engine folder on the way to the lock as a link, writable by

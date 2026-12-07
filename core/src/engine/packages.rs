@@ -990,7 +990,7 @@ mod tests {
     // While pacman runs, SIGINT to the engine is noted: the
     // engine is not stopped and waits for pacman. Once pacman ends, with
     // an error or not, the step fails, the packages it added are removed,
-    // and the run is rolled back. The test sends SIGINT to its own process
+    // and the run is rolled back. The test raises SIGINT in its own thread
     // only; pacman blocks on a FIFO the test holds, with no timer.
     #[test]
     fn test_signal_noted_engine_waits_then_rolls_back() {
@@ -1022,8 +1022,9 @@ mod tests {
 
             let line = read_line(&mut ready);
             assert!(line.starts_with("pid "), "pacman did not start: {line}");
-            // SAFETY: kill(2) on this test process's own id.
-            let rc = unsafe { libc::kill(libc::getpid(), libc::SIGINT) };
+            // SAFETY: raise(3) signals this thread, and returns once the
+            // handler has run: the signal is noted before pacman is let go.
+            let rc = unsafe { libc::raise(libc::SIGINT) };
             assert_eq!(rc, 0, "{}", io::Error::last_os_error());
             assert!(!run.is_finished(), "the engine did not wait for pacman");
             OpenOptions::new()
