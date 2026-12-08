@@ -730,6 +730,11 @@ mod tests {
         drop_on_remove: Option<PathBuf>,
         installed: RefCell<BTreeSet<String>>,
         removed: RefCell<Vec<Vec<String>>>,
+        /// The names of each reinstall asked for.
+        reinstalled: RefCell<Vec<Vec<String>>>,
+        /// The `modules.dep` that gets the line of a built module when a
+        /// reinstall runs: the DKMS hook of the package.
+        builds_on_reinstall: RefCell<Option<PathBuf>>,
     }
 
     impl PackageStep for FakePacman {
@@ -752,6 +757,15 @@ mod tests {
                 .filter(|name| installed.insert(name.to_string()))
                 .cloned()
                 .collect())
+        }
+
+        fn reinstall(&self, names: &[PackageName]) -> Result<(), DropletError> {
+            let names_text: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            self.reinstalled.borrow_mut().push(names_text);
+            if let Some(dep) = &*self.builds_on_reinstall.borrow() {
+                fs::write(dep, BUILT_DEP).unwrap();
+            }
+            Ok(())
         }
     }
 
@@ -843,6 +857,8 @@ mod tests {
             *pacman.calls.borrow(),
             [vec!["t-data", "t-present"], vec!["t-base"], vec!["t-tools"]]
         );
+        // No droplet asks for a DKMS module: nothing is installed again.
+        assert!(pacman.reinstalled.borrow().is_empty());
         let state = b.state();
         for name in step_names(&plan) {
             let recorded = state
@@ -1472,6 +1488,20 @@ mod tests {
     /// `kernel.dkms_built` for series 7.3 on a test root with no kernel at
     /// all: the droplet fails before pacman, as on a 7.4-only machine.
     const NEEDS_7_3: &str = "kernel:\n  dkms_built:\n    series: \"7.3\"\n    modules: [hm1092]\n";
+
+    /// What DKMS leaves in `modules.dep` once `hm1092` is built.
+    const BUILT_DEP: &str = "updates/dkms/hm1092.ko.zst:\n";
+
+    /// A bootable kernel of the bench root with `dep` as its `modules.dep`;
+    /// returns that file.
+    fn put_kernel(b: &Bench, release: &str, dep: &str) -> PathBuf {
+        let kernel = b.dir.path().join(system::MODULES_DIR).join(release);
+        fs::create_dir_all(&kernel).unwrap();
+        fs::write(kernel.join(system::KERNEL_IMAGE), "").unwrap();
+        fs::write(kernel.join("modules.dep"), dep).unwrap();
+        fs::write(kernel.join("modules.builtin"), "").unwrap();
+        kernel.join("modules.dep")
+    }
 
     // A failure does not stop the install. The droplet that
     // failed is rolled back, the ones before it stay applied, and the ones
@@ -2602,5 +2632,67 @@ mod tests {
             assert!(b.staging_names().is_empty(), "cut {cut}");
         }
         assert!(seen.0 > 0 && seen.1 > 0 && seen.2 > 0, "{seen:?}");
+    }
+
+    // A kernel update leaves the module of an applied droplet unbuilt: the
+    // plan proposes a repair from the recorded version, the install installs
+    // the DKMS package again (the fake builds the module then), the droplet
+    // stays applied at its version, and the next plan has nothing to do.
+    #[test]
+    fn test_plan_repairs_an_unbuilt_module_and_install_reinstalls_the_package() {
+        let b = Bench::new();
+        let w = b.writer();
+        let mut run = start(&b, &w);
+        let pacman = FakePacman::default();
+        put_kernel(&b, "7.3.6-arch1-2", BUILT_DEP);
+        ship_cam(&b, 1, "t-cam-dkms", NEEDS_7_3);
+        plan_install(&b, &w, &mut run, &pacman);
+        assert!(pacman.reinstalled.borrow().is_empty());
+        assert_eq!(state_names(&b), ["cam"]);
+
+        let update = put_kernel(&b, "7.3.7-arch1-1", "");
+        *pacman.builds_on_reinstall.borrow_mut() = Some(update);
+        let mut system = SystemFacts::read(b.dir.path());
+        system.packages = Ok(BTreeSet::new());
+        let discovery = b.discover(false);
+        let planned = plan(
+            &discovery,
+            &hardware(),
+            &system,
+            &run.state,
+            Edition::Community,
+        )
+        .unwrap();
+        assert_eq!(actions(&planned), [("cam", DropletAction::Repair, Some(1))]);
+        assert!(planned.already_applied.is_empty());
+
+        let outcome = install(
+            &w,
+            &run.lock,
+            &mut run.state,
+            &planned,
+            &discovery,
+            &system,
+            &pacman,
+        )
+        .unwrap();
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert_eq!(*pacman.reinstalled.borrow(), [vec!["t-cam-dkms"]]);
+        let now = b.state().get_droplet(&cam()).unwrap().clone();
+        assert_eq!((now.version, now.status), (1, DropletStatus::Applied));
+        assert!(!b.journal_exists());
+
+        let mut system = SystemFacts::read(b.dir.path());
+        system.packages = Ok(BTreeSet::new());
+        let planned = plan(
+            &discovery,
+            &hardware(),
+            &system,
+            &run.state,
+            Edition::Community,
+        )
+        .unwrap();
+        assert!(planned.steps.is_empty(), "{:?}", planned.steps);
+        assert_eq!(planned.already_applied, ["cam"]);
     }
 }

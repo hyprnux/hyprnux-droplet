@@ -23,6 +23,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+use crate::core::compat::{dkms_compat, rebuild_packages, CompatCode};
 use crate::core::droplet::{DkmsBuilt, FileSpec, PatchConfig};
 use crate::core::system::{check_dkms_built, series_not_covered, SystemFacts};
 use crate::core::types::{
@@ -35,6 +36,7 @@ use crate::engine::atomic_write::{
 use crate::engine::disable::PackageRemoval;
 use crate::engine::files;
 use crate::engine::lock::RunLock;
+use crate::engine::operation::is_interruption;
 use crate::engine::patcher;
 use crate::engine::state::{
     AppliedDir, AppliedDroplet, AppliedFile, AppliedPatch, DropletStatus, State,
@@ -202,6 +204,12 @@ pub trait PackageStep: PackageRemoval {
     /// Installs `names` and returns those it added: absent before, present
     /// after. On error, nothing it added is left installed.
     fn install(&self, names: &[PackageName]) -> Result<Vec<PackageName>, DropletError>;
+
+    /// Installs `names` again, all installed already, so that their hooks
+    /// run once more: a DKMS package builds its modules for every kernel
+    /// with headers. It never adds a package (a name not installed is
+    /// refused) and so leaves nothing to roll back when it fails.
+    fn reinstall(&self, names: &[PackageName]) -> Result<(), DropletError>;
 }
 
 /// What a rollback or a resume did.
@@ -490,7 +498,8 @@ impl<'a> Run<'a> {
             );
         }
         if let Some(spec) = &writes.dkms_built {
-            check_modules_built(writer, spec, packages, done)?;
+            let reinstall = rebuild_modules(writer, spec, writes, packages, done)?;
+            check_modules_built(writer, spec, packages, done, reinstall)?;
         }
         Ok(())
     }
@@ -685,22 +694,67 @@ pub(crate) fn check_series_covered(
     })
 }
 
+/// Builds again the modules a package that was already installed did not
+/// build: pacman's `--needed` skipped such a package, so its DKMS hook did
+/// not run for a kernel that came after it (a repair, an upgrade, a droplet
+/// whose packages were there before). When the kernels show a module of the
+/// spec not built, the DKMS packages of the droplet are installed again,
+/// those this run added left out: their hook has just run. `Ok(None)` when
+/// nothing needed doing or the reinstall went through; `Ok(Some(why))` when
+/// it failed, for [`check_modules_built`] to say, since the check that
+/// follows decides what a module still missing means. A signal noted while
+/// pacman ran is no such failure: the run stops with it, as an install does.
+fn rebuild_modules(
+    writer: &Writer,
+    spec: &DkmsBuilt,
+    writes: &DropletWrites,
+    packages: &dyn PackageStep,
+    done: &Done,
+) -> Result<Option<String>, DropletError> {
+    let facts = SystemFacts::read(writer.root());
+    if dkms_compat(spec, &facts) != Some(CompatCode::ModuleNotBuilt) {
+        return Ok(None);
+    }
+    let added = done.added.as_deref().unwrap_or_default();
+    let again: Vec<PackageName> = rebuild_packages(&writes.packages, spec)
+        .into_iter()
+        .filter(|name| !added.contains(name))
+        .collect();
+    if again.is_empty() {
+        return Ok(None);
+    }
+    match packages.reinstall(&again) {
+        Ok(()) => Ok(None),
+        Err(error) if is_interruption(&error) => Err(error),
+        Err(error) => Ok(Some(format!(
+            "installing {} again failed: {error}",
+            package_list(&again)
+        ))),
+    }
+}
+
 /// The `kernel.dkms_built` check of a droplet, once its packages are in:
 /// the kernels are read again, after pacman and its DKMS hook.
 /// When a module is not built, the packages this droplet added are removed
 /// first; once they are gone the droplet leaves nothing and is not
 /// recorded. If that removal fails, they are kept and recorded as added
-/// (partial). Reads files only; the removal is the caller's step.
+/// (partial). `reinstall` is why the reinstall of [`rebuild_modules`]
+/// failed, if it did: the error says so. Reads files only; the removal is
+/// the caller's step.
 fn check_modules_built(
     writer: &Writer,
     spec: &DkmsBuilt,
     packages: &dyn PackageStep,
     done: &mut Done,
+    reinstall: Option<String>,
 ) -> Result<(), DropletError> {
     let facts = SystemFacts::read(writer.root());
-    let Err(detail) = check_dkms_built(spec, &facts) else {
+    let Err(mut detail) = check_dkms_built(spec, &facts) else {
         return Ok(());
     };
+    if let Some(why) = reinstall {
+        detail = format!("{detail} ({why})");
+    }
     let added = done.added.clone().unwrap_or_default();
     let removal = if added.is_empty() {
         "it added no package".to_string()
@@ -960,11 +1014,12 @@ fn finish(
 mod tests {
     use super::*;
     use crate::core::droplet::PatchMode;
-    use crate::core::types::RelPath;
+    use crate::core::system::{KERNEL_IMAGE, MODULES_DIR};
+    use crate::core::types::{KernelVersion, ModuleName, RelPath};
     use crate::engine::atomic_write::OwnerPolicy;
     use crate::test_dirs::scratch;
     use sha2::{Digest, Sha256};
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::fs::{self, Permissions};
     use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
     use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -1096,12 +1151,22 @@ mod tests {
     struct Fake<F: Fn(&[PackageName]) -> Result<Vec<PackageName>, DropletError>> {
         step: F,
         calls: Cell<usize>,
+        /// The packages of each reinstall asked for.
+        reinstalled: RefCell<Vec<Vec<PackageName>>>,
+        /// What a reinstall does once it is noted: a DKMS hook that builds
+        /// the module, or a failure. It succeeds and does nothing by default.
+        on_reinstall: Box<dyn Fn() -> Result<(), DropletError>>,
     }
 
     impl<F: Fn(&[PackageName]) -> Result<Vec<PackageName>, DropletError>> PackageStep for Fake<F> {
         fn install(&self, names: &[PackageName]) -> Result<Vec<PackageName>, DropletError> {
             self.calls.set(self.calls.get() + 1);
             (self.step)(names)
+        }
+
+        fn reinstall(&self, names: &[PackageName]) -> Result<(), DropletError> {
+            self.reinstalled.borrow_mut().push(names.to_vec());
+            (self.on_reinstall)()
         }
     }
 
@@ -1115,6 +1180,37 @@ mod tests {
         Fake {
             step,
             calls: Cell::new(0),
+            reinstalled: RefCell::new(Vec::new()),
+            on_reinstall: Box::new(|| Ok(())),
+        }
+    }
+
+    /// A bootable kernel of the bench root, `dep` as its `modules.dep`;
+    /// returns that file.
+    fn put_kernel(b: &Bench, release: &str, dep: &str) -> PathBuf {
+        let dir = b.path(MODULES_DIR).join(release);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(KERNEL_IMAGE), "").unwrap();
+        fs::write(dir.join("modules.dep"), dep).unwrap();
+        fs::write(dir.join("modules.builtin"), "").unwrap();
+        dir.join("modules.dep")
+    }
+
+    /// What DKMS leaves in `modules.dep` once `hm1092` is built.
+    const BUILT_DEP: &str = "updates/dkms/hm1092.ko.zst:\n";
+
+    /// A droplet that is one DKMS package and the module it must build.
+    fn dkms_writes() -> DropletWrites {
+        DropletWrites {
+            patches: Vec::new(),
+            files: Vec::new(),
+            packages: vec![package("t-camera-dkms")],
+            dkms_built: Some(DkmsBuilt {
+                series: KernelVersion::new("7.3".to_string()).unwrap(),
+                modules: vec![ModuleName::new("hm1092".to_string()).unwrap()],
+                skip_when_uncovered: Vec::new(),
+            }),
+            ..writes()
         }
     }
 
@@ -1124,6 +1220,149 @@ mod tests {
             status: "exit 1 (fake)".to_string(),
             outcome: "added packages are removed, nothing is applied".to_string(),
         }
+    }
+
+    // The DKMS package was installed before, so `--needed` added nothing
+    // and its hook did not run for the kernel: it is installed again, and
+    // once the module is built the droplet is applied with nothing recorded
+    // as added.
+    #[test]
+    fn test_installed_dkms_package_is_reinstalled_then_the_check_passes() {
+        let b = Bench::new();
+        let dep = put_kernel(&b, "7.3.6-arch1-2", "");
+        let w = b.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        let mut step = fake(|_| Ok(Vec::new()));
+        step.on_reinstall = Box::new(move || {
+            fs::write(&dep, BUILT_DEP).unwrap();
+            Ok(())
+        });
+
+        let applied = apply_droplet(&w, &lock, &mut state, &dkms_writes(), &step).unwrap();
+
+        assert_eq!(applied.status, DropletStatus::Applied);
+        assert!(applied.packages_added.is_empty());
+        assert_eq!(*step.reinstalled.borrow(), [vec![package("t-camera-dkms")]]);
+        assert!(!b.journal_exists());
+    }
+
+    // The module is still missing after the reinstall: the droplet is not
+    // recorded, the error is the usual one, and nothing else is tried.
+    #[test]
+    fn test_module_still_missing_after_the_reinstall_is_refused() {
+        let b = Bench::new();
+        put_kernel(&b, "7.3.6-arch1-2", "");
+        let w = b.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        let step = fake(|_| Ok(Vec::new()));
+
+        let text = apply_droplet(&w, &lock, &mut state, &dkms_writes(), &step)
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            text.contains("kernel 7.3.6-arch1-2: hm1092 not built"),
+            "{text}"
+        );
+        assert!(text.contains("it added no package"), "{text}");
+        assert!(!text.contains("again failed"), "{text}");
+        assert_eq!(step.reinstalled.borrow().len(), 1);
+        assert!(b.load().get_droplet(&name("t")).is_none());
+        assert!(!b.journal_exists());
+    }
+
+    // A reinstall that fails is said in the error of the check that follows.
+    #[test]
+    fn test_failed_reinstall_is_said_in_the_check_error() {
+        let b = Bench::new();
+        put_kernel(&b, "7.3.6-arch1-2", "");
+        let w = b.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        let mut step = fake(|_| Ok(Vec::new()));
+        step.on_reinstall = Box::new(|| Err(failed_step()));
+
+        let text = apply_droplet(&w, &lock, &mut state, &dkms_writes(), &step)
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            text.contains("hm1092 not built (installing t-camera-dkms again failed"),
+            "{text}"
+        );
+        assert!(text.contains("exit 1 (fake)"), "{text}");
+        assert!(b.load().get_droplet(&name("t")).is_none());
+    }
+
+    // A package this run just added is not installed again: its hook has
+    // just run, and the module is still missing, so the droplet is refused.
+    #[test]
+    fn test_a_package_this_run_added_is_not_reinstalled() {
+        let b = Bench::new();
+        put_kernel(&b, "7.3.6-arch1-2", "");
+        let w = b.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        let step = fake(|_| Ok(vec![package("t-camera-dkms")]));
+
+        let text = apply_droplet(&w, &lock, &mut state, &dkms_writes(), &step)
+            .unwrap_err()
+            .to_string();
+
+        assert!(text.contains("hm1092 not built"), "{text}");
+        assert!(step.reinstalled.borrow().is_empty());
+        assert!(b.load().get_droplet(&name("t")).is_none());
+    }
+
+    // A module already built, or a series no kernel has, asks for no
+    // reinstall.
+    #[test]
+    fn test_nothing_to_rebuild_no_reinstall() {
+        let b = Bench::new();
+        put_kernel(&b, "7.3.6-arch1-2", BUILT_DEP);
+        let w = b.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        let step = fake(|_| Ok(Vec::new()));
+        apply_droplet(&w, &lock, &mut state, &dkms_writes(), &step).unwrap();
+        assert!(step.reinstalled.borrow().is_empty());
+
+        let other = Bench::new();
+        put_kernel(&other, "7.4.1-arch1-1", "");
+        let w = other.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        let step = fake(|_| Ok(Vec::new()));
+        let error = apply_droplet(&w, &lock, &mut state, &dkms_writes(), &step).unwrap_err();
+        assert!(error.is_kernel_series_not_covered(), "{error}");
+        assert!(step.reinstalled.borrow().is_empty());
+    }
+
+    // A signal noted while pacman reinstalls stops the run as an
+    // interruption, as it does an install; the check does not go on.
+    #[test]
+    fn test_a_signal_during_the_reinstall_is_an_interruption() {
+        let b = Bench::new();
+        put_kernel(&b, "7.3.6-arch1-2", "");
+        let w = b.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        let mut step = fake(|_| Ok(Vec::new()));
+        step.on_reinstall = Box::new(|| {
+            Err(DropletError::PacmanFailed {
+                action: "-S",
+                status: "exit 1; signal 2 noted while it ran".to_string(),
+                outcome: "nothing was added, so nothing is rolled back".to_string(),
+            })
+        });
+
+        let error = apply_droplet(&w, &lock, &mut state, &dkms_writes(), &step).unwrap_err();
+
+        assert!(is_interruption(&error), "{error}");
+        assert!(b.load().get_droplet(&name("t")).is_none());
+        assert!(!b.journal_exists());
     }
 
     // A failed step that could not remove what it added: the files are

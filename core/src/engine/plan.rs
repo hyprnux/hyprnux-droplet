@@ -9,6 +9,7 @@
 
 use std::collections::HashSet;
 
+use crate::core::compat::{dkms_compat, CompatCode};
 use crate::core::discovery::{DiscoveredDroplet, Discovery};
 use crate::core::droplet::Droplet;
 use crate::core::edition::Edition;
@@ -42,7 +43,9 @@ pub struct FileStep {
 /// nothing recorded is an install; a record that is not whole is a repair;
 /// a whole record of another version than the copy shipped is an upgrade or
 /// a downgrade, whichever way the versions go (the shipped copy is the one
-/// that counts). A whole record of the same version has no step.
+/// that counts). A whole record of the same version has no step, unless its
+/// DKMS module is not built for a bootable kernel of its series: that is a
+/// repair, which installs the DKMS package again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropletAction {
     Install,
@@ -116,7 +119,7 @@ pub struct Plan {
     /// Droplets `install` applies, in order.
     pub steps: Vec<DropletStep>,
     /// Selected droplets whose record in the state is whole and of the
-    /// shipped version: `install` skips them.
+    /// shipped version, with their DKMS modules built: `install` skips them.
     pub already_applied: Vec<String>,
     /// False when the pacman database could not be read: every package is
     /// then listed as to add, and the real install refuses every droplet
@@ -150,10 +153,18 @@ pub fn plan(
             })?;
         // A droplet in the state is looked at again, by its status
         // and its version; only a whole record of the shipped version is
-        // left alone.
-        let Some((action, from_version)) =
-            DropletAction::for_record(state.get_droplet(name), found.droplet.version.as_u32())
-        else {
+        // left alone, and not even that when the DKMS module it needs is
+        // not built for a kernel of its series: reinstalling its DKMS
+        // package repairs that. Any other compatibility code (a series no
+        // kernel has, say) is no step: the machine cannot repair it.
+        let recorded = state.get_droplet(name);
+        let planned =
+            DropletAction::for_record(recorded, found.droplet.version.as_u32()).or_else(|| {
+                recorded
+                    .filter(|_| module_not_built(&found.droplet, system))
+                    .map(|record| (DropletAction::Repair, Some(record.version)))
+            });
+        let Some((action, from_version)) = planned else {
             already_applied.push(name.to_string());
             continue;
         };
@@ -167,6 +178,16 @@ pub fn plan(
         already_applied,
         packages_known: system.packages.is_ok(),
     })
+}
+
+/// True when `droplet` has a `kernel.dkms_built` that the kernels show not
+/// built: a bootable kernel of its series with no DKMS copy of a module.
+fn module_not_built(droplet: &Droplet, system: &SystemFacts) -> bool {
+    droplet
+        .kernel
+        .as_ref()
+        .and_then(|k| k.dkms_built.as_ref())
+        .is_some_and(|spec| dkms_compat(spec, system) == Some(CompatCode::ModuleNotBuilt))
 }
 
 /// `install --only <name>`: `plan` narrowed to the step of
@@ -409,8 +430,12 @@ pub fn names<T: ToString>(items: &[T]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::types::DropletName;
-    use std::path::Path;
+    use crate::core::discovery::DropletSource;
+    use crate::core::hardware::{CpuInfo, DmiInfo};
+    use crate::core::system::{BootKernel, ModuleIndex};
+    use crate::core::types::{DropletName, KernelVersion};
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
 
     fn droplet(name: &str, requires: &str) -> Droplet {
         Droplet::from_yaml_str(
@@ -803,5 +828,156 @@ mod tests {
         let narrowed =
             only_with_requirements(plan, &dn("gaze"), &state, Edition::Community).unwrap();
         assert_eq!(steps(&narrowed), vec!["face"]);
+    }
+
+    /// What a DKMS module of `hm1092` looks like in a kernel's index.
+    const BUILT_DEP: &str = "updates/dkms/hm1092.ko.zst:\n";
+
+    /// A droplet that matches every machine and asks for `hm1092` built by
+    /// its DKMS package, for series 7.3.
+    fn dkms_droplet() -> Droplet {
+        Droplet::from_yaml_str(
+            "name: cam\nversion: 1\ndescription: \"test\"\n\
+             selectors:\n  - type: pci\n    vendor: \"ffff\"\n    not: true\n\
+             packages:\n  install: [t-camera-dkms]\n\
+             kernel:\n  dkms_built:\n    series: \"7.3\"\n    modules: [hm1092]\n",
+            Path::new("droplet.yaml"),
+        )
+        .unwrap()
+    }
+
+    fn found(droplet: Droplet) -> Discovery {
+        Discovery {
+            droplets: vec![DiscoveredDroplet {
+                droplet,
+                path: PathBuf::from("droplet.yaml"),
+                source: DropletSource::System,
+                access: None,
+            }],
+            issues: Vec::new(),
+        }
+    }
+
+    fn no_hardware() -> Hardware {
+        Hardware {
+            pci_devices: Vec::new(),
+            acpi_devices: Vec::new(),
+            dmi: DmiInfo {
+                sys_vendor: String::new(),
+                product_name: String::new(),
+                product_version: String::new(),
+                product_family: String::new(),
+                bios_version: String::new(),
+            },
+            cpu: CpuInfo {
+                vendor_id: String::new(),
+                family: 0,
+                model: 0,
+                model_name: String::new(),
+            },
+        }
+    }
+
+    /// One bootable kernel with `dep` as its `modules.dep`.
+    fn kernel_facts(release: &str, dep: &str) -> SystemFacts {
+        SystemFacts {
+            kernels: Ok(vec![BootKernel {
+                release: release.to_string(),
+                version: KernelVersion::from_release(release),
+                modules: Ok(ModuleIndex::parse(release, dep, "")),
+            }]),
+            packages: Ok(BTreeSet::from(["t-camera-dkms".to_string()])),
+            notes: Vec::new(),
+        }
+    }
+
+    /// The plan for the droplet `cam` the state records applied whole at
+    /// the shipped version, on a machine with `system`.
+    fn plan_for_applied(system: &SystemFacts) -> Plan {
+        let mut state = State::new();
+        state.add_droplet(applied("cam"));
+        plan(
+            &found(dkms_droplet()),
+            &no_hardware(),
+            system,
+            &state,
+            Edition::Community,
+        )
+        .unwrap()
+    }
+
+    // An applied droplet whose module is not built for a kernel of its
+    // series is a repair from its recorded version, not "already applied".
+    #[test]
+    fn test_plan_repairs_an_applied_droplet_whose_module_is_not_built() {
+        let planned = plan_for_applied(&kernel_facts("7.3.6-arch1-2", ""));
+        assert!(planned.already_applied.is_empty());
+        assert_eq!(planned.steps.len(), 1);
+        let step = &planned.steps[0];
+        assert_eq!(step.name, "cam");
+        assert_eq!(step.action, DropletAction::Repair);
+        assert_eq!(step.from_version, Some(1));
+        assert_eq!(step.version, 1);
+        // The package is there already, so the step adds none of it.
+        assert_eq!(step.packages_present, ["t-camera-dkms"]);
+        assert!(step.packages_to_add.is_empty());
+    }
+
+    // No step when the module is built, and none when no kernel is of the
+    // series (not repairable on the machine) or the kernels cannot be read.
+    #[test]
+    fn test_plan_leaves_an_applied_droplet_alone_but_for_a_module_not_built() {
+        let unreadable = SystemFacts {
+            kernels: Err("too many kernels".to_string()),
+            packages: Ok(BTreeSet::new()),
+            notes: Vec::new(),
+        };
+        for system in [
+            kernel_facts("7.3.6-arch1-2", BUILT_DEP),
+            kernel_facts("7.4.1-arch1-1", ""),
+            unreadable,
+        ] {
+            let planned = plan_for_applied(&system);
+            assert!(planned.steps.is_empty(), "{:?}", planned.steps);
+            assert_eq!(planned.already_applied, ["cam"]);
+        }
+    }
+
+    // The repair is for a droplet the state records: one it does not
+    // record is an install, built or not, and a droplet with no
+    // `kernel.dkms_built` is never repaired for a module.
+    #[test]
+    fn test_plan_install_and_plain_droplets_are_not_changed() {
+        let system = kernel_facts("7.3.6-arch1-2", "");
+        let fresh = plan(
+            &found(dkms_droplet()),
+            &no_hardware(),
+            &system,
+            &State::new(),
+            Edition::Community,
+        )
+        .unwrap();
+        assert_eq!(fresh.steps.len(), 1);
+        assert_eq!(fresh.steps[0].action, DropletAction::Install);
+        assert_eq!(fresh.steps[0].from_version, None);
+
+        let plain = Droplet::from_yaml_str(
+            "name: cam\nversion: 1\ndescription: \"test\"\n\
+             selectors:\n  - type: pci\n    vendor: \"ffff\"\n    not: true\n",
+            Path::new("droplet.yaml"),
+        )
+        .unwrap();
+        let mut state = State::new();
+        state.add_droplet(applied("cam"));
+        let planned = plan(
+            &found(plain),
+            &no_hardware(),
+            &system,
+            &state,
+            Edition::Community,
+        )
+        .unwrap();
+        assert!(planned.steps.is_empty());
+        assert_eq!(planned.already_applied, ["cam"]);
     }
 }

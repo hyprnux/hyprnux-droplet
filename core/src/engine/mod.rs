@@ -106,6 +106,39 @@ mod tests {
         }
     }
 
+    // Every start of pacman takes one of the three fixed option lists: the
+    // install, the reinstall (the same without `--needed`, so that the
+    // hooks of an installed package run again) and the removal. Each ends
+    // with `--`, and none holds an option that widens what pacman may do.
+    #[test]
+    fn test_pacman_takes_only_the_fixed_option_lists() {
+        use super::packages::{INSTALL_ARGS, REINSTALL_ARGS, REMOVE_ARGS};
+        let code: String = engine_code()
+            .into_iter()
+            .filter(|(file, _)| file.ends_with("/packages.rs"))
+            .map(|(_, code)| code)
+            .collect();
+        let call = "self.run(&";
+        let used: Vec<&str> = code
+            .match_indices(call)
+            .map(|(at, _)| code[at + call.len()..].split(',').next().unwrap())
+            .collect();
+        assert_eq!(
+            used.join(" "),
+            "INSTALL_ARGS REMOVE_ARGS REINSTALL_ARGS REMOVE_ARGS"
+        );
+        assert!(INSTALL_ARGS.contains(&"--needed"));
+        assert!(!REINSTALL_ARGS.contains(&"--needed"));
+        assert!(!REMOVE_ARGS.contains(&"--needed"));
+        for list in [&INSTALL_ARGS[..], &REINSTALL_ARGS[..], &REMOVE_ARGS[..]] {
+            assert_eq!(list.last(), Some(&"--"));
+            assert!(list.contains(&"--noconfirm"));
+            for forbidden in ["-y", "-u", "-s", "-c", "-dd", "--overwrite", "-Sy", "-Syu"] {
+                assert!(!list.contains(&forbidden), "{list:?}");
+            }
+        }
+    }
+
     // The inhibitor `op` holds is started by its fixed absolute path, and so
     // is the program it runs; nothing builds either path from the
     // environment, and the engine names no other program.

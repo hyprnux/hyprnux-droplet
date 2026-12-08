@@ -2,12 +2,12 @@
 //!
 //! pacman is started by its fixed path [`PACMAN`] only, with fixed options
 //! and `--` before the names, which are [`PackageName`]s (none starts with
-//! `-`): [`INSTALL_ARGS`] and [`REMOVE_ARGS`], never `-y`, `-u`, `-s`, `-c`,
-//! `-dd` or `--overwrite`. Its environment is cleared, then [`PACMAN_ENV`]
-//! only; its folder is `/`, its input `/dev/null`, its outputs inherited;
-//! there is no time limit. The engine's own descriptors (lock, journal,
-//! staging) are all close-on-exec, so pacman inherits none. Signals sent
-//! to the engine meanwhile are noted, never ignored ([`signals`]).
+//! `-`): [`INSTALL_ARGS`], [`REINSTALL_ARGS`] and [`REMOVE_ARGS`], never `-y`,
+//! `-u`, `-s`, `-c`, `-dd` or `--overwrite`. Its environment is cleared, then
+//! [`PACMAN_ENV`] only; its folder is `/`, its input `/dev/null`, its outputs
+//! inherited; there is no time limit. The engine's own descriptors (lock,
+//! journal, staging) are all close-on-exec, so pacman inherits none. Signals
+//! sent to the engine meanwhile are noted, never ignored ([`signals`]).
 //!
 //! Which packages an install added is read from the pacman local database
 //! before and after it, never by `pacman -Q`: only those are
@@ -26,7 +26,7 @@ use crate::core::system;
 use crate::core::types::PackageName;
 use crate::engine::journal::PackageStep;
 use crate::engine::signals::Noting;
-use crate::error::DropletError;
+use crate::error::{package_list, DropletError};
 
 /// The only package manager the engine starts.
 pub const PACMAN: &str = "/usr/bin/pacman";
@@ -34,6 +34,9 @@ pub const PACMAN: &str = "/usr/bin/pacman";
 pub const PACMAN_ENV: [(&str, &str); 2] = [("PATH", "/usr/bin"), ("LC_ALL", "C")];
 /// Options of an install, before the names.
 pub const INSTALL_ARGS: [&str; 4] = ["-S", "--needed", "--noconfirm", "--"];
+/// Options of a reinstall, before the names: no `--needed`, so that pacman
+/// installs the package again and runs its hooks, DKMS build included.
+pub const REINSTALL_ARGS: [&str; 3] = ["-S", "--noconfirm", "--"];
 /// Options of a removal, before the names.
 pub const REMOVE_ARGS: [&str; 3] = ["-R", "--noconfirm", "--"];
 
@@ -135,6 +138,45 @@ impl Pacman {
         })
     }
 
+    /// Installs `names` again, which are all installed already, so that
+    /// their hooks run once more: a DKMS package then builds its modules
+    /// for every kernel with headers. The point is the hooks, never a new
+    /// package: a name that is not in the database refuses the whole step
+    /// before pacman starts, and so does a database that cannot be read.
+    /// Nothing was added, so nothing is rolled back when pacman fails; a
+    /// signal noted while it runs makes the step fail the way
+    /// [`Pacman::install`] does.
+    pub fn reinstall(&self, names: &[PackageName]) -> Result<(), DropletError> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let installed = self.installed()?;
+        let absent: Vec<PackageName> = names
+            .iter()
+            .filter(|name| !installed.contains(name.as_str()))
+            .cloned()
+            .collect();
+        if !absent.is_empty() {
+            return Err(DropletError::PacmanFailed {
+                action: "-S",
+                status: format!("{} not installed", package_list(&absent)),
+                outcome: "pacman was not started: a reinstall never installs a new package"
+                    .to_string(),
+            });
+        }
+        let noting = Noting::start()?;
+        let status = match self.run(&REINSTALL_ARGS, names) {
+            Ok(status) if status.success() && noting.noted().is_none() => return Ok(()),
+            Ok(status) => describe(status, noting.noted()),
+            Err(e) => format!("{} not started: {e}", self.program.display()),
+        };
+        Err(DropletError::PacmanFailed {
+            action: "-S",
+            status,
+            outcome: "nothing was added, so nothing is rolled back".to_string(),
+        })
+    }
+
     /// Removes `names`, which an install recorded as added, and returns
     /// those already absent from the database: they count as removed and
     /// never reach pacman, so a disable can be run again. A
@@ -195,6 +237,10 @@ impl PackageStep for Pacman {
     fn install(&self, names: &[PackageName]) -> Result<Vec<PackageName>, DropletError> {
         Pacman::install(self, names)
     }
+
+    fn reinstall(&self, names: &[PackageName]) -> Result<(), DropletError> {
+        Pacman::reinstall(self, names)
+    }
 }
 
 /// The names asked for that were absent before and present after.
@@ -230,9 +276,11 @@ mod tests {
     use crate::core::types::{DropletName, KernelVersion, ModuleName};
     use crate::engine::atomic_write::{OwnerPolicy, Writer};
     use crate::engine::disable::disable_droplet;
+    use crate::engine::install::apply;
     use crate::engine::journal::{apply_droplet, Carried, DropletWrites, JOURNAL_FILE};
+    use crate::engine::operation::is_interruption;
     use crate::engine::signals::serial;
-    use crate::engine::state::{DropletStatus, State};
+    use crate::engine::state::{AppliedDroplet, DropletStatus, State};
     use crate::test_dirs::scratch;
     use std::ffi::CString;
     use std::fs::{self, File, OpenOptions, Permissions};
@@ -388,7 +436,8 @@ mod tests {
     }
 
     // `--` comes before the names, a name starting with `-`
-    // cannot be built, and no call carries a forbidden option.
+    // cannot be built, and no call, a reinstall included, carries a
+    // forbidden option.
     #[test]
     fn test_fixed_options_then_names() {
         let _serial = serial();
@@ -399,8 +448,10 @@ mod tests {
             .install(&[package("n1"), package("n2")])
             .unwrap();
         fake.pacman().remove(&[package("n1")]).unwrap();
+        fake.pacman().reinstall(&[package("n2")]).unwrap();
         let calls = fake.calls("arg");
         assert_eq!(calls[1], args(&["-R", "--noconfirm", "--", "n1"]));
+        assert_eq!(calls[2], args(&["-S", "--noconfirm", "--", "n2"]));
         for call in &calls {
             let dashes = call.iter().position(|a| a == "--").unwrap();
             assert!(
@@ -733,7 +784,7 @@ mod tests {
         let w = fake.writer();
         let lock = w.lock().unwrap();
         let mut state = State::new();
-        let outcome = crate::engine::install::apply(
+        let outcome = apply(
             &w,
             &lock,
             &mut state,
@@ -760,7 +811,7 @@ mod tests {
         let w = fake.writer();
         let lock = w.lock().unwrap();
         let mut state = State::new();
-        let outcome = crate::engine::install::apply(
+        let outcome = apply(
             &w,
             &lock,
             &mut state,
@@ -778,7 +829,7 @@ mod tests {
         let w = fake.writer();
         let lock = w.lock().unwrap();
         let mut state = State::new();
-        let outcome = crate::engine::install::apply(
+        let outcome = apply(
             &w,
             &lock,
             &mut state,
@@ -902,8 +953,10 @@ mod tests {
         drop(lock);
     }
 
-    // The package was there before and nothing is built: pacman
-    // is not started, nothing is removed, the droplet is not recorded.
+    // The package was there before and nothing is built: the install asks
+    // pacman nothing, since it is there, but its hook never ran for this
+    // kernel, so it is installed again, once and without `--needed`. Still
+    // nothing is built: nothing is removed, the droplet is not recorded.
     #[test]
     fn test_present_package_not_built_not_recorded() {
         let _serial = serial();
@@ -923,11 +976,338 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("it added no package"), "{error}");
-        assert!(fake.calls("arg").is_empty());
+        assert_eq!(
+            fake.calls("arg"),
+            [args(&["-S", "--noconfirm", "--", "t-new"])]
+        );
         assert!(fake.installed().contains("t-new"));
         let saved = State::load_under(&fake.root(), &[fake.uid]).unwrap();
         assert!(saved.applied_droplets.is_empty());
         drop(lock);
+    }
+
+    /// The fake's DKMS hook that builds hm1092 only for a reinstall: pacman
+    /// asked for `--needed` is an install, and its hook is not what the
+    /// check waits for here.
+    const BUILDS_ON_REINSTALL: &str = concat!(
+        "case \" $* \" in *\" --needed \"*) ;; *) ",
+        "printf 'updates/dkms/hm1092.ko.zst:\\n' >> ",
+        "\"$root/usr/lib/modules/7.3.6-arch1-2/modules.dep\" ;; esac"
+    );
+
+    // The DKMS package is installed already and the module is not built
+    // for the kernel: the apply installs it again without `--needed`, its
+    // hook builds the module, the check passes and the droplet is applied
+    // with nothing recorded as added.
+    #[test]
+    fn test_installed_dkms_package_is_reinstalled_then_applied() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-reinstall-", 0, 0, BUILDS_ON_REINSTALL);
+        fake.add_installed("t-dkms");
+        boot_kernel(&fake, "7.3.6-arch1-2", "");
+        let w = fake.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        let applied = apply_droplet(
+            &w,
+            &lock,
+            &mut state,
+            &writes_built(&["t-dkms"]),
+            &fake.pacman(),
+        )
+        .unwrap();
+        assert_eq!(applied.status, DropletStatus::Applied);
+        assert!(applied.packages_added.is_empty());
+        assert_eq!(
+            fake.calls("arg"),
+            [args(&["-S", "--noconfirm", "--", "t-dkms"])]
+        );
+        assert!(fake.installed().contains("t-dkms"));
+        drop(lock);
+    }
+
+    // Only the DKMS packages are installed again: a package that is not
+    // named `*-dkms` stays as it is while one is.
+    #[test]
+    fn test_only_the_dkms_packages_are_reinstalled() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-only-dkms-", 0, 0, BUILDS_ON_REINSTALL);
+        fake.add_installed("t-dkms");
+        fake.add_installed("t-stack");
+        boot_kernel(&fake, "7.3.6-arch1-2", "");
+        let w = fake.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        apply_droplet(
+            &w,
+            &lock,
+            &mut state,
+            &writes_built(&["t-stack", "t-dkms"]),
+            &fake.pacman(),
+        )
+        .unwrap();
+        assert_eq!(
+            fake.calls("arg"),
+            [args(&["-S", "--noconfirm", "--", "t-dkms"])]
+        );
+        drop(lock);
+    }
+
+    // The first install adds the DKMS package: pacman's hook has just run
+    // for every kernel, so it is not installed again. The module is not
+    // built, the package it added is removed and the droplet is refused.
+    #[test]
+    fn test_a_dkms_package_just_added_is_not_reinstalled() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-just-added-", 0, 0, BUILDS_ON_REINSTALL);
+        boot_kernel(&fake, "7.3.6-arch1-2", "");
+        let w = fake.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        let error = apply_droplet(
+            &w,
+            &lock,
+            &mut state,
+            &writes_built(&["t-dkms"]),
+            &fake.pacman(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("hm1092 not built"), "{error}");
+        assert_eq!(
+            fake.calls("arg"),
+            [
+                args(&["-S", "--needed", "--noconfirm", "--", "t-dkms"]),
+                args(&["-R", "--noconfirm", "--", "t-dkms"])
+            ]
+        );
+        assert!(!fake.installed().contains("t-dkms"));
+        drop(lock);
+    }
+
+    /// The state of a machine that records droplet `t` applied whole with
+    /// its DKMS package `t-dkms`, which it added.
+    fn recorded_with_dkms() -> State {
+        let mut state = State::new();
+        state.add_droplet(AppliedDroplet {
+            name: droplet_t(),
+            version: 1,
+            applied_at: chrono::Utc::now(),
+            patches: Vec::new(),
+            packages_added: vec![package("t-dkms")],
+            packages_listed: Vec::new(),
+            repo: "official".to_string(),
+            files: Vec::new(),
+            dirs: Vec::new(),
+            status: DropletStatus::Applied,
+            run: String::new(),
+        });
+        state
+    }
+
+    // A repair of an applied droplet whose module is not built for the
+    // kernel: its DKMS package, carried over from the record and so not
+    // added by this run, is installed again, and the droplet stays applied.
+    #[test]
+    fn test_repair_reinstalls_the_carried_dkms_package() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-repair-", 0, 0, BUILDS_ON_REINSTALL);
+        fake.add_installed("t-dkms");
+        boot_kernel(&fake, "7.3.6-arch1-2", "");
+        let w = fake.writer();
+        let lock = w.lock().unwrap();
+        let mut state = recorded_with_dkms();
+        let command = "a".repeat(32);
+        let outcome = apply(
+            &w,
+            &lock,
+            &mut state,
+            &[writes_built(&["t-dkms"])],
+            &fake.pacman(),
+            &command,
+        );
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert_eq!(
+            fake.calls("arg"),
+            [args(&["-S", "--noconfirm", "--", "t-dkms"])]
+        );
+        let saved = State::load_under(&fake.root(), &[fake.uid]).unwrap();
+        let kept = saved.get_droplet(&droplet_t()).unwrap();
+        assert_eq!(kept.status, DropletStatus::Applied);
+        assert_eq!(kept.packages_added, vec![package("t-dkms")]);
+        drop(lock);
+    }
+
+    // The same repair when the reinstall does not build the module: the
+    // droplet is recorded partial with its package, which stays installed,
+    // and the error says the module is not built.
+    #[test]
+    fn test_repair_that_builds_nothing_is_recorded_partial() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-repair-par-", 0, 0, "");
+        fake.add_installed("t-dkms");
+        boot_kernel(&fake, "7.3.6-arch1-2", "");
+        let w = fake.writer();
+        let lock = w.lock().unwrap();
+        let mut state = recorded_with_dkms();
+        let command = "a".repeat(32);
+        let outcome = apply(
+            &w,
+            &lock,
+            &mut state,
+            &[writes_built(&["t-dkms"])],
+            &fake.pacman(),
+            &command,
+        );
+        let (name, error) = outcome.failed.first().unwrap();
+        assert_eq!(name, &droplet_t());
+        assert!(error.to_string().contains("hm1092 not built"), "{error}");
+        assert_eq!(
+            fake.calls("arg"),
+            [args(&["-S", "--noconfirm", "--", "t-dkms"])]
+        );
+        assert!(fake.installed().contains("t-dkms"));
+        let saved = State::load_under(&fake.root(), &[fake.uid]).unwrap();
+        let kept = saved.get_droplet(&droplet_t()).unwrap();
+        assert_eq!(kept.status, DropletStatus::Partial);
+        assert_eq!(kept.packages_added, vec![package("t-dkms")]);
+        drop(lock);
+    }
+
+    // A reinstall is pacman without `--needed`, and nothing else changes in
+    // the call: the same fixed options before `--`, the names after it.
+    #[test]
+    fn test_reinstall_is_pacman_without_needed() {
+        let _serial = serial();
+        assert_eq!(REINSTALL_ARGS, ["-S", "--noconfirm", "--"]);
+        let fake = Fake::new("pacman-reinst-", 0, 0, "");
+        fake.add_installed("t-dkms");
+        fake.add_installed("t-more-dkms");
+        fake.pacman()
+            .reinstall(&[package("t-dkms"), package("t-more-dkms")])
+            .unwrap();
+        assert_eq!(
+            fake.calls("arg"),
+            [args(&["-S", "--noconfirm", "--", "t-dkms", "t-more-dkms"])]
+        );
+        for mut env in fake.calls("env") {
+            env.sort();
+            assert_eq!(env, args(&["LC_ALL=C", "PATH=/usr/bin"]));
+        }
+        assert!(fake.calls("cwd").iter().all(|c| c == &args(&["/"])));
+        assert!(fake
+            .calls("stdin")
+            .iter()
+            .all(|c| c == &args(&["/dev/null"])));
+        let installed = fake.installed();
+        assert!(installed.contains("t-dkms") && installed.contains("t-more-dkms"));
+        assert!(fake.pacman().reinstall(&[]).is_ok());
+        assert_eq!(fake.calls("arg").len(), 1);
+    }
+
+    // A name that is not installed refuses the whole reinstall before
+    // pacman starts: a reinstall never installs a new package. A database
+    // that cannot be read refuses it too.
+    #[test]
+    fn test_reinstall_of_a_package_not_installed_is_refused_before_pacman() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-reinst-no-", 0, 0, "");
+        fake.add_installed("t-here");
+        let error = fake
+            .pacman()
+            .reinstall(&[package("t-here"), package("t-gone")])
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "pacman -S failed (t-gone not installed): pacman was not started: a reinstall \
+             never installs a new package"
+        );
+        assert!(fake.calls("arg").is_empty());
+        assert!(!fake.installed().contains("t-gone"));
+
+        fs::remove_dir_all(fake.db()).unwrap();
+        let error = fake.pacman().reinstall(&[package("t-here")]).unwrap_err();
+        assert!(
+            matches!(error, DropletError::PackageDbUnreadable(_)),
+            "{error}"
+        );
+        assert!(fake.calls("arg").is_empty());
+    }
+
+    // A failed reinstall says how pacman ended, removes nothing (nothing
+    // was added), is not retried, and the packages stay installed.
+    #[test]
+    fn test_failed_reinstall_removes_nothing() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-reinst-fa-", 1, 0, "");
+        fake.add_installed("t-dkms");
+        let error = fake.pacman().reinstall(&[package("t-dkms")]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "pacman -S failed (exit 1): nothing was added, so nothing is rolled back"
+        );
+        assert!(!is_interruption(&error));
+        assert_eq!(fake.calls("arg").len(), 1);
+        assert!(fake.installed().contains("t-dkms"));
+    }
+
+    // While pacman reinstalls, SIGINT to the engine is noted: the engine
+    // waits for pacman, and once it ends, with an error or not, the step
+    // fails with the interruption error an install gives. Same method as
+    // the install's test: pacman blocks on a FIFO the test holds.
+    #[test]
+    fn test_signal_noted_while_reinstalling_is_an_interruption() {
+        let _serial = serial();
+        let hook = "printf 'pid %s\\n' \"$$\" > \"$top/ready\"\n\
+                    read -r code < \"$top/hold\"\n\
+                    exit \"$code\"";
+        for code in ["1", "0"] {
+            let fake = Fake::new("pacman-reinst-sig-", 0, 0, hook);
+            fake.add_installed("t-dkms");
+            make_fifo(&fake.path("ready"));
+            make_fifo(&fake.path("hold"));
+            let mut ready = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(fake.path("ready"))
+                .unwrap();
+            let (root, program) = (fake.root(), fake.path("bin/pacman"));
+            let end = fake.path("ready");
+            let run = std::thread::spawn(move || {
+                let _end = EndOnDrop(end);
+                let pacman = Pacman::with_program(&program, &root);
+                pacman
+                    .reinstall(&[package("t-dkms")])
+                    .map_err(|e| (is_interruption(&e), e.to_string()))
+            });
+
+            let line = read_line(&mut ready);
+            assert!(line.starts_with("pid "), "pacman did not start: {line}");
+            // SAFETY: raise(3) signals this thread, and returns once the
+            // handler has run: the signal is noted before pacman is let go.
+            let rc = unsafe { libc::raise(libc::SIGINT) };
+            assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+            assert!(!run.is_finished(), "the engine did not wait for pacman");
+            OpenOptions::new()
+                .write(true)
+                .open(fake.path("hold"))
+                .unwrap()
+                .write_all(format!("{code}\n").as_bytes())
+                .unwrap();
+
+            let (interrupted, text) = run.join().unwrap().unwrap_err();
+            assert!(interrupted, "{text}");
+            assert_eq!(
+                text,
+                format!(
+                    "pacman -S failed (exit {code}; signal {} noted while it ran): \
+                     nothing was added, so nothing is rolled back",
+                    libc::SIGINT
+                )
+            );
+            assert!(fake.installed().contains("t-dkms"));
+            assert_eq!(fake.calls("arg").len(), 1);
+        }
     }
 
     // Pacman, started by a run that holds the lock and journals,

@@ -100,7 +100,8 @@ pub struct KernelSpec {
     /// Each must have no copy outside the kernel tree in `modules.dep`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modules_not_external: Vec<ModuleName>,
-    /// Checked by the install once the packages are in, never by the plan:
+    /// Checked by the install once the packages are in. The plan only reads
+    /// it to repair a droplet the state records whose module is not built:
     /// see [`DkmsBuilt`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dkms_built: Option<DkmsBuilt>,

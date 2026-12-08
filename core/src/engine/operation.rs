@@ -25,6 +25,10 @@
 //! leaves a file that says `running` for a process that is still alive, and
 //! `op finish` closes a `running` file only when its process is gone.
 //!
+//! The compatibility report `compat.json` lives in the same folder and goes
+//! through the same checked path and the same lock: the pacman hook writes
+//! it, which wakes the readers that watch the folder.
+//!
 //! The inhibitor keeps the machine from shutting down during the run. `op`
 //! holds it itself, as a child process connected by a pipe: when `op` ends
 //! or dies the pipe closes, the child ends and the lock goes away, so no
@@ -39,6 +43,7 @@ use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::core::compat::CompatReport;
 use crate::engine::atomic_write::random_name;
 use crate::error::DropletError;
 
@@ -48,6 +53,9 @@ pub const SCHEMA: u32 = 1;
 pub const OPERATION_DIR: &str = "/run/hyprnux-droplet";
 /// The operation file, in [`OPERATION_DIR`].
 pub const OPERATION_FILE: &str = "operation.json";
+/// The compatibility report, in [`OPERATION_DIR`]: written by the same
+/// writer, so a change of it wakes the readers that watch the folder.
+pub const COMPAT_FILE: &str = "compat.json";
 /// The largest file written.
 pub const WRITE_MAX_BYTES: usize = 4 * 1024;
 /// The most a reader takes of the file.
@@ -172,8 +180,8 @@ pub struct OperationFile {
     pub result: Option<Verdict>,
 }
 
-/// The time as the file spells it: RFC 3339, UTC, whole seconds, `Z`.
-fn now() -> String {
+/// The time as the files spell it: RFC 3339, UTC, whole seconds, `Z`.
+pub(crate) fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
@@ -338,8 +346,7 @@ impl OperationWriter {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&self.dir)
             .map_err(|source| failed(&shown, "opening the folder", source))?;
-        lock_exclusive(&dir)
-            .map_err(|source| failed(&shown, "locking the folder", source))?;
+        lock_exclusive(&dir).map_err(|source| failed(&shown, "locking the folder", source))?;
         Ok(Some(FolderLock { dir }))
     }
 
@@ -370,20 +377,22 @@ impl OperationWriter {
         Ok(bytes)
     }
 
-    /// Puts `bytes` in place as the operation file (see the module): a new
-    /// name in the folder, opened with `create_new` and no link followed, mode
-    /// `0644` whatever the umask, synced, renamed over the old one, the folder
-    /// synced. This is the one place that replaces the file, and it asks for
-    /// the folder's guard, so that nothing replaces it without the lock.
-    fn store(&self, guard: &FolderLock, bytes: &[u8]) -> Result<(), DropletError> {
-        let shown = self.path().display().to_string();
+    /// Puts `bytes` in place as the file `file_name` of the folder (see the
+    /// module): a new name in the folder, opened with `create_new` and no link
+    /// followed, mode `0644` whatever the umask, synced, renamed over the old
+    /// one, the folder synced. This is the one place that replaces a file of
+    /// the folder, and it asks for the folder's guard, so that nothing replaces
+    /// one without the lock.
+    fn store(&self, guard: &FolderLock, file_name: &str, bytes: &[u8]) -> Result<(), DropletError> {
+        let target = self.dir.join(file_name);
+        let shown = target.display().to_string();
         let temp_name = random_name(TEMP_PREFIX)
             .map_err(|source| failed(&shown, "naming the temporary file", source))?;
         let temp = self.dir.join(temp_name);
         let renamed = write_new(&temp, bytes)
             .map_err(|source| failed(&shown, "writing the temporary file", source))
             .and_then(|()| {
-                fs::rename(&temp, self.path())
+                fs::rename(&temp, &target)
                     .map_err(|source| failed(&shown, "renaming the file", source))
             });
         if let Err(error) = renamed {
@@ -406,7 +415,7 @@ impl OperationWriter {
     pub fn write(&self, file: &OperationFile) -> Result<(), DropletError> {
         let bytes = self.encode(file)?;
         let guard = self.lock_for_write()?;
-        self.store(&guard, &bytes)
+        self.store(&guard, OPERATION_FILE, &bytes)
     }
 
     /// Writes `file` unless the file in place says `running` for a process
@@ -423,8 +432,33 @@ impl OperationWriter {
         if current.is_some_and(|current| runs_live(&current)) {
             return Ok(false);
         }
-        self.store(&guard, &bytes)?;
+        self.store(&guard, OPERATION_FILE, &bytes)?;
         Ok(true)
+    }
+
+    /// Writes `report` as `compat.json` through the same checked path and
+    /// the same lock as [`Self::write`]. A report that would pass 4 KiB is
+    /// cut to the droplets that fit, the first ones kept: a file that says
+    /// less is better than none, and the hook must never fail for its size.
+    pub fn write_compat(&self, report: &CompatReport) -> Result<(), DropletError> {
+        let mut report = report.clone();
+        let bytes = loop {
+            let mut bytes = serde_json::to_vec(&report)?;
+            bytes.push(b'\n');
+            if bytes.len() <= WRITE_MAX_BYTES || report.droplets.is_empty() {
+                break bytes;
+            }
+            report.droplets.pop();
+        };
+        if bytes.len() > WRITE_MAX_BYTES {
+            let shown = self.dir.join(COMPAT_FILE).display().to_string();
+            return Err(refused(
+                &shown,
+                format!("the file would be {} bytes, over 4 KiB", bytes.len()),
+            ));
+        }
+        let guard = self.lock_for_write()?;
+        self.store(&guard, COMPAT_FILE, &bytes)
     }
 
     /// The operation file, if there is one: from a clean folder, a regular
@@ -488,7 +522,7 @@ impl OperationWriter {
         match self.read_file()? {
             Some(mut file) if file.state == RunState::Running && !pid_alive(file.pid) => {
                 file.finish(Verdict::Interrupted);
-                self.store(&guard, &self.encode(&file)?)?;
+                self.store(&guard, OPERATION_FILE, &self.encode(&file)?)?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -692,6 +726,7 @@ impl Drop for Inhibitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::compat::{CompatCode, CompatEntry};
     use crate::core::types::DropletName;
     use crate::engine::atomic_write::is_random_name;
     use crate::test_dirs::scratch;
@@ -1020,6 +1055,110 @@ mod tests {
         assert!(!writer.path().exists());
     }
 
+    /// A report of `count` droplets, each with two codes.
+    fn compat_sample(count: usize) -> CompatReport {
+        CompatReport {
+            schema: 1,
+            checked_at: "2026-12-07T09:30:00Z".to_string(),
+            droplets: (0..count)
+                .map(|n| CompatEntry {
+                    name: format!("droplet-number-{n:04}"),
+                    compat: vec![CompatCode::ModuleNotBuilt, CompatCode::ModuleMissing],
+                })
+                .collect(),
+        }
+    }
+
+    // The report is written like the operation file: the folder made
+    // `0755`, the file `0644` and readable back, no temporary file left, and
+    // the operation file next to it untouched.
+    #[test]
+    fn test_write_compat_makes_a_0644_file_in_a_clean_folder() {
+        let (dir, uid) = bench();
+        let writer = writer_in(&dir, uid);
+        let folder = dir.path().join("hyprnux-droplet");
+        writer.write(&sample()).unwrap();
+        let report = compat_sample(2);
+        writer.write_compat(&report).unwrap();
+        let path = folder.join(COMPAT_FILE);
+        assert_eq!(COMPAT_FILE, "compat.json");
+        let meta = fs::metadata(&path).unwrap();
+        assert_eq!(meta.mode() & 0o7777, 0o644);
+        assert_eq!(meta.uid(), uid);
+        assert_eq!(names_in(&folder), ["compat.json", "operation.json"]);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.ends_with('\n') && text.len() <= WRITE_MAX_BYTES);
+        assert_eq!(serde_json::from_str::<CompatReport>(&text).unwrap(), report);
+        assert_eq!(writer.read().unwrap(), Some(sample()));
+
+        let next = compat_sample(1);
+        writer.write_compat(&next).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(serde_json::from_str::<CompatReport>(&text).unwrap(), next);
+        assert_eq!(names_in(&folder), ["compat.json", "operation.json"]);
+    }
+
+    // A folder that is not clean gets no report either: a link, another
+    // owner, a group or other write; nothing is left behind.
+    #[test]
+    fn test_write_compat_in_an_unclean_folder_writes_nothing() {
+        let (dir, uid) = bench();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::set_permissions(&real, Permissions::from_mode(0o755)).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let refusals = [
+            (OperationWriter::new(link, uid), "not a real folder"),
+            (
+                OperationWriter::new(real.clone(), uid + 1),
+                "belongs to user",
+            ),
+        ];
+        for (writer, why) in refusals {
+            match writer.write_compat(&compat_sample(1)) {
+                Err(DropletError::WriteRefused { reason, .. }) => {
+                    assert!(reason.contains(why), "{reason}")
+                }
+                other => panic!("expected a refusal ({why}), got {other:?}"),
+            }
+        }
+        for mode in [0o775, 0o757, 0o777] {
+            fs::set_permissions(&real, Permissions::from_mode(mode)).unwrap();
+            let writer = OperationWriter::new(real.clone(), uid);
+            match writer.write_compat(&compat_sample(1)) {
+                Err(DropletError::WriteRefused { reason, .. }) => {
+                    assert!(reason.contains("can write"), "{mode:o}: {reason}")
+                }
+                other => panic!("expected a refusal for {mode:o}, got {other:?}"),
+            }
+        }
+        assert!(names_in(&real).is_empty(), "{:?}", names_in(&real));
+    }
+
+    // A report over 4 KiB is cut, never refused: the first droplets that
+    // fit are kept, in order, and one more would not have fit.
+    #[test]
+    fn test_write_compat_cuts_a_big_report_to_fit() {
+        let (dir, uid) = bench();
+        let writer = writer_in(&dir, uid);
+        let full = compat_sample(200);
+        let size = |report: &CompatReport| serde_json::to_vec(report).unwrap().len() + 1;
+        assert!(size(&full) > WRITE_MAX_BYTES);
+        writer.write_compat(&full).unwrap();
+        let path = dir.path().join("hyprnux-droplet").join(COMPAT_FILE);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.len() <= WRITE_MAX_BYTES, "{}", text.len());
+        let written = serde_json::from_str::<CompatReport>(&text).unwrap();
+        let kept = written.droplets.len();
+        assert!(kept > 0 && kept < 200, "{kept}");
+        assert_eq!(written.droplets, full.droplets[..kept]);
+        assert_eq!(written.checked_at, full.checked_at);
+        let mut one_more = full.clone();
+        one_more.droplets.truncate(kept + 1);
+        assert!(size(&one_more) > WRITE_MAX_BYTES);
+    }
+
     // The reader refuses a link, a folder, another owner, a file over
     // 64 KiB and text that is not the file; it says nothing for no file.
     #[test]
@@ -1238,8 +1377,8 @@ mod tests {
         assert!(free(&folder));
     }
 
-    // No write skips the lock: the one call that replaces the file is in the
-    // function that asks for the folder's guard, and the three ways of writing
+    // No write skips the lock: the one call that replaces a file is in the
+    // function that asks for the folder's guard, and the four ways of writing
     // each take the lock before they call it.
     #[test]
     fn test_the_file_is_replaced_only_under_the_folder_lock() {
@@ -1250,9 +1389,14 @@ mod tests {
         let start = code[..at].rfind("\n    fn ").unwrap();
         let signature = &code[start..start + code[start..].find('{').unwrap()];
         assert!(signature.contains("&FolderLock"), "{signature}");
-        assert_eq!(code.matches(".store(").count(), 3);
+        assert_eq!(code.matches(".store(").count(), 4);
         assert_eq!(code.matches("lock_folder(").count(), 3);
-        for name in ["write", "write_unless_live", "close_if_running"] {
+        for name in [
+            "write",
+            "write_unless_live",
+            "write_compat",
+            "close_if_running",
+        ] {
             let start = code.find(&format!("pub fn {name}(")).unwrap();
             let body = &code[start..start + code[start..].find("\n    }\n").unwrap()];
             let lock = body.find("self.lock_").unwrap_or_else(|| panic!("{name}"));

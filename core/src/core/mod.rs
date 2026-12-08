@@ -1,3 +1,4 @@
+pub mod compat;
 pub mod devices;
 pub mod discovery;
 pub mod droplet;
