@@ -167,7 +167,11 @@ readable by every user): `vendor` is the system vendor, `model` the product
 name, `version` the product version (on many laptops the name printed on the
 box), `family` the product line. An empty text and the placeholders firmware
 vendors leave behind (`Default string`, `To Be Filled By O.E.M.`, and the
-like) are `null`. Settings shows `family`, then `version`, then `model`.
+like) are `null`. Each text is cleaned like the texts of the devices: control
+characters and invisible format characters (soft hyphens, zero-width
+characters, direction marks and isolates, invisible operators, tags) are
+removed, the ends are trimmed and the text is cut to 128 bytes, so that it is
+safe to print as it is. Settings shows `family`, then `version`, then `model`.
 
 The machine block never holds the BIOS version, the CPU, a serial number or a
 UUID. This is also why `inventory --json` gives the vendor and the model while
@@ -297,7 +301,10 @@ command-line interface for people (`install`, `disable` and `undo` are).
 
 `/run/hyprnux-droplet/operation.json`, schema 1. Only `op` writes it; the
 engine keeps one file, for the operation in progress or the last one since the
-boot. The file is a single JSON object, the keys always in this order:
+boot. Only the operation that holds the run lock writes its progress there;
+an operation that is refused (see below) writes its closed file only when the
+file in place does not say `running` for a process that is alive. The file is
+a single JSON object, the keys always in this order:
 
 | Key | Type | Meaning |
 |-----|------|---------|
@@ -321,9 +328,9 @@ every other result. The results mean:
 |----------|---------|
 | `ok` | Everything asked was done. |
 | `partial` | A droplet of the run is left `partial`: trying again may finish it. |
-| `busy` | Another run (a command line, the first-boot script) holds the run lock. Nothing was changed. |
+| `busy` | Another run (a command line, the first-boot script) holds the run lock. Nothing was changed. The file says so only when no live operation's file says `running`. |
 | `not_applicable` | The droplet cannot work on this machine, whatever is tried again (no kernel of the series it covers). |
-| `refused` | Refused before anything was written: a name that is not a droplet name, a droplet that is not applied or that another applied droplet requires, nothing to undo, an install the engine will not make. |
+| `refused` | Refused before anything was written: a name that is not a droplet name, a droplet that is not applied or that another applied droplet requires, nothing to undo, an install the engine will not make. A name that is not a droplet name is refused before the lock is taken, and then the file says so only when no live operation's file says `running`. |
 | `failed` | Anything else. |
 | `interrupted` | Stopped by a signal (the unit was stopped) noted while pacman ran. The engine let pacman end, then went back as it does for any failed run; `droplets` says what was in the run. |
 
@@ -338,11 +345,20 @@ The file is written like this, so that a reader never sees half of it:
   it says so on its standard error and the operation goes on without a file;
 - the file is written to a new name in that folder, synced, then renamed over
   `operation.json`, and the folder is synced. Mode 0644, at most 4 KiB.
-- `op` writes the file at once (`state: running`, `step: queued`), before it
-  checks the name or takes the lock, so that even an operation that is
-  refused or busy leaves its result there. It is rewritten at each change: the
-  run is planned, a droplet ends, the operation ends. The final write happens
-  while `op` still holds the run lock.
+- every write, and every check that decides one, is made under an exclusive
+  lock of the folder (`flock` on its descriptor, held for the milliseconds a
+  write takes), so two processes never replace the file at the same time;
+- `op` checks the name, then takes the run lock, and only then writes the file
+  (`state: running`, `step: queued`). It is rewritten at each change: the run
+  is planned, a droplet ends, the operation ends. The final write happens
+  while `op` still holds the run lock;
+- an `op` that stops before it holds the run lock (a name that is not a
+  droplet name, then `refused`; a run lock another run holds, then `busy`)
+  writes its closed file only when the file in place does not say `running`
+  for a process that is alive. When one does, that file is left exactly as it
+  is, so that Settings keeps seeing the operation in progress; the refused
+  `op` still exits 1 and says why on its standard error. A `running` file
+  whose process is gone, a closed file and a missing file are replaced.
 
 A reader accepts a regular file only, owned by root, of at most 64 KiB, and
 reads it without following links. Settings reads nothing else of the engine:
@@ -359,7 +375,7 @@ All of them need root and none of them takes an option.
 | `/usr/bin/hyprnux-droplet op install <name>` | Installs `<name>` and the droplets it requires, and writes the file from the first moment to the last. Also the way to retry a `partial` droplet. |
 | `/usr/bin/hyprnux-droplet op remove <name>` | Disables `<name>`. Refused (`refused`) when it is not applied or when an applied or partial droplet requires it. |
 | `/usr/bin/hyprnux-droplet op undo` | Reverts the last install, as `undo` does (the `last_run` of the inventory says what that is). |
-| `/usr/bin/hyprnux-droplet op finish` | For `ExecStopPost`. Does nothing when the file is already closed. When it still says `running`, closes it as `failed` with `result: interrupted` and `finished_at`. Never touches the journal and always exits 0. |
+| `/usr/bin/hyprnux-droplet op finish` | For `ExecStopPost`, which runs once `op` has ended. Does nothing when the file is already closed, or when it says `running` for a process that is still alive (a run that goes on). When it says `running` for a process that is gone, closes it as `failed` with `result: interrupted` and `finished_at`. Never touches the journal and always exits 0. |
 | `/usr/bin/hyprnux-droplet resume` | For `hyprnux-droplet-resume.service`: replays the journal a cut left, if there is one, otherwise says so and does nothing. |
 
 Rules for `op`:
@@ -368,18 +384,24 @@ Rules for `op`:
   variable the engine looks at is `HYPRNUX_EDITION`, as `install` does, and
   only to check it against the machine's edition file when it is set.
   `--dry-run` is refused (`op` has no preview).
-- The name is checked again (`^[a-z0-9][a-z0-9_-]{0,63}$`). A name that fails
-  gives `result: refused`.
-- `op` takes the engine's run lock and keeps it until it exits. When it is
-  already held, `op` writes `result: busy` at once and exits 1. A journal a
-  cut run left is replayed first, after the lock, as every run does.
+- The order is: the name, the run lock, then the file. The name is checked
+  again (`^[a-z0-9][a-z0-9_-]{0,63}$`). A name that fails gives
+  `result: refused`, written as said above, and exit 1.
+- `op` takes the engine's run lock, alone, right after the name, and keeps it
+  until it exits. When it is already held, `op` writes `result: busy`, as
+  said above, and exits 1. With the lock held it writes the file, starts the
+  inhibitor, then reads the state and replays a journal a cut run left, as
+  every run does after the lock.
 - `op` holds a blocking shutdown inhibitor for the whole run: a child
   `/usr/bin/systemd-inhibit --what=shutdown --mode=block --who=hyprnux-droplet
   --why=<reason> /usr/bin/cat`, connected by a pipe, which ends when `op`
   exits or dies. The reason is "Modification des droplets en cours" when the
   `LANG` of `/etc/locale.conf` starts with `fr`, and "Changing hardware
   droplets" otherwise. When the inhibitor cannot start, `op` says so on its
-  standard error and goes on.
+  standard error and goes on. The child's own standard error is `op`'s, so
+  what `systemd-inhibit` says (the login manager refusing, for one) reaches
+  the journal of the unit, and a child that has ended with a failure by the
+  end of the run is said on standard error too.
 - A SIGINT (the stop of the unit) is noted: the engine lets the pacman in
   progress end, then goes back as it does for any failed run, and the result
   is `interrupted`. The unit must send it to `op` alone (`KillMode=mixed`,
@@ -395,7 +417,10 @@ Rules for `op`:
 
 - `hyprnux-droplet-resume.service` (enabled by the package): runs
   `hyprnux-droplet resume` at boot when `/etc/hyprnux/droplets/journal.yaml`
-  exists, after the local filesystems and before the first-boot unit.
+  exists, after the local filesystems and before the first-boot unit. The
+  unit has no default dependencies, so the login screen does not wait for
+  it: it runs beside it, and the run lock keeps every other run (a change
+  asked from Settings, the first-boot script) out until the replay has ended.
   A failed replay shows in the failed units, and the journal stays for the
   next boot.
 - `tmpfiles.d/hyprnux-droplet.conf` makes `/run/hyprnux-droplet`

@@ -17,6 +17,14 @@
 //! the old file or the new one, never half of one. It never grows past
 //! 4 KiB; a reader takes at most 64 KiB and follows no link.
 //!
+//! Every write is made under an exclusive lock of the folder (`flock` on its
+//! descriptor, held for the milliseconds a write takes), and every check
+//! that decides a write is made under the same lock. That is what lets an
+//! operation that does not hold the run lock write its refusal without ever
+//! replacing the file of the one that does: `OperationWriter::write_unless_live`
+//! leaves a file that says `running` for a process that is still alive, and
+//! `op finish` closes a `running` file only when its process is gone.
+//!
 //! The inhibitor keeps the machine from shutting down during the run. `op`
 //! holds it itself, as a child process connected by a pipe: when `op` ends
 //! or dies the pipe closes, the child ends and the lock goes away, so no
@@ -26,7 +34,7 @@ use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -314,12 +322,42 @@ impl OperationWriter {
             .map_err(|source| failed(shown, "setting the folder's mode", source))
     }
 
-    /// Writes `file` as the operation file (see the module): a new name in
-    /// the folder, opened with `create_new` and no link followed, mode
-    /// `0644` whatever the umask, synced, renamed over the old one, the
-    /// folder synced. The folder is checked first; one that is not clean is
-    /// an error and nothing is written.
-    pub fn write(&self, file: &OperationFile) -> Result<(), DropletError> {
+    /// The folder, checked and locked exclusively (`flock`, which waits for
+    /// the holder: a lock is held for milliseconds). The descriptor is opened
+    /// `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, after the checks of
+    /// [`Self::check_dir`], and the lock lasts as long as the returned guard.
+    /// `None` when the folder is missing and `create` is not set. Every path
+    /// that writes takes its lock here, so that none can skip it.
+    fn lock_folder(&self, create: bool) -> Result<Option<FolderLock>, DropletError> {
+        if !self.check_dir(create)? {
+            return Ok(None);
+        }
+        let shown = self.dir.display().to_string();
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&self.dir)
+            .map_err(|source| failed(&shown, "opening the folder", source))?;
+        lock_exclusive(&dir)
+            .map_err(|source| failed(&shown, "locking the folder", source))?;
+        Ok(Some(FolderLock { dir }))
+    }
+
+    /// [`Self::lock_folder`] for a write, which makes the folder when it is
+    /// missing, so a missing folder is never the answer.
+    fn lock_for_write(&self) -> Result<FolderLock, DropletError> {
+        match self.lock_folder(true)? {
+            Some(guard) => Ok(guard),
+            None => {
+                let shown = self.dir.display().to_string();
+                Err(refused(&shown, "the folder is missing"))
+            }
+        }
+    }
+
+    /// The bytes of `file`, as written: its JSON and a new line, refused
+    /// whole when they are over 4 KiB.
+    fn encode(&self, file: &OperationFile) -> Result<Vec<u8>, DropletError> {
         let shown = self.path().display().to_string();
         let mut bytes = serde_json::to_vec(file)?;
         bytes.push(b'\n');
@@ -329,11 +367,20 @@ impl OperationWriter {
                 format!("the file would be {} bytes, over 4 KiB", bytes.len()),
             ));
         }
-        self.check_dir(true)?;
+        Ok(bytes)
+    }
+
+    /// Puts `bytes` in place as the operation file (see the module): a new
+    /// name in the folder, opened with `create_new` and no link followed, mode
+    /// `0644` whatever the umask, synced, renamed over the old one, the folder
+    /// synced. This is the one place that replaces the file, and it asks for
+    /// the folder's guard, so that nothing replaces it without the lock.
+    fn store(&self, guard: &FolderLock, bytes: &[u8]) -> Result<(), DropletError> {
+        let shown = self.path().display().to_string();
         let temp_name = random_name(TEMP_PREFIX)
             .map_err(|source| failed(&shown, "naming the temporary file", source))?;
         let temp = self.dir.join(temp_name);
-        let renamed = write_new(&temp, &bytes)
+        let renamed = write_new(&temp, bytes)
             .map_err(|source| failed(&shown, "writing the temporary file", source))
             .and_then(|()| {
                 fs::rename(&temp, self.path())
@@ -343,9 +390,41 @@ impl OperationWriter {
             let _ = fs::remove_file(&temp);
             return Err(error);
         }
-        File::open(&self.dir)
-            .and_then(|dir| dir.sync_all())
-            .map_err(|source| failed(&shown, "syncing the folder", source))
+        if let Err(source) = guard.dir.sync_all() {
+            return Err(failed(&shown, "syncing the folder", source));
+        }
+        Ok(())
+    }
+
+    /// Writes `file` as the operation file (see the module), under the lock
+    /// of the folder: a new name in the folder, opened with `create_new` and
+    /// no link followed, mode `0644` whatever the umask, synced, renamed over
+    /// the old one, the folder synced. The folder is checked first; one that
+    /// is not clean is an error and nothing is written. For the operation
+    /// that holds the run lock, which owns the file: another one writes with
+    /// [`Self::write_unless_live`].
+    pub fn write(&self, file: &OperationFile) -> Result<(), DropletError> {
+        let bytes = self.encode(file)?;
+        let guard = self.lock_for_write()?;
+        self.store(&guard, &bytes)
+    }
+
+    /// Writes `file` unless the file in place says `running` for a process
+    /// that is still alive: that is another operation's file, and an `op`
+    /// that is refused (a bad name, a busy lock) must not replace it, or
+    /// Settings would stop seeing the operation in progress. The check and
+    /// the write are made under one lock of the folder. A file that is
+    /// missing, closed, unreadable or not the file of the contract counts as
+    /// no running operation. `true` when `file` was written.
+    pub fn write_unless_live(&self, file: &OperationFile) -> Result<bool, DropletError> {
+        let bytes = self.encode(file)?;
+        let guard = self.lock_for_write()?;
+        let current = self.read_file().ok().flatten();
+        if current.is_some_and(|current| runs_live(&current)) {
+            return Ok(false);
+        }
+        self.store(&guard, &bytes)?;
+        Ok(true)
     }
 
     /// The operation file, if there is one: from a clean folder, a regular
@@ -355,6 +434,11 @@ impl OperationWriter {
         if !self.check_dir(false)? {
             return Ok(None);
         }
+        self.read_file()
+    }
+
+    /// The file of [`Self::read`], from a folder that was just checked.
+    fn read_file(&self) -> Result<Option<OperationFile>, DropletError> {
         let shown = self.path().display().to_string();
         // Never blocks on a pipe someone put there.
         let opened = OpenOptions::new()
@@ -390,20 +474,73 @@ impl OperationWriter {
         Ok(Some(serde_json::from_slice(&bytes)?))
     }
 
-    /// For `op finish`: when the file still says `running`, its operation
-    /// was cut (killed, or stopped past its time), so it is closed as failed
-    /// with the result `interrupted`. Any other file is left alone. `true`
-    /// when it was closed.
+    /// For `op finish`, which runs once `op` has ended: when the file still
+    /// says `running` and its process is gone, the operation was cut (killed,
+    /// or stopped past its time), so the file is closed as failed with the
+    /// result `interrupted`. A `running` file whose process is alive belongs
+    /// to a run that goes on, and any other file is left alone. The check and
+    /// the write are made under one lock of the folder. `true` when the file
+    /// was closed.
     pub fn close_if_running(&self) -> Result<bool, DropletError> {
-        match self.read()? {
-            Some(mut file) if file.state == RunState::Running => {
+        let Some(guard) = self.lock_folder(false)? else {
+            return Ok(false);
+        };
+        match self.read_file()? {
+            Some(mut file) if file.state == RunState::Running && !pid_alive(file.pid) => {
                 file.finish(Verdict::Interrupted);
-                self.write(&file)?;
+                self.store(&guard, &self.encode(&file)?)?;
                 Ok(true)
             }
             _ => Ok(false),
         }
     }
+}
+
+/// The exclusive lock of the operation folder, held while this value lives
+/// and released when it drops. Made by [`OperationWriter::lock_folder`] only.
+#[derive(Debug)]
+struct FolderLock {
+    dir: File,
+}
+
+impl Drop for FolderLock {
+    fn drop(&mut self) {
+        let _ = self.dir.unlock();
+    }
+}
+
+/// `flock(LOCK_EX)` on `dir`, which waits for the holder and starts again
+/// when a signal cuts the wait.
+fn lock_exclusive(dir: &File) -> io::Result<()> {
+    loop {
+        match dir.lock() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            other => return other,
+        }
+    }
+}
+
+/// Whether the process `pid` exists: a signal 0 is sent, which delivers
+/// nothing. A process of another user answers `EPERM` and is alive all the
+/// same; `ESRCH` means it is gone. A pid of 0 or over `i32::MAX` is no
+/// process (0 would mean this process group), so it counts as gone.
+fn pid_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: `kill` with the signal 0 only checks that `pid` can be
+    // signalled; it takes no pointer and changes nothing.
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Whether `file` is the file of an operation that is still going on: it
+/// says `running` and its process is alive.
+fn runs_live(file: &OperationFile) -> bool {
+    file.state == RunState::Running && pid_alive(file.pid)
 }
 
 /// Writes `bytes` to a new file `path`: `create_new`, no link followed,
@@ -485,7 +622,9 @@ pub fn inhibit_reason(locale_conf: &Path) -> &'static str {
 
 /// The inhibitor's command line, fixed: the program by its path, a cleared
 /// environment with `PATH` and `LC_ALL` only, input from a pipe `op` keeps,
-/// no output.
+/// no standard output. Its standard error is `op`'s own, which is the unit's
+/// journal: a refusal of the login manager must be somewhere a person can
+/// read it.
 pub fn inhibitor_command(reason: &str) -> Command {
     let mut command = Command::new(SYSTEMD_INHIBIT);
     command
@@ -499,13 +638,15 @@ pub fn inhibitor_command(reason: &str) -> Command {
         .env("LC_ALL", "C")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::inherit());
     command
 }
 
 /// A shutdown inhibitor held for as long as this value lives. Dropping it
 /// closes the pipe, which ends the program the inhibitor runs and so
-/// releases the lock, then waits for the child.
+/// releases the lock, then waits for the child. A child that ended with a
+/// status that is not success (it could not take the lock, or died early) is
+/// said on stderr then: the run it guarded is over, so it only informs.
 #[derive(Debug)]
 pub struct Inhibitor {
     child: Child,
@@ -528,10 +669,23 @@ impl Inhibitor {
     }
 }
 
+/// The line the drop of an inhibitor says on stderr for how its child
+/// ended, or `None` when it ended with success.
+fn ended_note(waited: io::Result<ExitStatus>) -> Option<String> {
+    let how = match waited {
+        Ok(status) if status.success() => return None,
+        Ok(status) => status.to_string(),
+        Err(error) => format!("it could not be waited for: {error}"),
+    };
+    Some(format!("! the shutdown inhibitor ended: {how}"))
+}
+
 impl Drop for Inhibitor {
     fn drop(&mut self) {
         drop(self.stdin.take());
-        let _ = self.child.wait();
+        if let Some(note) = ended_note(self.child.wait()) {
+            eprintln!("{note}");
+        }
     }
 }
 
@@ -541,6 +695,7 @@ mod tests {
     use crate::core::types::DropletName;
     use crate::engine::atomic_write::is_random_name;
     use crate::test_dirs::scratch;
+    use std::os::fd::AsRawFd;
     use tempfile::TempDir;
 
     fn bench() -> (TempDir, u32) {
@@ -569,6 +724,31 @@ mod tests {
             finished_at: None,
             result: None,
         }
+    }
+
+    /// The id of a process that has ended and been waited for, so that no
+    /// process has it (a test process may start `true`).
+    fn dead_pid() -> u32 {
+        let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    }
+
+    /// The file of the plan, running for process `pid`.
+    fn running_for(pid: u32) -> OperationFile {
+        let mut file = sample();
+        file.pid = pid;
+        file
+    }
+
+    /// The file of an operation refused: closed, with another id.
+    fn refusal() -> OperationFile {
+        let mut file = sample();
+        file.id = "00000000000000000000000000000001".to_string();
+        file.pid = std::process::id();
+        file.finish(Verdict::Busy);
+        file
     }
 
     fn names_in(dir: &Path) -> Vec<String> {
@@ -881,35 +1061,203 @@ mod tests {
         ));
     }
 
-    // `op finish` closes a file that still runs as failed, interrupted, with
-    // the time; a file that is closed, or no file, is left untouched.
+    // `op finish` closes a file that still runs, for a process that is gone,
+    // as failed, interrupted, with the time; a file that is closed, or no
+    // file, is left untouched.
     #[test]
     fn test_close_if_running_closes_only_a_running_file() {
         let (dir, uid) = bench();
         let writer = writer_in(&dir, uid);
         assert!(!writer.close_if_running().unwrap());
         assert!(!writer.path().exists());
+        assert!(!dir.path().join("hyprnux-droplet").exists());
 
-        writer.write(&sample()).unwrap();
+        let running = running_for(dead_pid());
+        writer.write(&running).unwrap();
         assert!(writer.close_if_running().unwrap());
         let closed = writer.read().unwrap().unwrap();
         assert_eq!(closed.state, RunState::Failed);
         assert_eq!(closed.result, Some(Verdict::Interrupted));
         assert_eq!(closed.step, None);
         assert!(closed.finished_at.is_some());
-        assert_eq!(closed.id, sample().id);
-        assert_eq!(closed.droplets, sample().droplets);
+        assert_eq!(closed.id, running.id);
+        assert_eq!(closed.droplets, running.droplets);
 
         let before = fs::read(writer.path()).unwrap();
         assert!(!writer.close_if_running().unwrap());
         assert_eq!(fs::read(writer.path()).unwrap(), before);
 
-        let mut done = sample();
+        let mut done = running_for(dead_pid());
         done.finish(Verdict::Ok);
         writer.write(&done).unwrap();
         let before = fs::read(writer.path()).unwrap();
         assert!(!writer.close_if_running().unwrap());
         assert_eq!(fs::read(writer.path()).unwrap(), before);
+    }
+
+    // A file that says running for a process that is alive is a run that goes
+    // on: `op finish` leaves it as it is.
+    #[test]
+    fn test_close_if_running_leaves_a_live_running_file() {
+        let (dir, uid) = bench();
+        let writer = writer_in(&dir, uid);
+        writer.write(&running_for(std::process::id())).unwrap();
+        let before = fs::read(writer.path()).unwrap();
+        assert!(!writer.close_if_running().unwrap());
+        assert_eq!(fs::read(writer.path()).unwrap(), before);
+        assert_eq!(writer.read().unwrap().unwrap().state, RunState::Running);
+    }
+
+    // A refusal never replaces the file of a live operation, whatever the
+    // refusal says, and the file stays exactly as it was.
+    #[test]
+    fn test_write_unless_live_leaves_a_live_running_file() {
+        let (dir, uid) = bench();
+        let writer = writer_in(&dir, uid);
+        let live = running_for(std::process::id());
+        writer.write(&live).unwrap();
+        let before = fs::read(writer.path()).unwrap();
+        assert!(!writer.write_unless_live(&refusal()).unwrap());
+        assert_eq!(fs::read(writer.path()).unwrap(), before);
+        assert_eq!(writer.read().unwrap(), Some(live));
+        assert_eq!(
+            names_in(&dir.path().join("hyprnux-droplet")),
+            ["operation.json"]
+        );
+    }
+
+    // A running file whose process is gone, a closed file, no file and a
+    // file that is not the contract's are no live operation: the write is made.
+    #[test]
+    fn test_write_unless_live_writes_over_the_rest() {
+        let (dir, uid) = bench();
+        let writer = writer_in(&dir, uid);
+        let ended = refusal();
+        // No folder, no file.
+        assert!(writer.write_unless_live(&ended).unwrap());
+        assert_eq!(writer.read().unwrap(), Some(ended.clone()));
+        // A running file of a dead process.
+        writer.write(&running_for(dead_pid())).unwrap();
+        assert!(writer.write_unless_live(&ended).unwrap());
+        assert_eq!(writer.read().unwrap(), Some(ended.clone()));
+        // A closed file, even for a live process.
+        let mut closed = running_for(std::process::id());
+        closed.finish(Verdict::Ok);
+        writer.write(&closed).unwrap();
+        assert!(writer.write_unless_live(&ended).unwrap());
+        assert_eq!(writer.read().unwrap(), Some(ended.clone()));
+        // Text that is not the file.
+        fs::write(writer.path(), b"not json").unwrap();
+        assert!(writer.write_unless_live(&ended).unwrap());
+        assert_eq!(writer.read().unwrap(), Some(ended));
+        assert_eq!(
+            names_in(&dir.path().join("hyprnux-droplet")),
+            ["operation.json"]
+        );
+    }
+
+    // A folder that is not clean, or a file over 4 KiB, is refused before
+    // anything is read or written, as `write` does.
+    #[test]
+    fn test_write_unless_live_refuses_what_write_refuses() {
+        let (dir, uid) = bench();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::set_permissions(&real, Permissions::from_mode(0o777)).unwrap();
+        let writer = OperationWriter::new(real.clone(), uid);
+        assert!(matches!(
+            writer.write_unless_live(&refusal()),
+            Err(DropletError::WriteRefused { .. })
+        ));
+        let writer = writer_in(&dir, uid);
+        let mut big = refusal();
+        big.droplets = (0..200).map(|n| format!("droplet-number-{n:04}")).collect();
+        assert!(matches!(
+            writer.write_unless_live(&big),
+            Err(DropletError::WriteRefused { .. })
+        ));
+        assert!(!writer.path().exists());
+        assert!(names_in(&real).is_empty());
+    }
+
+    // A process is alive when a signal 0 reaches it; a process that was
+    // waited for, a pid of 0 and one over `i32::MAX` are not.
+    #[test]
+    fn test_pid_alive_tells_live_from_gone() {
+        assert!(pid_alive(std::process::id()));
+        assert!(!pid_alive(dead_pid()));
+        assert!(!pid_alive(0));
+        assert!(!pid_alive(i32::MAX as u32 + 1));
+        assert!(!pid_alive(u32::MAX));
+    }
+
+    // The folder lock is exclusive: while a guard is held, another
+    // descriptor of the folder cannot lock it; once it drops, it can.
+    #[test]
+    fn test_folder_lock_is_exclusive() {
+        let (dir, uid) = bench();
+        let writer = writer_in(&dir, uid);
+        let folder = dir.path().join("hyprnux-droplet");
+        let guard = writer.lock_folder(true).unwrap().unwrap();
+        let other = File::open(&folder).unwrap();
+        let busy = unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        let busy_error = io::Error::last_os_error().raw_os_error();
+        assert_eq!(busy, -1);
+        assert_eq!(busy_error, Some(libc::EWOULDBLOCK));
+        drop(guard);
+        let free = unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(free, 0);
+        // No lock file is made: the descriptor of the folder holds it.
+        assert!(names_in(&folder).is_empty());
+        // A missing folder is made for a write, and only then.
+        let absent = OperationWriter::new(dir.path().join("absent"), uid);
+        assert!(absent.lock_folder(false).unwrap().is_none());
+        assert!(!dir.path().join("absent").exists());
+        assert!(absent.lock_folder(true).unwrap().is_some());
+    }
+
+    // The folder is never left locked by a write: after each way of writing,
+    // another descriptor takes the lock at once.
+    #[test]
+    fn test_writes_release_the_folder_lock() {
+        let (dir, uid) = bench();
+        let writer = writer_in(&dir, uid);
+        let folder = dir.path().join("hyprnux-droplet");
+        let free = |folder: &Path| {
+            let other = File::open(folder).unwrap();
+            unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+        };
+        writer.write(&running_for(dead_pid())).unwrap();
+        assert!(free(&folder));
+        assert!(writer.write_unless_live(&refusal()).unwrap());
+        assert!(free(&folder));
+        writer.write(&running_for(dead_pid())).unwrap();
+        assert!(writer.close_if_running().unwrap());
+        assert!(free(&folder));
+        assert!(!writer.close_if_running().unwrap());
+        assert!(free(&folder));
+    }
+
+    // No write skips the lock: the one call that replaces the file is in the
+    // function that asks for the folder's guard, and the three ways of writing
+    // each take the lock before they call it.
+    #[test]
+    fn test_the_file_is_replaced_only_under_the_folder_lock() {
+        let source = include_str!("operation.rs");
+        let code = source.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+        assert_eq!(code.matches("fs::rename(").count(), 1);
+        let at = code.find("fs::rename(").unwrap();
+        let start = code[..at].rfind("\n    fn ").unwrap();
+        let signature = &code[start..start + code[start..].find('{').unwrap()];
+        assert!(signature.contains("&FolderLock"), "{signature}");
+        assert_eq!(code.matches(".store(").count(), 3);
+        assert_eq!(code.matches("lock_folder(").count(), 3);
+        for name in ["write", "write_unless_live", "close_if_running"] {
+            let start = code.find(&format!("pub fn {name}(")).unwrap();
+            let body = &code[start..start + code[start..].find("\n    }\n").unwrap()];
+            let lock = body.find("self.lock_").unwrap_or_else(|| panic!("{name}"));
+            assert!(lock < body.find("self.store(").unwrap(), "{name}");
+        }
     }
 
     // The reason is French only when the LANG= line starts with `fr`, with
@@ -982,6 +1330,32 @@ mod tests {
         assert!(Path::new(&proc).exists());
         drop(held);
         assert!(!Path::new(&proc).exists(), "the child was not waited for");
+    }
+
+    // A child that ended with success says nothing; one that failed, or that
+    // could not be waited for, gets a line for stderr that says so.
+    #[test]
+    fn test_inhibitor_says_how_a_failed_child_ended() {
+        let status = |program: &str| Command::new(program).status().unwrap();
+        assert_eq!(ended_note(Ok(status("/usr/bin/true"))), None);
+        let bad = ended_note(Ok(status("/usr/bin/false"))).unwrap();
+        assert!(bad.starts_with("! the shutdown inhibitor ended: "), "{bad}");
+        assert!(bad.contains("exit status: 1"), "{bad}");
+        let lost = ended_note(Err(io::Error::other("no child"))).unwrap();
+        assert!(lost.contains("could not be waited for: no child"), "{lost}");
+    }
+
+    // The inhibitor's standard error is inherited, so that the unit's journal
+    // keeps what it says; its standard output is dropped.
+    #[test]
+    fn test_inhibitor_command_keeps_stderr_and_drops_stdout() {
+        let source = include_str!("operation.rs");
+        let code = source.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+        let start = code.find("pub fn inhibitor_command(").unwrap();
+        let body = &code[start..start + code[start..].find("\n}\n").unwrap()];
+        assert!(body.contains(".stdout(Stdio::null())"));
+        assert!(body.contains(".stderr(Stdio::inherit())"));
+        assert!(!body.contains(".stderr(Stdio::null())"));
     }
 
     // An inhibitor that cannot start is an error for the caller to report.

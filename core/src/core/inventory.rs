@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 
-use super::devices::{Bus, DeviceScan, PciIds, ScannedDevice};
+use super::devices::{clean_text, Bus, DeviceScan, PciIds, ScannedDevice};
 use super::discovery::{DiscoveredDroplet, Discovery, DropletSource};
 use super::droplet::Droplet;
 use super::edition::Edition;
@@ -366,8 +366,12 @@ pub fn assemble(
 }
 
 /// The maker and the model, with firmware placeholders turned into `None`.
+/// The firmware's texts are as untrusted as a device's: each goes through
+/// [`clean_text`] first (no control character, no invisible format
+/// character, a bounded length), because the text mode of the commands
+/// prints them as they are.
 fn machine(dmi: &DmiInfo) -> Machine {
-    let text = |value: &str| dmi_text(value).map(str::to_owned);
+    let text = |value: &str| dmi_text(&clean_text(value)).map(str::to_owned);
     Machine {
         vendor: text(&dmi.sys_vendor),
         model: text(&dmi.product_name),
@@ -1173,6 +1177,33 @@ mod tests {
         ] {
             assert!(!json.contains(hidden), "{hidden} leaked into the inventory");
         }
+    }
+
+    // The firmware's texts are cleaned like a device's: a control character
+    // and an invisible format character are dropped, a text that is only
+    // invisible is empty, a placeholder hidden by one is still a placeholder,
+    // and a long text is cut.
+    #[test]
+    fn test_machine_texts_are_cleaned_like_device_texts() {
+        let mut hardware = pci_hardware(&[]);
+        hardware.dmi.sys_vendor = "Exam\u{7}ple\u{2060} Vendor\u{202E}".to_string();
+        hardware.dmi.product_name = "\u{2060}\u{FEFF}".to_string();
+        hardware.dmi.product_version = "Default\u{200B} string".to_string();
+        hardware.dmi.product_family = "f".repeat(300);
+        let inventory = run(
+            &hardware,
+            &no_scan(),
+            &Discovery::default(),
+            &facts(&[]),
+            &State::new(),
+        );
+        assert_eq!(inventory.machine.vendor.as_deref(), Some("Example Vendor"));
+        assert_eq!(inventory.machine.model, None);
+        assert_eq!(inventory.machine.version, None);
+        let family = inventory.machine.family.clone().unwrap();
+        assert_eq!(family.len(), 128);
+        let json = serde_json::to_string(&inventory.machine).unwrap();
+        assert!(json.contains("\"vendor\":\"Example Vendor\""), "{json}");
     }
 
     // One droplet per state, sorted partial, applied, available, blocked,

@@ -179,7 +179,8 @@ once; otherwise it starts at the next boot.
 A run that a power cut or a crash left half done is finished at the next boot by
 `hyprnux-droplet-resume.service` (`hyprnux-droplet resume`), which starts only
 when the journal `/etc/hyprnux/droplets/journal.yaml` exists, before the unit
-above.
+above. It runs beside the login screen, which does not wait for it; the run
+lock keeps any other run out until the replay has ended.
 
 Its script, `/usr/lib/hyprnux-droplet/firstboot`, first reads
 `hyprnux-droplet install --dry-run --json`: the droplets to apply, in order

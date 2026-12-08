@@ -11,15 +11,22 @@
 //! journal, and never into the file. `op` adds only what a program needs
 //! that a person does not: the file, a shutdown inhibitor, and a result.
 //!
-//! The file says `queued` from the first moment, and the check of the name
-//! comes after it, so that even a bad name leaves a file closed `refused`.
-//! The run lock is taken as `install` takes it and held until the process
-//! ends: the file is closed while the lock is still held, so another run
-//! never starts between the end of the work and the end of the file.
+//! The order is: the name is checked, the run lock is taken (alone, as
+//! `install` takes it), and only then is the file written, `running` and
+//! `queued`. The file is the file of the run that holds the lock, so an `op`
+//! that is refused (a bad name, a busy lock) never writes over it: it writes
+//! its own closed file, `refused` or `busy`, only when no file in place says
+//! `running` for a process that is alive (`write_unless_live`), so that
+//! Settings goes on seeing the operation in progress. The lock is held until
+//! the process ends: the file is closed while the lock is still held, so
+//! another run never starts between the end of the work and the end of the
+//! file. Once the file is written, the shutdown inhibitor is started, then
+//! the state is read and a run a cut left is resumed, as `install` does.
 //!
-//! `op finish` closes a file that still says `running` (the process was
-//! killed or stopped past its time) and touches nothing else. `resume`
-//! replays the journal a cut left, which the boot unit asks for.
+//! `op finish` closes a file that still says `running` for a process that is
+//! gone (the process was killed or stopped past its time) and touches
+//! nothing else. `resume` replays the journal a cut left, which the boot unit
+//! asks for.
 //!
 //! Exit codes: 0 for `ok` and `not_applicable`, 1 for every other result,
 //! 2 for a usage error (the argument parser).
@@ -165,10 +172,10 @@ pub fn cmd_op(action: OpCommands) -> anyhow::Result<()> {
 /// One operation from its first line of the file to its last: 0 when it is
 /// `ok` or `not_applicable`, an error (exit 1) for every other result.
 fn run(request: &Request) -> anyhow::Result<()> {
-    let mut tracker = Tracker::begin(OperationWriter::system(), request.verb(), request.name())?;
+    let files = OperationWriter::system();
     let verdict = match Job::check(request) {
-        Ok(job) => operate(&mut tracker, job),
-        Err(error) => conclude(&mut tracker, Some(anyhow::Error::from(error)), false),
+        Ok(job) => run_checked(&files, request, job)?,
+        Err(error) => refuse(&files, request, error.into())?,
     };
     match verdict {
         Verdict::Ok | Verdict::NotApplicable => Ok(()),
@@ -176,26 +183,69 @@ fn run(request: &Request) -> anyhow::Result<()> {
     }
 }
 
-/// The work of a checked job under the shutdown inhibitor and the run lock,
-/// both held until this returns, after the file is closed.
-fn operate(tracker: &mut Tracker, job: Job) -> Verdict {
-    let _inhibitor = hold_inhibitor();
+/// A checked job: the run lock is taken alone first, and a lock that is held
+/// by another run is a refusal (`busy`) that touches no file of that run.
+/// With the lock held the file is written, then the work is done, and the
+/// lock is released after the file is closed.
+fn run_checked(files: &OperationWriter, request: &Request, job: Job) -> anyhow::Result<Verdict> {
     let writer = Writer::system();
-    let (lock, mut state) = match actions::take_lock(&writer) {
-        Ok(taken) => taken,
+    let lock = match writer.lock() {
+        Ok(lock) => lock,
+        Err(error) => return refuse(files, request, error.into()),
+    };
+    let mut tracker = Tracker::begin(files.clone(), request.verb(), request.name())?;
+    Ok(operate(&mut tracker, &writer, &lock, job))
+}
+
+/// An operation that stops before it holds the run lock (a bad name, a lock
+/// another run holds): the failure is said on stderr as the commands do, and
+/// the file is closed with its result, written only when no live operation's
+/// file says `running`. A file that cannot be written is said and goes no
+/// further. Returns the result.
+fn refuse(
+    files: &OperationWriter,
+    request: &Request,
+    failure: anyhow::Error,
+) -> anyhow::Result<Verdict> {
+    let verdict = classify(Some(&failure), false);
+    eprintln!("Error: {failure:?}");
+    let mut file = OperationFile::start(request.verb(), request.name())?;
+    file.finish(verdict);
+    match files.write_unless_live(&file) {
+        Ok(true) => {}
+        Ok(false) => eprintln!(
+            "{} another operation is running: its file is left as it is",
+            "!".yellow()
+        ),
+        Err(error) => eprintln!(
+            "{} the operation file is not written: {error}",
+            "!".yellow()
+        ),
+    }
+    Ok(verdict)
+}
+
+/// The work of a checked job, the run lock held by the caller, under the
+/// shutdown inhibitor. The state is read and a run a cut left is resumed
+/// first. The inhibitor is held until this returns, after the file is
+/// closed, and the lock after it.
+fn operate(tracker: &mut Tracker, writer: &Writer, lock: &RunLock, job: Job) -> Verdict {
+    let _inhibitor = hold_inhibitor();
+    let mut state = match actions::take_state(writer, lock) {
+        Ok(state) => state,
         Err(error) => return conclude(tracker, Some(error), false),
     };
     tracker.step(Step::Planning);
     let outcome = match &job {
         Job::Install(name) => actions::install_locked(
-            &writer,
-            &lock,
+            writer,
+            lock,
             &mut state,
             Scope::WithRequirements(name),
             tracker,
         ),
-        Job::Remove(name) => remove(&writer, &lock, &mut state, name, tracker),
-        Job::Undo => undo(&writer, &lock, &mut state, tracker),
+        Job::Remove(name) => remove(writer, lock, &mut state, name, tracker),
+        Job::Undo => undo(writer, lock, &mut state, tracker),
     };
     tracker.step(Step::Finishing);
     let mut failure = outcome.err();
@@ -386,7 +436,7 @@ mod tests {
     use super::*;
     use crate::cli::sources::ReadOptions;
     use crate::cli::KernelSeriesNotCovered;
-    use crate::test_dirs::scratch;
+    use crate::test_dirs::{scratch, Scratch};
     use hyprnux_droplet_core::engine::operation::{RunState, OPERATION_FILE};
     use hyprnux_droplet_core::engine::state::AppliedDroplet;
     use std::os::unix::fs::MetadataExt;
@@ -663,17 +713,45 @@ mod tests {
         assert!(!dir.join(OPERATION_FILE).exists());
     }
 
-    // A name that is not a droplet name still gets its file, closed refused:
-    // what `op` does before it takes the lock or starts the inhibitor.
-    #[test]
-    fn test_bad_name_closes_the_file_refused() {
+    /// The id of a process that has ended and been waited for.
+    fn dead_pid() -> u32 {
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    }
+
+    /// A writer for a folder of its own, and the folder's owner.
+    fn bench_writer() -> (Scratch, OperationWriter) {
         let dir = scratch("op-");
         let uid = std::fs::metadata(&*dir).unwrap().uid();
         let writer = OperationWriter::new(dir.join("run"), uid);
+        (dir, writer)
+    }
+
+    /// `refuse` for a failure of the engine, and the result it returns.
+    fn refused_as(writer: &OperationWriter, request: &Request, failure: DropletError) -> Verdict {
+        refuse(writer, request, failure.into()).unwrap()
+    }
+
+    /// The text of `fn {name}(` in this file, without the tests.
+    fn body(name: &str) -> String {
+        let source = include_str!("op.rs");
+        let code = source.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+        let start = code.find(&format!("fn {name}(")).unwrap();
+        let rest = &code[start..];
+        rest[..rest.find("\n}\n").unwrap()].to_string()
+    }
+
+    // A name that is not a droplet name still gets its file, closed refused,
+    // when no live operation's file is in place: `op` writes it before it
+    // takes the lock or starts the inhibitor.
+    #[test]
+    fn test_bad_name_closes_the_file_refused() {
+        let (_dir, writer) = bench_writer();
         let request = Request::Install("../X y".to_string());
-        let mut tracker = Tracker::begin(writer.clone(), request.verb(), request.name()).unwrap();
         let refusal = Job::check(&request).err().unwrap();
-        let verdict = conclude(&mut tracker, Some(anyhow::Error::from(refusal)), false);
+        let verdict = refused_as(&writer, &request, refusal);
         assert_eq!(verdict, Verdict::Refused);
         let file = writer.read().unwrap().unwrap();
         assert_eq!(file.state, RunState::Failed);
@@ -681,5 +759,86 @@ mod tests {
         assert_eq!(file.step, None);
         assert_eq!(file.name.as_deref(), Some("../X y"));
         assert!(file.droplets.is_empty());
+    }
+
+    // A lock another run holds gives a file closed busy.
+    #[test]
+    fn test_busy_lock_closes_the_file_busy() {
+        let (_dir, writer) = bench_writer();
+        let request = Request::Undo;
+        let verdict = refused_as(&writer, &request, DropletError::LockBusy);
+        assert_eq!(verdict, Verdict::Busy);
+        let file = writer.read().unwrap().unwrap();
+        assert_eq!(file.state, RunState::Failed);
+        assert_eq!(file.result, Some(Verdict::Busy));
+        assert_eq!(file.verb, Verb::Undo);
+    }
+
+    // A refusal never replaces the file of an operation that runs: the file
+    // stays as it was, for a bad name and for a busy lock, and the result
+    // returned is still the refusal's.
+    #[test]
+    fn test_refusal_leaves_the_file_of_a_live_operation() {
+        let (_dir, writer) = bench_writer();
+        let mut running = Tracker::begin(
+            writer.clone(),
+            Verb::Install,
+            Some("camera-ipu6".to_string()),
+        )
+        .unwrap();
+        running.planned(&["camera-ipu6".to_string()]);
+        let before = std::fs::read(writer.path()).unwrap();
+        let request = Request::Remove("../X y".to_string());
+        let bad = Job::check(&request).err().unwrap();
+        let verdict = refused_as(&writer, &request, bad);
+        assert_eq!(verdict, Verdict::Refused);
+        assert_eq!(std::fs::read(writer.path()).unwrap(), before);
+        let verdict = refused_as(&writer, &request, DropletError::LockBusy);
+        assert_eq!(verdict, Verdict::Busy);
+        assert_eq!(std::fs::read(writer.path()).unwrap(), before);
+        let file = writer.read().unwrap().unwrap();
+        assert_eq!(file.state, RunState::Running);
+        assert_eq!(file.droplets, ["camera-ipu6"]);
+    }
+
+    // A file that says running for a process that is gone is no operation:
+    // a refusal replaces it.
+    #[test]
+    fn test_refusal_replaces_the_file_of_a_dead_operation() {
+        let (_dir, writer) = bench_writer();
+        let mut file = OperationFile::start(Verb::Undo, None).unwrap();
+        file.pid = dead_pid();
+        writer.write(&file).unwrap();
+        let request = Request::Install("../X y".to_string());
+        let bad = Job::check(&request).err().unwrap();
+        assert_eq!(refused_as(&writer, &request, bad), Verdict::Refused);
+        let now = writer.read().unwrap().unwrap();
+        assert_eq!(now.result, Some(Verdict::Refused));
+        assert_ne!(now.id, file.id);
+    }
+
+    // The order of `op`: the name, then the lock alone, then the file, then
+    // the inhibitor, then the state and the resume of a cut run.
+    #[test]
+    fn test_op_checks_the_name_then_locks_then_writes_the_file() {
+        let code = body("run") + &body("run_checked") + &body("operate");
+        let at = |marker: &str| {
+            code.find(marker)
+                .unwrap_or_else(|| panic!("{marker} missing"))
+        };
+        let order = [
+            at("Job::check("),
+            at("writer.lock()"),
+            at("Tracker::begin("),
+            at("hold_inhibitor()"),
+            at("actions::take_state("),
+        ];
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+        // The refusals before the lock are written under the folder's lock,
+        // and never over a live operation's file.
+        assert!(body("refuse").contains("write_unless_live("));
+        assert!(!body("refuse").contains(".write("));
+        // The lock is taken alone, with no state read before it.
+        assert!(!code[..at("writer.lock()")].contains("State::load"));
     }
 }

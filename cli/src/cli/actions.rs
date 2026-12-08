@@ -24,23 +24,35 @@ use hyprnux_droplet_core::repo::config::{RepoConfig, CONFIG_FILE};
 use hyprnux_droplet_core::repo::git;
 use hyprnux_droplet_core::DropletError;
 
+/// Reads the state, then resumes the run a cut left, if any, with the run
+/// lock this run already holds. The journal report, when there was one, is
+/// returned and never printed here.
+fn resume_held(
+    writer: &Writer,
+    lock: &RunLock,
+) -> anyhow::Result<(State, Option<journal::RunReport>)> {
+    let mut state = State::load()?;
+    let report = journal::resume(writer, lock, &mut state)?;
+    Ok((state, report))
+}
+
 /// Takes the run lock at `/`, then reads the state, then resumes the run a
-/// cut left, if any: what every run that writes does first. The journal
-/// report, when there was one, is returned and never printed here. The lock
-/// is held until the returned value is dropped.
+/// cut left, if any: what the boot unit does first. The journal report,
+/// when there was one, is returned and never printed here. The lock is held
+/// until the returned value is dropped.
 pub(super) fn resume_run(
     writer: &Writer,
 ) -> anyhow::Result<(RunLock, State, Option<journal::RunReport>)> {
     let lock = writer.lock()?;
-    let mut state = State::load()?;
-    let report = journal::resume(writer, &lock, &mut state)?;
+    let (state, report) = resume_held(writer, &lock)?;
     Ok((lock, state, report))
 }
 
-/// [`resume_run`], saying on stderr what it resumed. `op` and the commands
-/// that write take the lock through this one.
-pub(super) fn take_lock(writer: &Writer) -> anyhow::Result<(RunLock, State)> {
-    let (lock, state, report) = resume_run(writer)?;
+/// [`resume_held`], saying on stderr what it resumed. `op` takes the lock
+/// alone first, so that it can refuse a busy lock before it writes its file,
+/// and reads the state and resumes through this one afterwards.
+pub(super) fn take_state(writer: &Writer, lock: &RunLock) -> anyhow::Result<State> {
+    let (state, report) = resume_held(writer, lock)?;
     if let Some(report) = report {
         eprintln!(
             "  {} resumed an interrupted run: {}",
@@ -48,6 +60,14 @@ pub(super) fn take_lock(writer: &Writer) -> anyhow::Result<(RunLock, State)> {
             report.summary()
         );
     }
+    Ok(state)
+}
+
+/// The lock, then [`take_state`]: the commands that write take the lock
+/// through this one.
+pub(super) fn take_lock(writer: &Writer) -> anyhow::Result<(RunLock, State)> {
+    let lock = writer.lock()?;
+    let state = take_state(writer, &lock)?;
     Ok((lock, state))
 }
 

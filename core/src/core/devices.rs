@@ -497,21 +497,27 @@ fn read_hex4(path: &Path) -> Option<String> {
     }
 }
 
-/// Makes text that comes from a device safe to show and to put in JSON:
-/// control characters and invisible direction marks (which could reorder
-/// what the user reads) are removed, the ends are trimmed, and the result is
-/// cut to `TEXT_MAX` bytes on a character boundary.
-fn clean_text(raw: &str) -> String {
+/// Makes text that comes from a device, or from the firmware of the machine,
+/// safe to show and to put in JSON: control characters and invisible format
+/// characters (direction marks, which could reorder what the user reads, but
+/// also soft hyphens, zero-width and joiner characters, invisible operators
+/// and tags, which could hide text) are removed, the ends are trimmed, and
+/// the result is cut to `TEXT_MAX` bytes on a character boundary.
+pub(crate) fn clean_text(raw: &str) -> String {
     let filtered: String = raw
         .chars()
         .filter(|c| {
             !c.is_control()
                 && !matches!(
                     *c,
-                    '\u{200B}'..='\u{200F}'
+                    '\u{00AD}'
+                        | '\u{061C}'
+                        | '\u{200B}'..='\u{200F}'
                         | '\u{2028}'..='\u{202E}'
+                        | '\u{2060}'..='\u{2064}'
                         | '\u{2066}'..='\u{2069}'
                         | '\u{FEFF}'
+                        | '\u{E0000}'..='\u{E007F}'
                 )
         })
         .collect();
@@ -1127,6 +1133,33 @@ mod tests {
         assert_eq!(clean_text("  A\tB\nC\u{7}D  "), "ABCD");
         assert_eq!(clean_text("evil\u{202E}name"), "evilname");
         assert_eq!(clean_text("\u{1b}\u{7f}"), "");
+    }
+
+    // Every invisible format character of the ranges named is dropped, the
+    // visible text around it is kept, and a character next to a range stays.
+    #[test]
+    fn test_clean_text_drops_every_invisible_format_range() {
+        let ranges = [
+            (0x00AD, 0x00AD),
+            (0x061C, 0x061C),
+            (0x200B, 0x200F),
+            (0x202A, 0x202E),
+            (0x2060, 0x2064),
+            (0x2066, 0x2069),
+            (0xFEFF, 0xFEFF),
+            (0xE0000, 0xE007F),
+        ];
+        for (first, last) in ranges {
+            for code in first..=last {
+                let c = char::from_u32(code).unwrap();
+                assert_eq!(clean_text(&format!("A{c}B")), "AB", "U+{code:04X}");
+            }
+        }
+        for code in [0xAC_u32, 0x61B, 0x200A, 0x2065, 0xE0080] {
+            let raw = format!("A{}B", char::from_u32(code).unwrap());
+            assert_eq!(clean_text(&raw), raw, "U+{code:04X}");
+        }
+        assert_eq!(clean_text("\u{2060}\u{FEFF}  "), "");
     }
 
     #[test]

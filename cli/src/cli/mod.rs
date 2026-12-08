@@ -88,10 +88,11 @@ pub enum Commands {
     Resume,
 }
 
-/// `op`: one change for the Settings app. Each writes the operation file
-/// (`SETTINGS-CONTRACT.md`) from the first moment to the last. The names are
-/// plain text on purpose: a name that is not a droplet name still gets its
-/// file, closed `refused`, instead of a usage error nobody would read.
+/// `op`: one change for the Settings app. The one that holds the run lock
+/// writes the operation file (`SETTINGS-CONTRACT.md`) from the first moment
+/// to the last. The names are plain text on purpose: a name that is not a
+/// droplet name still gets its file, closed `refused`, instead of a usage
+/// error nobody would read, unless the file of a live operation is in place.
 #[derive(Subcommand)]
 pub enum OpCommands {
     #[command(about = "Install a droplet and the droplets it requires")]
@@ -100,7 +101,7 @@ pub enum OpCommands {
     Remove { name: String },
     #[command(about = "Undo the last install")]
     Undo,
-    #[command(about = "Close an operation file that still says running (ExecStopPost)")]
+    #[command(about = "Close an operation file still running for a gone process (ExecStopPost)")]
     Finish,
 }
 

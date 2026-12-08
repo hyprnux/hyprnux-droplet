@@ -18,8 +18,14 @@
 # so that it needs nothing but the filesystems (not sysinit.target or
 # basic.target); the orderings the default would give for shutdown are written
 # out instead. Unlike the first-boot unit, this one is short and has nothing to
-# wait for (no network), and a system left halfway is worth finishing before
-# the login screen: multi-user.target waits for it.
+# wait for (no network). Without default dependencies, multi-user.target gets
+# no After= on it (a target orders itself after the units it wants only when
+# they have default dependencies), and this file adds no Before=
+# multi-user.target on purpose: the unit runs beside the login screen, and
+# nothing of the boot waits for it. What keeps the system consistent is the
+# order before the first-boot unit and the run lock, which keeps any other run
+# (a change asked from Settings, the first-boot script) out until the replay
+# has ended.
 #
 # No Restart= and no RemainAfterExit=: a failed replay is a failed unit,
 # visible in `systemctl --failed`, and the journal stays for the next boot.
