@@ -201,6 +201,14 @@ need "$RESUME" 'KillMode=mixed'
 need "$RESUME" 'KillSignal=SIGINT'
 grep -qF 'pub const JOURNAL_FILE: &str = "/etc/hyprnux/droplets/journal.yaml";' "$PKG/core/src/engine/journal.rs" \
     || bad "the resume unit's condition is not the engine's journal file"
+if (( have_recipe )); then
+grep -qF 'install -Dm644 systemd/hyprnux-droplet-resume.service \' "$PKGBUILD" \
+    && grep -qF '"$pkgdir/usr/lib/systemd/system/hyprnux-droplet-resume.service"' "$PKGBUILD" \
+    || bad "the PKGBUILD does not install the resume unit in usr/lib/systemd/system"
+grep -qF 'ln -s ../hyprnux-droplet-resume.service \' "$PKGBUILD" \
+    && grep -qF '"$pkgdir/usr/lib/systemd/system/multi-user.target.wants/hyprnux-droplet-resume.service"' "$PKGBUILD" \
+    || bad "the PKGBUILD does not ship the resume unit's link in multi-user.target.wants"
+fi
 group "the resume unit replays the journal a cut left, at boot, before the first-boot unit, and never restarts"
 
 # --- the folder of the operation file is made at every boot ---
@@ -210,6 +218,10 @@ if [[ $(active "$TMPFILES") != 'd /run/hyprnux-droplet 0755 root root -' ]]; the
 fi
 grep -qF 'pub const OPERATION_DIR: &str = "/run/hyprnux-droplet";' "$PKG/core/src/engine/operation.rs" \
     || bad "the tmpfiles.d folder is not the engine's OPERATION_DIR"
+if (( have_recipe )); then
+grep -qF 'install -Dm644 tmpfiles.d/hyprnux-droplet.conf "$pkgdir/usr/lib/tmpfiles.d/hyprnux-droplet.conf"' "$PKGBUILD" \
+    || bad "the PKGBUILD does not install the tmpfiles.d rule in usr/lib/tmpfiles.d"
+fi
 group "tmpfiles.d makes the folder of the operation file, the one the engine writes in"
 
 (( have_recipe )) || echo "skipped: hyprnux-packages/hyprnux-droplet/PKGBUILD is only in the Hyprnux meta repository" >&2
