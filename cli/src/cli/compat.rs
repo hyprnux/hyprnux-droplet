@@ -19,7 +19,7 @@
 use std::path::Path;
 
 use colored::Colorize;
-use hyprnux_droplet_core::core::compat::{droplet_compat, CompatEntry, CompatReport};
+use hyprnux_droplet_core::core::compat::{droplet_compat, CompatCode, CompatEntry, CompatReport};
 use hyprnux_droplet_core::core::discovery::{discover, install_sources_for, Discovery};
 use hyprnux_droplet_core::core::system::SystemFacts;
 use hyprnux_droplet_core::engine::operation::{OperationWriter, COMPAT_FILE};
@@ -82,18 +82,36 @@ fn compat_entries(state: &State, discovery: &Discovery, facts: &SystemFacts) -> 
         .collect()
 }
 
-/// What a person reads for one droplet: its codes, then what can be done.
-/// Only a droplet whose codes are all repairable gets the repair hint,
-/// like the Settings page, which offers Retry in that case alone. The hint
-/// names the droplet, so that the repair touches that droplet only.
+/// What a person reads for one droplet: its codes, then what can be done,
+/// in words and never as a command, since pacman's output, where the hook's
+/// lines show, may be read in a graphical updater too. Only a droplet whose
+/// codes are all repairable gets the repair hint, like the Settings page,
+/// which offers Retry in that case alone; otherwise the first code that is
+/// not repairable, in the order of the closed list, gives the cause.
 fn compat_line(entry: &CompatEntry) -> String {
     let words: Vec<&str> = entry.compat.iter().map(|code| code.as_str()).collect();
-    let hint = if entry.compat.iter().all(|code| code.is_repairable()) {
-        format!("repair: hyprnux-droplet install --only {}", entry.name)
-    } else {
-        "waits for a newer droplet package".to_string()
-    };
+    let cause = entry
+        .compat
+        .iter()
+        .copied()
+        .find(|code| !code.is_repairable());
+    let hint = hint_of(cause.unwrap_or(CompatCode::ModuleNotBuilt));
     format!("droplet {}: {} ({hint})", entry.name, words.join(", "))
+}
+
+/// What can be done about one code, in plain words.
+fn hint_of(code: CompatCode) -> &'static str {
+    match code {
+        CompatCode::ModuleNotBuilt => "install this droplet again to rebuild it",
+        CompatCode::KernelSeriesNotCovered => "waits for a newer droplet package",
+        CompatCode::KernelTooOld => "the kernel is too old: update the system",
+        CompatCode::NoBootKernel
+        | CompatCode::KernelsUnreadable
+        | CompatCode::ModuleIndexUnreadable => "the kernels cannot be read",
+        CompatCode::ModuleMasked | CompatCode::ModuleMissing | CompatCode::ExternalModule => {
+            "a kernel module it needs is missing or replaced"
+        }
+    }
 }
 
 /// The lines of the report: one for each droplet with a problem, else the
@@ -127,7 +145,6 @@ fn report(entries: &[CompatEntry], quiet: bool, writer: Option<&OperationWriter>
 mod tests {
     use super::*;
     use crate::test_dirs::scratch;
-    use hyprnux_droplet_core::core::compat::CompatCode;
     use hyprnux_droplet_core::core::discovery::{DiscoveredDroplet, DropletSource};
     use hyprnux_droplet_core::core::droplet::Droplet;
     use hyprnux_droplet_core::core::system::{BootKernel, ModuleIndex};
@@ -227,26 +244,61 @@ mod tests {
         assert_eq!(entries, expected);
     }
 
-    // The words of the line and its hint: repairable codes point at the
-    // install, any other code waits for a newer package.
+    // The words of the line and its hint: repairable codes say to install
+    // the droplet again, any other code gives its cause, the first one that
+    // is not repairable winning.
     #[test]
     fn test_line_format() {
         let built = entry("cam", vec![CompatCode::ModuleNotBuilt]);
         let not_covered = entry("cam", vec![CompatCode::KernelSeriesNotCovered]);
+        let too_old = entry("cam", vec![CompatCode::KernelTooOld]);
+        let unreadable = entry("cam", vec![CompatCode::KernelsUnreadable]);
         let codes = vec![CompatCode::ModuleNotBuilt, CompatCode::ModuleMissing];
         let mixed = entry("cam", codes);
         assert_eq!(
             compat_line(&built),
-            "droplet cam: module_not_built (repair: hyprnux-droplet install --only cam)"
+            "droplet cam: module_not_built (install this droplet again to rebuild it)"
         );
         assert_eq!(
             compat_line(&not_covered),
             "droplet cam: kernel_series_not_covered (waits for a newer droplet package)"
         );
         assert_eq!(
-            compat_line(&mixed),
-            "droplet cam: module_not_built, module_missing (waits for a newer droplet package)"
+            compat_line(&too_old),
+            "droplet cam: kernel_too_old (the kernel is too old: update the system)"
         );
+        assert_eq!(
+            compat_line(&unreadable),
+            "droplet cam: kernels_unreadable (the kernels cannot be read)"
+        );
+        assert_eq!(
+            compat_line(&mixed),
+            "droplet cam: module_not_built, module_missing \
+             (a kernel module it needs is missing or replaced)"
+        );
+    }
+
+    // No line shows a command, whatever the code: pacman's output, where
+    // the hook's lines go, may be read outside a terminal.
+    #[test]
+    fn test_no_line_shows_a_command() {
+        let codes = [
+            CompatCode::ModuleNotBuilt,
+            CompatCode::KernelSeriesNotCovered,
+            CompatCode::KernelTooOld,
+            CompatCode::NoBootKernel,
+            CompatCode::KernelsUnreadable,
+            CompatCode::ModuleIndexUnreadable,
+            CompatCode::ModuleMasked,
+            CompatCode::ModuleMissing,
+            CompatCode::ExternalModule,
+        ];
+        for code in codes {
+            let line = compat_line(&entry("cam", vec![code]));
+            for word in ["hyprnux-droplet", "sudo", "--", "terminal"] {
+                assert!(!line.contains(word), "{line}");
+            }
+        }
     }
 
     // A problem is always said; the line that all is well is not, with
@@ -259,7 +311,7 @@ mod tests {
         for quiet in [false, true] {
             assert_eq!(
                 lines(&broken, quiet),
-                ["droplet cam: module_not_built (repair: hyprnux-droplet install --only cam)"]
+                ["droplet cam: module_not_built (install this droplet again to rebuild it)"]
             );
         }
     }
