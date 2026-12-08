@@ -5,7 +5,8 @@
 //! after the lock: the state, the edition, the hardware, the system facts
 //! and the discovery of the system source ([`install_sources`]). It builds
 //! the plan with [`super::plan::plan`], the function `install --dry-run`
-//! prints, then calls [`install`]:
+//! prints (or [`super::plan::plan_with_updates`], which also takes what
+//! pacman says about pending system updates), then calls [`install`]:
 //!
 //! 1. [`select_for_install`], the last check before any write: a name
 //!    found twice, a step that is not a system droplet with its folder
@@ -555,12 +556,13 @@ mod tests {
     use crate::core::edition::Edition;
     use crate::core::hardware::{CpuInfo, DmiInfo, Hardware, PciDevice};
     use crate::core::resolver::ExclusionReason;
+    use crate::core::system::SystemUpdates;
     use crate::core::types::{PackageName, PciClass, PciDeviceId, PciVendorId, RepoName};
     use crate::engine::atomic_write::{OwnerPolicy, STAGING_DIR};
     use crate::engine::disable::{disable_droplet, undo, undo_plan, PackageRemoval};
     use crate::engine::journal::JOURNAL_FILE;
     use crate::engine::patcher;
-    use crate::engine::plan::{plan, DropletAction};
+    use crate::engine::plan::{plan, plan_with_updates, DropletAction};
     use crate::engine::state::{AppliedPatch, DisableLeft, DropletStatus};
     use crate::test_dirs::scratch;
     use std::cell::RefCell;
@@ -2905,5 +2907,105 @@ mod tests {
 
         assert!(planned.steps.is_empty(), "{:?}", planned.steps);
         assert_eq!(planned.already_applied, ["cam"]);
+    }
+
+    // With system updates pending, the repair of an unbuilt module is set
+    // aside like any `pacman -S`: no step, nothing reinstalled, the record
+    // and the files as they were, and `--only` refuses it with the reason.
+    #[test]
+    fn test_pending_updates_set_aside_the_repair_of_an_unbuilt_module() {
+        let b = Bench::new();
+        let w = b.writer();
+        let mut run = start(&b, &w);
+        let pacman = FakePacman::default();
+        let (_, system) = unbuilt_module(&b, &w, &mut run, &pacman, "t-cam-dkms");
+        let discovery = b.discover(false);
+        let planned = plan_with_updates(
+            &discovery,
+            &hardware(),
+            &system,
+            &run.state,
+            Edition::Community,
+            SystemUpdates::Pending,
+        )
+        .unwrap();
+        assert!(planned.steps.is_empty(), "{:?}", planned.steps);
+        assert_eq!(planned.result.blocked.len(), 1);
+        assert_eq!(planned.result.blocked[0].name.as_str(), "cam");
+        let before = cam_bytes(&b);
+
+        let error = crate::engine::plan::only_with_requirements(
+            planned.clone(),
+            &cam(),
+            &run.state,
+            Edition::Community,
+        )
+        .unwrap_err();
+        assert!(matches!(error, DropletError::InstallRefused(_)), "{error}");
+
+        let outcome = install(
+            &w,
+            &run.lock,
+            &mut run.state,
+            &planned,
+            &discovery,
+            &system,
+            &pacman,
+        )
+        .unwrap();
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert!(outcome.applied.is_empty());
+        assert!(pacman.reinstalled.borrow().is_empty());
+        assert_eq!(cam_bytes(&b), before);
+        assert_eq!(state_names(&b), ["cam"]);
+    }
+
+    // With system updates pending, the droplet that would add a package is
+    // set aside alone, the one with no package is applied, and pacman is
+    // never asked to install or reinstall anything.
+    #[test]
+    fn test_pending_updates_apply_the_rest_and_set_aside_the_droplet_with_packages() {
+        let b = Bench::new();
+        b.system("a-adds", "packages:\n  install: [t-new]\n");
+        b.system("b-plain", "");
+        let discovery = b.discover(false);
+        let system = facts(Ok(&[]));
+        let w = b.writer();
+        let mut run = start(&b, &w);
+        let planned = plan_with_updates(
+            &discovery,
+            &hardware(),
+            &system,
+            &run.state,
+            Edition::Community,
+            SystemUpdates::Pending,
+        )
+        .unwrap();
+        assert_eq!(step_names(&planned), ["b-plain"]);
+        assert_eq!(planned.result.blocked.len(), 1);
+        assert_eq!(planned.result.blocked[0].name.as_str(), "a-adds");
+
+        let pacman = FakePacman::default();
+        let outcome = install(
+            &w,
+            &run.lock,
+            &mut run.state,
+            &planned,
+            &discovery,
+            &system,
+            &pacman,
+        )
+        .unwrap();
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert_eq!(applied_names(&outcome), ["b-plain"]);
+        assert!(pacman.calls.borrow().is_empty());
+        assert!(pacman.reinstalled.borrow().is_empty());
+        let recorded: Vec<String> = b
+            .state()
+            .applied_droplets
+            .iter()
+            .map(|d| d.name.to_string())
+            .collect();
+        assert_eq!(recorded, ["b-plain"]);
     }
 }

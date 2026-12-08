@@ -51,6 +51,10 @@ pub(super) fn collect(
     let root = read.sysroot.as_deref().unwrap_or(Path::new("/"));
     let hardware = read.hardware()?;
     let system = read.system_facts();
+    // Asked only on the real root, silently: Settings calls the inventory
+    // often, and a droplet an install would set aside for pending system
+    // updates shows the same code here.
+    let updates = read.updates();
     let scan = devices::scan(root);
     let found = discover_droplets(read)?;
     print_issues(&found);
@@ -58,7 +62,7 @@ pub(super) fn collect(
         eprintln!("{} {}", "!".yellow(), note);
     }
     Ok(inventory::assemble(
-        edition, &hardware, &scan, &found, &system, state,
+        edition, &hardware, &scan, &found, &system, state, updates,
     ))
 }
 

@@ -25,6 +25,9 @@
 //! The boot image (initramfs) is not read here: it needs root, so
 //! a plan says « not checked », never « free ».
 //!
+//! [`SystemUpdates`] is what pacman says about pending system updates, as a
+//! plain value: asking pacman is the caller's, never done here.
+//!
 //! Nothing here writes, runs a process or follows a link.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -537,6 +540,9 @@ pub enum BlockReason {
     PackagePresent { name: PackageName },
     /// The installed packages could not be read.
     PackagesUnreadable { error: String },
+    /// System updates are pending and installing the droplet would run
+    /// `pacman -S`: a partial upgrade is never made.
+    SystemUpdateNeeded,
 }
 
 impl BlockReason {
@@ -555,6 +561,7 @@ impl BlockReason {
             Self::PackagePresent { .. } => {
                 Some("uninstall this package first; the engine never removes it")
             }
+            Self::SystemUpdateNeeded => Some("update the system first; the engine never does it"),
             Self::NoBootKernel
             | Self::KernelsUnreadable { .. }
             | Self::ModuleIndexUnreadable { .. }
@@ -598,6 +605,56 @@ impl fmt::Display for BlockReason {
             Self::PackagesUnreadable { error } => {
                 write!(f, "installed packages not readable: {error}")
             }
+            Self::SystemUpdateNeeded => write!(
+                f,
+                "system updates are pending: the system must be updated before packages are \
+                 installed"
+            ),
+        }
+    }
+}
+
+/// What pacman says about system updates waiting in the sync databases
+/// already on disk. It is a value the caller asks for once and passes down,
+/// so that nothing in the planning code starts a process and tests can say
+/// any answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemUpdates {
+    /// At least one package has a newer version waiting, not held back.
+    Pending,
+    /// Nothing is waiting, or every package waiting is held back.
+    UpToDate,
+    /// pacman could not say: it did not start, was killed, or answered in
+    /// a way that means nothing.
+    Unknown,
+}
+
+impl SystemUpdates {
+    /// The answer of the listing of updates, from pacman's exit `code`
+    /// (`None` when a signal ended it) and its standard output `listing`.
+    /// That listing reads the sync databases already on disk, so it never
+    /// reaches the network, and pacman exits 1 when it has nothing to list.
+    /// A line that ends with `[ignored]` is a package the person chose to
+    /// hold, so it does not count. A code and a listing that disagree (no
+    /// line with exit 0, a line with exit 1) are not understood, so they
+    /// are `Unknown`.
+    pub fn from_query(code: Option<i32>, listing: &str) -> Self {
+        let mut counted = 0usize;
+        let mut ignored = 0usize;
+        for line in listing.lines().map(str::trim_end) {
+            if line.is_empty() {
+                continue;
+            }
+            if line.ends_with("[ignored]") {
+                ignored += 1;
+            } else {
+                counted += 1;
+            }
+        }
+        match (code, counted, ignored) {
+            (Some(0), 1.., _) => Self::Pending,
+            (Some(0 | 1), 0, 1..) | (Some(1), 0, 0) => Self::UpToDate,
+            _ => Self::Unknown,
         }
     }
 }
@@ -1711,5 +1768,43 @@ updates/dkms/intel-ipu6-psys.ko.zst: kernel/drivers/media/pci/intel/ipu6/intel-i
             SystemVerdict::Blocked(r)
                 if matches!(r.as_slice(), [BlockReason::PackagesUnreadable { .. }])
         ));
+    }
+
+    // The listing of pending updates: only lines that do not end with
+    // `[ignored]` count, and a code that disagrees with the listing is
+    // not understood.
+    #[test]
+    fn test_from_query_counts_lines_not_ignored() {
+        use SystemUpdates::{Pending, Unknown, UpToDate};
+        let ask = SystemUpdates::from_query;
+        let one = "linux 6.1-1 -> 6.2-1\n";
+        let held = "linux 6.1-1 -> 6.2-1 [ignored]\n";
+        let mixed = "linux 6.1-1 -> 6.2-1 [ignored]\nmesa 1-1 -> 2-1\n";
+        assert_eq!(ask(Some(0), one), Pending);
+        assert_eq!(ask(Some(0), mixed), Pending);
+        assert_eq!(ask(Some(0), held), UpToDate);
+        assert_eq!(ask(Some(1), held), UpToDate);
+        assert_eq!(ask(Some(1), ""), UpToDate);
+        assert_eq!(ask(Some(1), "\n  \n"), UpToDate);
+        assert_eq!(ask(Some(0), ""), Unknown);
+        assert_eq!(ask(Some(1), one), Unknown);
+        assert_eq!(ask(Some(2), one), Unknown);
+        assert_eq!(ask(Some(2), ""), Unknown);
+        assert_eq!(ask(None, one), Unknown);
+        assert_eq!(ask(None, ""), Unknown);
+        // The marker counts at the end of the line only.
+        assert_eq!(ask(Some(0), "a 1-1 -> 2-1 [ignored] x\n"), Pending);
+        // A last line without a newline, with trailing blanks, still counts.
+        assert_eq!(ask(Some(0), "a 1-1 -> 2-1 [ignored]  "), UpToDate);
+    }
+
+    #[test]
+    fn test_system_update_needed_reason_has_text_and_remedy() {
+        let reason = BlockReason::SystemUpdateNeeded;
+        assert!(reason.to_string().contains("system updates are pending"));
+        let remedy = reason.remedy().unwrap();
+        assert!(remedy.contains("update the system first"), "{remedy}");
+        // Said in words: op's error, which Settings may show, names no command.
+        assert!(!remedy.contains("pacman"), "{remedy}");
     }
 }

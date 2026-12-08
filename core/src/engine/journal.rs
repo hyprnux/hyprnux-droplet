@@ -17,8 +17,10 @@
 //! other name there is kept and reported.
 //!
 //! This file starts no program: the package step is the caller's
-//! [`PackageStep`]. A repair by reinstall alone (`reinstall_repair`) writes
-//! nothing and has no journal.
+//! [`PackageStep`], which also says whether system updates are pending, so
+//! that a reinstall is never made on a system that must be updated first. A
+//! repair by reinstall alone (`reinstall_repair`) writes nothing and has no
+//! journal.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -26,7 +28,7 @@ use std::path::PathBuf;
 
 use crate::core::compat::{dkms_compat, rebuild_packages, CompatCode};
 use crate::core::droplet::{DkmsBuilt, FileSpec, PatchConfig};
-use crate::core::system::{check_dkms_built, series_not_covered, SystemFacts};
+use crate::core::system::{check_dkms_built, series_not_covered, SystemFacts, SystemUpdates};
 use crate::core::types::{
     CreatableDir, DropletName, FileMode, PackageName, PatchTarget, SystemPath,
 };
@@ -211,6 +213,13 @@ pub trait PackageStep: PackageRemoval {
     /// with headers. It never adds a package (a name not installed is
     /// refused) and so leaves nothing to roll back when it fails.
     fn reinstall(&self, names: &[PackageName]) -> Result<(), DropletError>;
+
+    /// What pacman says about pending system updates, asked right before a
+    /// reinstall that would run `pacman -S` without `--needed`. A step that
+    /// cannot ask (a test fake) says `Unknown`, which changes nothing.
+    fn updates(&self) -> SystemUpdates {
+        SystemUpdates::Unknown
+    }
 }
 
 /// What a rollback or a resume did.
@@ -706,6 +715,8 @@ pub(crate) fn check_series_covered(
 ///   run's interruption ([`is_interruption`]), the module not read again;
 /// - the module is neither built nor plainly "not built" (kernels or index unreadable, say):
 ///   no pacman, `ModuleNotBuilt` with that detail, so a success is never reported on a guess;
+/// - system updates pending ([`PackageStep::updates`]): no pacman, `ModuleNotBuilt` whose
+///   detail ends "(a system update is needed first, so X was not installed again)";
 /// - pacman failed: the module is read again; still not built: `ModuleNotBuilt` whose
 ///   detail ends "(installing X again failed: <pacman error>)"; built after all: the pacman
 ///   error as it is;
@@ -725,19 +736,28 @@ pub(crate) fn reinstall_repair(
     let facts = SystemFacts::read(writer.root());
     // Built meanwhile: nothing to do. Any other state than "not built" (an unreadable index,
     // say) is no ground for pacman and no ground for a success either.
-    match check_dkms_built(spec, &facts) {
+    let not_built = match check_dkms_built(spec, &facts) {
         Ok(_) => return Ok(Vec::new()),
         Err(detail) if dkms_compat(spec, &facts) != Some(CompatCode::ModuleNotBuilt) => {
             return Err(not_built_error(spec, &facts, detail, not_touched(writes)));
         }
-        Err(_) => {}
-    }
+        Err(detail) => detail,
+    };
     let again = rebuild_packages(&writes.packages);
     if again.is_empty() {
         return Err(DropletError::InstallRefused(format!(
             "droplet '{}' has no DKMS package to install again",
             writes.name
         )));
+    }
+    // With updates waiting, `pacman -S` would upgrade part of the system
+    // only: nothing is installed again, and the droplet stays as it is.
+    if packages.updates() == SystemUpdates::Pending {
+        let detail = format!(
+            "{not_built} (a system update is needed first, so {} was not installed again)",
+            package_list(&again)
+        );
+        return Err(not_built_error(spec, &facts, detail, not_touched(writes)));
     }
     let failed = match packages.reinstall(&again) {
         Ok(()) => None,
@@ -776,6 +796,8 @@ fn not_touched(writes: &DropletWrites) -> String {
 /// it failed, for [`check_modules_built`] to say, since the check that
 /// follows decides what a module still missing means. A signal noted while
 /// pacman ran is no such failure: the run stops with it, as an install does.
+/// With system updates pending nothing is installed again: that is a
+/// `Some(why)` too, which says an update is needed first.
 fn rebuild_modules(
     writer: &Writer,
     spec: &DkmsBuilt,
@@ -794,6 +816,14 @@ fn rebuild_modules(
         .collect();
     if again.is_empty() {
         return Ok(None);
+    }
+    // With updates waiting, `pacman -S` would upgrade part of the system
+    // only: it is not run, and the check that follows says why.
+    if packages.updates() == SystemUpdates::Pending {
+        return Ok(Some(format!(
+            "a system update is needed first, so {} was not installed again",
+            package_list(&again)
+        )));
     }
     match packages.reinstall(&again) {
         Ok(()) => Ok(None),
@@ -1238,6 +1268,10 @@ mod tests {
         /// What a reinstall does once it is noted: a DKMS hook that builds
         /// the module, or a failure. It succeeds and does nothing by default.
         on_reinstall: Box<dyn Fn() -> Result<(), DropletError>>,
+        /// What the step says about pending updates when it is asked.
+        updates: Cell<SystemUpdates>,
+        /// How many times it was asked.
+        asked: Cell<usize>,
     }
 
     impl<F: Fn(&[PackageName]) -> Result<Vec<PackageName>, DropletError>> PackageStep for Fake<F> {
@@ -1249,6 +1283,11 @@ mod tests {
         fn reinstall(&self, names: &[PackageName]) -> Result<(), DropletError> {
             self.reinstalled.borrow_mut().push(names.to_vec());
             (self.on_reinstall)()
+        }
+
+        fn updates(&self) -> SystemUpdates {
+            self.asked.set(self.asked.get() + 1);
+            self.updates.get()
         }
     }
 
@@ -1264,6 +1303,8 @@ mod tests {
             calls: Cell::new(0),
             reinstalled: RefCell::new(Vec::new()),
             on_reinstall: Box::new(|| Ok(())),
+            updates: Cell::new(SystemUpdates::Unknown),
+            asked: Cell::new(0),
         }
     }
 
@@ -1398,6 +1439,79 @@ mod tests {
         assert!(b.load().get_droplet(&name("t")).is_none());
     }
 
+    // Updates are waiting: `pacman -S` would upgrade part of the system, so
+    // nothing is installed again, and the check that follows says that a
+    // system update is needed first. Nothing is recorded.
+    #[test]
+    fn test_pending_updates_stop_the_reinstall_and_the_check_says_why() {
+        let b = Bench::new();
+        put_kernel(&b, "7.3.6-arch1-2", "");
+        let w = b.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        let step = fake(|_| Ok(Vec::new()));
+        step.updates.set(SystemUpdates::Pending);
+
+        let error = apply_droplet(&w, &lock, &mut state, &dkms_writes(), &step).unwrap_err();
+
+        let DropletError::RolledBack { cause, .. } = &error else {
+            panic!("expected RolledBack, got {error}");
+        };
+        assert!(
+            matches!(**cause, DropletError::ModuleNotBuilt { .. }),
+            "{cause}"
+        );
+        let text = error.to_string();
+        assert!(text.contains("a system update is needed first"), "{text}");
+        assert!(
+            text.contains("t-camera-dkms was not installed again"),
+            "{text}"
+        );
+        assert!(step.reinstalled.borrow().is_empty());
+        assert_eq!(step.asked.get(), 1);
+        assert!(b.load().get_droplet(&name("t")).is_none());
+        assert!(!b.journal_exists());
+    }
+
+    // Nothing waiting: the reinstall is made as before.
+    #[test]
+    fn test_up_to_date_updates_reinstall_as_before() {
+        let b = Bench::new();
+        let dep = put_kernel(&b, "7.3.6-arch1-2", "");
+        let w = b.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        let mut step = fake(|_| Ok(Vec::new()));
+        step.updates.set(SystemUpdates::UpToDate);
+        step.on_reinstall = Box::new(move || {
+            fs::write(&dep, BUILT_DEP).unwrap();
+            Ok(())
+        });
+
+        let applied = apply_droplet(&w, &lock, &mut state, &dkms_writes(), &step).unwrap();
+
+        assert_eq!(applied.status, DropletStatus::Applied);
+        assert_eq!(*step.reinstalled.borrow(), [vec![package("t-camera-dkms")]]);
+        assert_eq!(step.asked.get(), 1);
+    }
+
+    // A package this run added is not installed again, so nothing is asked.
+    #[test]
+    fn test_a_package_this_run_added_asks_nothing() {
+        let b = Bench::new();
+        put_kernel(&b, "7.3.6-arch1-2", "");
+        let w = b.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        let step = fake(|_| Ok(vec![package("t-camera-dkms")]));
+        step.updates.set(SystemUpdates::Pending);
+
+        apply_droplet(&w, &lock, &mut state, &dkms_writes(), &step).unwrap_err();
+
+        assert!(step.reinstalled.borrow().is_empty());
+        assert_eq!(step.asked.get(), 0);
+    }
+
     // A module already built, or a series no kernel has, asks for no
     // reinstall.
     #[test]
@@ -1483,6 +1597,36 @@ mod tests {
         assert_eq!(engine_tree(&b), before);
         assert!(!b.journal_exists());
         assert!(b.staging_names().is_empty());
+    }
+
+    // With system updates pending the repair installs nothing again and
+    // touches nothing: the error says an update is needed first.
+    #[test]
+    fn test_reinstall_repair_waits_for_pending_updates() {
+        let b = Bench::new();
+        put_kernel(&b, "7.3.6-arch1-2", "");
+        let w = b.writer();
+        let lock = w.lock().unwrap();
+        let writes = DropletWrites {
+            packages: vec![package("t-stack"), package("t-camera-dkms")],
+            ..dkms_writes()
+        };
+        let spec = writes.dkms_built.clone().unwrap();
+        let step = fake(|_| Ok(Vec::new()));
+        step.updates.set(SystemUpdates::Pending);
+        let before = engine_tree(&b);
+
+        let error = reinstall_repair(&w, &lock, &spec, &writes, &step).unwrap_err();
+
+        assert!(
+            matches!(error, DropletError::ModuleNotBuilt { .. }),
+            "{error}"
+        );
+        let text = error.to_string();
+        assert!(text.contains("a system update is needed first"), "{text}");
+        assert!(text.contains("nothing was taken out"), "{text}");
+        assert!(step.reinstalled.borrow().is_empty());
+        assert_eq!(engine_tree(&b), before);
     }
 
     // A module built in the meantime asks for nothing.

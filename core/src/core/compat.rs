@@ -12,7 +12,9 @@
 //! - [`rebuild_packages`]: what to reinstall so that DKMS builds again, the
 //!   `*-dkms` packages only;
 //! - [`repair_packages`]: whether the engine can repair a droplet whose module
-//!   is not built, by reinstalling those packages and nothing else.
+//!   is not built, by reinstalling those packages and nothing else;
+//! - [`runs_pacman_install`]: whether installing a droplet would run
+//!   `pacman -S`, which a system with updates waiting must not allow.
 //!
 //! [`CompatReport`] is the document `compat.json`, which the pacman hook
 //! writes next to the operation file so that Settings looks again.
@@ -128,7 +130,9 @@ fn block_code(reason: &BlockReason) -> Option<CompatCode> {
         BlockReason::ModuleMasked { .. } => Some(CompatCode::ModuleMasked),
         BlockReason::ModuleMissing { .. } => Some(CompatCode::ModuleMissing),
         BlockReason::ExternalModule { .. } => Some(CompatCode::ExternalModule),
-        BlockReason::PackagePresent { .. } | BlockReason::PackagesUnreadable { .. } => None,
+        BlockReason::PackagePresent { .. }
+        | BlockReason::PackagesUnreadable { .. }
+        | BlockReason::SystemUpdateNeeded => None,
     }
 }
 
@@ -180,6 +184,31 @@ pub fn repair_packages(droplet: &Droplet, facts: &SystemFacts) -> Option<Vec<Pac
     let again = rebuild_packages(&droplet.packages.install);
     let ready = !again.is_empty() && again.iter().all(|p| installed.contains(p.as_str()));
     ready.then_some(again)
+}
+
+/// True when installing `droplet` on `facts` would run `pacman -S`: a package
+/// of `packages.install` that is not installed, or a DKMS reinstall for a
+/// module not built. False when the installed packages cannot be read:
+/// pacman is never started then (the install and the reinstall of the
+/// engine both refuse first), and the install keeps its own refusal.
+pub fn runs_pacman_install(droplet: &Droplet, facts: &SystemFacts) -> bool {
+    let Ok(installed) = &facts.packages else {
+        return false;
+    };
+    let adds = droplet
+        .packages
+        .install
+        .iter()
+        .any(|name| !installed.contains(name.as_str()));
+    let rebuilds = droplet
+        .kernel
+        .as_ref()
+        .and_then(|k| k.dkms_built.as_ref())
+        .is_some_and(|spec| {
+            dkms_compat(spec, facts) == Some(CompatCode::ModuleNotBuilt)
+                && !rebuild_packages(&droplet.packages.install).is_empty()
+        });
+    adds || rebuilds
 }
 
 /// One droplet of the report and why it may not work.
@@ -616,5 +645,68 @@ mod tests {
         }
         let entry = text.replace("\"compat\"", "\"other\":1,\"compat\"");
         assert!(serde_json::from_str::<CompatReport>(&entry).is_err());
+    }
+
+    // A package of `packages.install` that is not installed makes the
+    // install run pacman.
+    #[test]
+    fn test_runs_pacman_install_for_a_missing_package() {
+        let adds = droplet("packages:\n  install: [libcamera, tool]\n");
+        let on = with_packages(facts(Vec::new()), &["libcamera"]);
+        assert!(runs_pacman_install(&adds, &on));
+        let none = facts(Vec::new());
+        assert!(runs_pacman_install(&adds, &none));
+    }
+
+    // With every package there, and no module to build, pacman is not
+    // started.
+    #[test]
+    fn test_runs_pacman_install_false_when_every_package_is_installed() {
+        let adds = droplet("packages:\n  install: [libcamera, tool]\n");
+        let on = with_packages(facts(Vec::new()), &["libcamera", "tool", "other"]);
+        assert!(!runs_pacman_install(&adds, &on));
+    }
+
+    // The packages are all there but the module is not built: the install
+    // installs the DKMS package again, which is `pacman -S`.
+    #[test]
+    fn test_runs_pacman_install_true_for_a_dkms_module_not_built() {
+        let tail = format!("{BUILT}packages:\n  install: [hm1092-dkms, tool]\n");
+        let cam = droplet(&tail);
+        let all = ["hm1092-dkms", "tool"];
+        let unbuilt = with_packages(facts(vec![kernel("7.3.6-arch1-2", Some(IN_TREE))]), &all);
+        assert!(runs_pacman_install(&cam, &unbuilt));
+        let built = with_packages(facts(vec![kernel("7.3.6-arch1-2", Some(DKMS))]), &all);
+        assert!(!runs_pacman_install(&cam, &built));
+        // A series no kernel has is not repairable: nothing is reinstalled.
+        let other = with_packages(facts(vec![kernel("7.4.1-arch1-1", Some(IN_TREE))]), &all);
+        assert!(!runs_pacman_install(&cam, &other));
+    }
+
+    // A database that cannot be read keeps pacman from starting, and the
+    // install refuses first: nothing is set aside for pending updates.
+    #[test]
+    fn test_runs_pacman_install_false_with_unreadable_packages() {
+        let adds = droplet("packages:\n  install: [libcamera]\n");
+        let mut unread = facts(Vec::new());
+        unread.packages = Err("database gone".to_string());
+        assert!(!runs_pacman_install(&adds, &unread));
+        let tail = format!("{BUILT}packages:\n  install: [hm1092-dkms]\n");
+        let cam = droplet(&tail);
+        let mut unread = facts(vec![kernel("7.3.6-arch1-2", Some(IN_TREE))]);
+        unread.packages = Err("database gone".to_string());
+        assert!(!runs_pacman_install(&cam, &unread));
+    }
+
+    // Nothing to install and nothing to reinstall: no pacman.
+    #[test]
+    fn test_runs_pacman_install_false_without_packages_and_without_dkms() {
+        let plain = facts(vec![kernel("7.3.6-arch1-2", Some(IN_TREE))]);
+        assert!(!runs_pacman_install(&droplet(""), &plain));
+        // A module not built, but no package that could build it.
+        let cam = droplet(BUILT);
+        assert!(!runs_pacman_install(&cam, &plain));
+        let unbuilt = facts(vec![kernel("7.3.6-arch1-2", Some(""))]);
+        assert!(!runs_pacman_install(&cam, &unbuilt));
     }
 }

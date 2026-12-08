@@ -71,8 +71,10 @@ mod tests {
 
     // Pacman is started by its fixed path
     // only. Outside the tests the program is set from `PACMAN` alone; the
-    // constructor that takes another path exists in tests only, and no
-    // code of the crate or of the CLI starts `pacman -Q`.
+    // constructor that takes another path exists in tests only, and the one
+    // read-only query, the listing of pending updates, is named once, in
+    // `packages.rs`: no other code of the crate or of the CLI starts a
+    // query of pacman.
     #[test]
     fn test_pacman_by_fixed_path_only() {
         let code: String = engine_code()
@@ -81,6 +83,8 @@ mod tests {
             .map(|(_, code)| code)
             .collect();
         assert!(code.contains("pub const PACMAN: &str = \"/usr/bin/pacman\";"));
+        assert!(code.contains("pub const PENDING_ARGS: [&str; 1] = [\"-Qu\"];"));
+        assert_eq!(code.matches("\"-Q").count(), 1);
         let set: Vec<&str> = code
             .match_indices("program: ")
             .map(|(at, _)| code[at..].lines().next().unwrap())
@@ -98,21 +102,27 @@ mod tests {
         assert!(code[..test_only].trim_end().ends_with("#[cfg(test)]"));
         assert_eq!(code.matches("with_program").count(), 1);
         for (file, code) in engine_code() {
-            assert!(!code.contains("\"-Q\""), "{file}");
+            assert!(
+                file.ends_with("/packages.rs") || !code.contains("\"-Q"),
+                "{file}"
+            );
             assert!(file.ends_with("/packages.rs") || !code.contains("with_program"));
         }
         for code in cli_code() {
-            assert!(!code.contains("\"-Q\"") && !code.contains("with_program"));
+            assert!(!code.contains("\"-Q") && !code.contains("with_program"));
         }
     }
 
-    // Every start of pacman takes one of the three fixed option lists: the
-    // install, the reinstall (the same without `--needed`, so that the
-    // hooks of an installed package run again) and the removal. Each ends
-    // with `--`, and none holds an option that widens what pacman may do.
+    // Every start of pacman takes one of the three fixed option lists that
+    // change the system: the install, the reinstall (the same without
+    // `--needed`, so that the hooks of an installed package run again) and
+    // the removal. Each ends with `--`, and none holds an option that
+    // widens what pacman may do. The fourth start is the read-only query of
+    // pending updates: one fixed option, and the only start whose standard
+    // output is captured.
     #[test]
     fn test_pacman_takes_only_the_fixed_option_lists() {
-        use super::packages::{INSTALL_ARGS, REINSTALL_ARGS, REMOVE_ARGS};
+        use super::packages::{INSTALL_ARGS, PENDING_ARGS, REINSTALL_ARGS, REMOVE_ARGS};
         let code: String = engine_code()
             .into_iter()
             .filter(|(file, _)| file.ends_with("/packages.rs"))
@@ -127,6 +137,10 @@ mod tests {
             used.join(" "),
             "INSTALL_ARGS REMOVE_ARGS REINSTALL_ARGS REMOVE_ARGS"
         );
+        assert_eq!(PENDING_ARGS, ["-Qu"]);
+        let query = "self.command(&PENDING_ARGS, &[])";
+        assert_eq!(code.matches(query).count(), 1);
+        assert_eq!(code.matches("Stdio::piped()").count(), 1);
         assert!(INSTALL_ARGS.contains(&"--needed"));
         assert!(!REINSTALL_ARGS.contains(&"--needed"));
         assert!(!REMOVE_ARGS.contains(&"--needed"));

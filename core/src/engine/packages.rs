@@ -9,20 +9,27 @@
 //! journal, staging) are all close-on-exec, so pacman inherits none. Signals
 //! sent to the engine meanwhile are noted, never ignored ([`signals`]).
 //!
+//! The one other start is a read-only query, [`PENDING_ARGS`], which asks
+//! whether system updates are waiting ([`Pacman::pending`]). It has the same
+//! path, environment, folder and input; its standard output is captured with
+//! a bound ([`PENDING_MAX_BYTES`]) and its standard error is dropped. It reads
+//! the sync databases already on disk, never the network, and changes nothing.
+//!
 //! Which packages an install added is read from the pacman local database
-//! before and after it, never by `pacman -Q`: only those are
-//! recorded as added, and only those are ever removed,
-//! once the same database shows them still installed. The path of a fake pacman reaches this file only through the
-//! library, in tests.
+//! before and after it, never by asking pacman: only those are recorded as
+//! added, and only those are ever removed, once the same database shows them
+//! still installed. The path of a fake pacman reaches this file only through
+//! the library, in tests.
 //!
 //! [`signals`]: crate::engine::signals
 
 use std::collections::BTreeSet;
+use std::io::Read;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 
-use crate::core::system;
+use crate::core::system::{self, SystemUpdates};
 use crate::core::types::PackageName;
 use crate::engine::journal::PackageStep;
 use crate::engine::signals::Noting;
@@ -39,6 +46,11 @@ pub const INSTALL_ARGS: [&str; 4] = ["-S", "--needed", "--noconfirm", "--"];
 pub const REINSTALL_ARGS: [&str; 3] = ["-S", "--noconfirm", "--"];
 /// Options of a removal, before the names.
 pub const REMOVE_ARGS: [&str; 3] = ["-R", "--noconfirm", "--"];
+/// The one read-only query: the packages with a newer version in the sync
+/// databases already on disk, one line each; exit 1 when there is none.
+pub const PENDING_ARGS: [&str; 1] = ["-Qu"];
+/// The most of the listing of [`PENDING_ARGS`] that is read, in bytes.
+pub const PENDING_MAX_BYTES: u64 = 1024 * 1024;
 
 /// The package manager of a root.
 #[derive(Debug, Clone)]
@@ -207,12 +219,60 @@ impl Pacman {
         })
     }
 
+    /// Asks pacman whether system updates are waiting, with the read-only
+    /// listing [`PENDING_ARGS`]: no root, no network, nothing written. It
+    /// starts the same way as every other pacman call, except that its
+    /// standard output is captured and its standard error dropped. At most
+    /// [`PENDING_MAX_BYTES`] are read; a longer listing is cut after its last
+    /// whole line and pacman is stopped, since one counted line is enough to
+    /// say `Pending`. A pacman that cannot start, is killed or answers in a
+    /// way that means nothing is `Unknown`, never an error. There is no time
+    /// limit, like every other start of pacman.
+    pub fn pending(&self) -> SystemUpdates {
+        let mut command = self.command(&PENDING_ARGS, &[]);
+        command.stdout(Stdio::piped()).stderr(Stdio::null());
+        let Ok(mut child) = command.spawn() else {
+            return SystemUpdates::Unknown;
+        };
+        let Some(out) = child.stdout.take() else {
+            stop(&mut child);
+            return SystemUpdates::Unknown;
+        };
+        let mut listing = Vec::new();
+        if out
+            .take(PENDING_MAX_BYTES + 1)
+            .read_to_end(&mut listing)
+            .is_err()
+        {
+            stop(&mut child);
+            return SystemUpdates::Unknown;
+        }
+        if listing.len() as u64 > PENDING_MAX_BYTES {
+            stop(&mut child);
+            // A half line could hide an ignored marker at its end.
+            let whole = listing
+                .iter()
+                .rposition(|byte| *byte == b'\n')
+                .map_or(0, |at| at + 1);
+            listing.truncate(whole);
+            let text = String::from_utf8_lossy(&listing);
+            return SystemUpdates::from_query(Some(0), &text);
+        }
+        match child.wait() {
+            Ok(status) => {
+                let text = String::from_utf8_lossy(&listing);
+                SystemUpdates::from_query(status.code(), &text)
+            }
+            Err(_) => SystemUpdates::Unknown,
+        }
+    }
+
     fn installed(&self) -> Result<BTreeSet<String>, DropletError> {
         system::installed_packages(&self.root).map_err(DropletError::PackageDbUnreadable)
     }
 
     /// pacman with `options` then `names`: cleared environment, folder `/`,
-    /// input `/dev/null`, outputs inherited.
+    /// input `/dev/null`, outputs inherited (the caller may change them).
     fn command(&self, options: &[&str], names: &[PackageName]) -> Command {
         let mut command = Command::new(&self.program);
         command
@@ -241,6 +301,17 @@ impl PackageStep for Pacman {
     fn reinstall(&self, names: &[PackageName]) -> Result<(), DropletError> {
         Pacman::reinstall(self, names)
     }
+
+    fn updates(&self) -> SystemUpdates {
+        Pacman::pending(self)
+    }
+}
+
+/// Stops a query that is not read to its end, and waits for it so that no
+/// process is left behind. Both can only fail when it is gone already.
+fn stop(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// The names asked for that were absent before and present after.
@@ -284,7 +355,7 @@ mod tests {
     use crate::test_dirs::scratch;
     use std::ffi::CString;
     use std::fs::{self, File, OpenOptions, Permissions};
-    use std::io::{self, Read, Write};
+    use std::io::{self, Write};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::Path;
@@ -325,6 +396,8 @@ mod tests {
                  top='{top}'\n\
                  root=\"$top/root\"\n\
                  db=\"$root/{local}\"\n\
+                 log=\"$top/log\"\n\
+                 if [ \"$mode\" = -Qu ]; then log=\"$top/query-log\"; fi\n\
                  {{\n\
                  printf 'call\\n'\n\
                  for a in \"$@\"; do printf 'arg %s\\n' \"$a\"; done\n\
@@ -332,7 +405,11 @@ mod tests {
                  printf 'stdin %s\\n' \"$(readlink /proc/$$/fd/0)\"\n\
                  tr '\\0' '\\n' < /proc/$$/environ | while read -r l; do printf 'env %s\\n' \"$l\"; done\n\
                  for f in /proc/$$/fd/*; do printf 'fd %s\\n' \"$(readlink \"$f\")\"; done\n\
-                 }} >> \"$top/log\"\n\
+                 }} >> \"$log\"\n\
+                 if [ \"$mode\" = -Qu ]; then\n\
+                 [ ! -f \"$top/pending\" ] || cat \"$top/pending\"\n\
+                 exit \"$(cat \"$top/pending-exit\" 2>/dev/null || echo 1)\"\n\
+                 fi\n\
                  if [ \"$mode\" = -R ]; then\n\
                  for p in \"$@\"; do\n\
                  case $p in -*) ;; *)\n\
@@ -391,9 +468,25 @@ mod tests {
             self.dir.path().join(name)
         }
 
-        /// Each call's lines with `key`, the key taken off.
+        /// Each install or removal call's lines with `key`, the key taken
+        /// off. The listing of pending updates is never among them.
         fn calls(&self, key: &str) -> Vec<Vec<String>> {
-            let log = fs::read_to_string(self.path("log")).unwrap_or_default();
+            self.parsed("log", key)
+        }
+
+        /// Each listing of pending updates, the same way as [`Fake::calls`].
+        fn queries(&self, key: &str) -> Vec<Vec<String>> {
+            self.parsed("query-log", key)
+        }
+
+        /// What the listing of pending updates prints, and its exit code.
+        fn set_pending(&self, listing: &str, exit: i32) {
+            fs::write(self.path("pending"), listing).unwrap();
+            fs::write(self.path("pending-exit"), exit.to_string()).unwrap();
+        }
+
+        fn parsed(&self, file: &str, key: &str) -> Vec<Vec<String>> {
+            let log = fs::read_to_string(self.path(file)).unwrap_or_default();
             log.split("call\n")
                 .skip(1)
                 .map(|call| {
@@ -1677,5 +1770,107 @@ mod tests {
         assert_eq!(kept.status, DropletStatus::Partial);
         assert_eq!(kept.packages_added, vec![package("t-new")]);
         drop(lock);
+    }
+
+    const ONE: &str = "linux 6.1-1 -> 6.2-1\n";
+    const HELD: &str = "linux 6.1-1 -> 6.2-1 [ignored]\n";
+
+    /// What the fake says about pending updates when it prints `listing`
+    /// and exits with `exit`.
+    fn pending_with(fake: &Fake, listing: &str, exit: i32) -> SystemUpdates {
+        fake.set_pending(listing, exit);
+        fake.pacman().pending()
+    }
+
+    // pacman's own answer when nothing is waiting is exit 1 and no output.
+    #[test]
+    fn test_pending_none_pending_and_exit_1() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-q-none-", 0, 0, "");
+        assert_eq!(fake.pacman().pending(), SystemUpdates::UpToDate);
+        assert_eq!(pending_with(&fake, "", 1), SystemUpdates::UpToDate);
+    }
+
+    #[test]
+    fn test_pending_with_one_line_is_pending() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-q-one-", 0, 0, "");
+        assert_eq!(pending_with(&fake, ONE, 0), SystemUpdates::Pending);
+    }
+
+    // A package the person holds back (`IgnorePkg`) does not count.
+    #[test]
+    fn test_pending_with_only_ignored_lines_is_none() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-q-held-", 0, 0, "");
+        assert_eq!(pending_with(&fake, HELD, 0), SystemUpdates::UpToDate);
+        assert_eq!(pending_with(&fake, HELD, 1), SystemUpdates::UpToDate);
+    }
+
+    #[test]
+    fn test_pending_a_counted_line_among_ignored_ones_is_pending() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-q-mixed-", 0, 0, "");
+        let listing = format!("{HELD}{ONE}{HELD}");
+        assert_eq!(pending_with(&fake, &listing, 0), SystemUpdates::Pending);
+    }
+
+    // pacman that fails, is killed or is not there says nothing: `Unknown`,
+    // never an error and never a hang.
+    #[test]
+    fn test_pending_failed_killed_or_missing_pacman_is_unknown() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-q-unknown-", 0, 0, "");
+        assert_eq!(pending_with(&fake, "", 2), SystemUpdates::Unknown);
+        assert_eq!(pending_with(&fake, ONE, 1), SystemUpdates::Unknown);
+
+        let killed = fake.path("bin/pacman-killed");
+        fs::write(&killed, "#!/bin/sh\nkill -9 $$\n").unwrap();
+        fs::set_permissions(&killed, Permissions::from_mode(0o755)).unwrap();
+        let pacman = Pacman::with_program(&killed, &fake.root());
+        assert_eq!(pacman.pending(), SystemUpdates::Unknown);
+
+        let missing = Pacman::with_program(&fake.path("bin/absent"), &fake.root());
+        assert_eq!(missing.pending(), SystemUpdates::Unknown);
+    }
+
+    // One start with the fixed option, the cleared environment, the folder
+    // `/` and no input; nothing is installed or removed.
+    #[test]
+    fn test_pending_is_asked_with_the_fixed_argument_and_cleared_environment() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-q-env-", 0, 0, "");
+        assert_eq!(fake.pacman().pending(), SystemUpdates::UpToDate);
+        assert_eq!(PENDING_ARGS, ["-Qu"]);
+        assert_eq!(fake.queries("arg"), vec![args(&["-Qu"])]);
+        let mut env = fake.queries("env").remove(0);
+        env.sort();
+        assert_eq!(env, args(&["LC_ALL=C", "PATH=/usr/bin"]));
+        assert_eq!(fake.queries("cwd"), vec![args(&["/"])]);
+        assert_eq!(fake.queries("stdin"), vec![args(&["/dev/null"])]);
+        assert!(fake.calls("arg").is_empty());
+        assert!(fake.installed().is_empty());
+    }
+
+    // The same facts, kept apart so that a regression names its cause: the
+    // query never reaches the install, reinstall or removal options.
+    #[test]
+    fn test_pending_never_starts_the_install_or_remove_options() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-q-only-", 0, 0, "");
+        assert_eq!(pending_with(&fake, ONE, 0), SystemUpdates::Pending);
+        assert!(fake.calls("arg").is_empty());
+        assert_eq!(fake.queries("arg").len(), 1);
+    }
+
+    // A listing over the bound is read in part, cut after its last whole
+    // line, and the call returns: one counted line is enough.
+    #[test]
+    fn test_pending_listing_over_the_bound_is_read_in_part() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-q-big-", 0, 0, "");
+        let listing = "pkg 1-1 -> 2-1\n".repeat(150_000);
+        assert!(listing.len() as u64 > 2 * PENDING_MAX_BYTES);
+        assert_eq!(pending_with(&fake, &listing, 0), SystemUpdates::Pending);
     }
 }

@@ -44,7 +44,7 @@ All words in closed lists are written in snake_case.
 | `family` (device or droplet) | `camera`, `infrared`, `fingerprint`, `graphics`, `wifi`, `audio`, or `null` | As `null` (no subtitle) |
 | `bus` | `pci`, `usb`, `acpi` | Shown as is, in the report only |
 | `droplets[].source` | `system`, `local`, `catalog` | As `local` (English description) |
-| `blocked[]` | `kernel_too_old`, `no_boot_kernel`, `kernels_unreadable`, `module_index_unreadable`, `module_masked`, `module_missing`, `external_module`, `package_present`, `packages_unreadable`; reserved for later: `withdrawn`, `requires_withdrawn`, `catalog_unresolvable`, `needs_newer_engine`, `system_update_needed` | Generic "blocked for another reason" |
+| `blocked[]` | `kernel_too_old`, `no_boot_kernel`, `kernels_unreadable`, `module_index_unreadable`, `module_masked`, `module_missing`, `external_module`, `package_present`, `packages_unreadable`, `system_update_needed`; reserved for later: `withdrawn`, `requires_withdrawn`, `catalog_unresolvable`, `needs_newer_engine` | Generic "blocked for another reason" |
 | `withdrawn.reason` | `malicious`, `vulnerable`, `superseded`, `broken`, `other` | As `other` |
 | `last_run.reason` | `null`, `nothing`, `last_was_remove`, `last_was_resume`, `legacy_entry`, `other` | As `other` |
 | `compat[]` (optional key) | `module_not_built`, `kernel_series_not_covered`, `kernel_too_old`, `no_boot_kernel`, `kernels_unreadable`, `module_index_unreadable`, `module_masked`, `module_missing`, `external_module` | Not repairable, generic text |
@@ -60,8 +60,13 @@ new schema; the engine does not produce them yet. Of the `compat[]` codes only
 code, and any code a reader does not know, is not repairable and gets a
 generic text. The texts shown for the codes belong to the Settings page the
 `hyprnux-droplet` package ships, not to the Settings app. `kernel_too_old` has
-its own: "Noyau trop ancien. Mettez le système à jour." in French and "Kernel
-too old. Update the system." in English.
+its own text, and so has `system_update_needed`, which is a `blocked[]` code and
+not a `compat[]` one. In French and in English:
+
+- `kernel_too_old`: "Noyau trop ancien. Mettez le système à jour." and "Kernel too old. Update the system."
+- `system_update_needed`: "Mettez d'abord le système à jour." and "Update the system first."
+
+Like the others, these texts belong to that page, not to the Settings app.
 
 ## 3. `inventory --json`, schema 1
 
@@ -246,7 +251,8 @@ A droplet has a row when the state records it (then it is `partial` or
 selectors match this machine and its source is one `install` applies. The
 state is then `other_edition` when only the edition condition fails,
 `available` when `install` would apply it, and `blocked` when a system check
-refuses it. A droplet for other hardware, or set aside by a more specific
+refuses it, or when system updates are waiting and installing it would run
+`pacman -S`. A droplet for other hardware, or set aside by a more specific
 droplet, has no row.
 
 | Key | Type | Meaning |
@@ -268,6 +274,22 @@ droplet, has no row.
 | `required_by` | array of strings | Applied or partial droplets that require this one, sorted. Removing the droplet while this list is not empty breaks them. |
 | `changes` | object | What the droplet adds to the system: `packages`, `files` and `patches`, each a list of strings. |
 
+`system_update_needed` means that pacman's read-only listing shows system
+updates waiting and that installing the droplet would run `pacman -S`: a
+package to add, or a DKMS package to install again for a module not built. The
+engine never installs by halves, so it sets aside only such droplets and the
+others go on: a droplet with every package installed, a removal and an undo
+are not touched. The code is computed from the plan an install would make on
+this machine, for a droplet the state does not record: a recorded droplet
+keeps its row with an empty `blocked` (the repair of a recorded droplet whose
+module is not built installs its `-dkms` packages again, which is `pacman -S`:
+`op install` of it is refused the same way, and the engine asks again right
+before it, so nothing is reinstalled while updates wait), and a droplet that
+requires a set-aside one stays `available`. It is never set under
+`--sysroot` or `--droplets-dir` (pacman is not asked then), and an answer
+pacman cannot give adds no code.
+`op install` of such a droplet ends `refused`, with nothing written.
+
 `compat` is placed right after `blocked`. A droplet that has it is one to
 repair, not one that works. The codes, from the engine's checks of the kernels
 it can boot:
@@ -286,7 +308,11 @@ droplet applied whole, the engine then only installs again its packages
 whose name ends in `-dkms` (each must be installed already), which builds
 the modules again for every kernel, and checks again; nothing else of the
 droplet is touched, and when the module is still not built the droplet stays
-applied as it was and the result is `failed`. A reader that meets a code
+applied as it was and the result is `failed`. While system updates are
+waiting the engine installs nothing again: the result is `refused`, with
+nothing written (`failed` if the updates appear only between the plan and the
+reinstall, the droplet staying applied as it was), and Retry works once the
+system is updated. A reader that meets a code
 it does not know treats it as not repairable and shows a generic text (the
 texts of the known codes: see section 2). The suggested display: a droplet
 whose codes are all repairable goes in the group to repair with Retry; with
@@ -359,7 +385,7 @@ every other result. The results mean:
 | `partial` | A droplet of the run is left `partial`: trying again may finish it. |
 | `busy` | Another run (a command line, the first-boot script) holds the run lock. Nothing was changed. The file says so only when no live operation's file says `running`. |
 | `not_applicable` | The droplet cannot work on this machine, whatever is tried again (no kernel of the series it covers). |
-| `refused` | Refused before anything was written: a name that is not a droplet name, a droplet that is not applied or that another applied droplet requires, nothing to undo, an install the engine will not make. A name that is not a droplet name is refused before the lock is taken, and then the file says so only when no live operation's file says `running`. |
+| `refused` | Refused before anything was written: a name that is not a droplet name, a droplet that is not applied or that another applied droplet requires, nothing to undo, an install the engine will not make (a droplet set aside because system updates are waiting, for one). A name that is not a droplet name is refused before the lock is taken, and then the file says so only when no live operation's file says `running`. |
 | `failed` | Anything else. |
 | `interrupted` | Stopped by a signal (the unit was stopped) noted while pacman ran. The engine let pacman end, then went back as it does for any failed run; `droplets` says what was in the run. |
 

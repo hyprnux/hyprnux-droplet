@@ -222,6 +222,21 @@ pub fn resolve_with(
     })
 }
 
+/// Moves `names` out of `to_apply` and into `blocked`, one entry each, alone,
+/// with `reason`; the rest of the resolution is left as it is. This is done
+/// after the resolution, never inside it: a droplet blocked inside the
+/// resolver makes every droplet that requires it fail the whole resolution,
+/// when the point is to set one droplet aside and go on with the others.
+pub fn block_alone(result: &mut ResolutionResult, names: &[DropletName], reason: BlockReason) {
+    result.to_apply.retain(|name| !names.contains(name));
+    for name in names {
+        result.blocked.push(BlockedDroplet {
+            name: name.clone(),
+            reasons: vec![reason.clone()],
+        });
+    }
+}
+
 fn calculate_score(droplet: &Droplet, _hardware: &Hardware) -> u32 {
     let mut score = 50u32;
 
@@ -726,5 +741,43 @@ mod system_tests {
         assert!(result.to_apply.is_empty());
         assert!(result.excluded.is_empty());
         assert!(result.blocked.is_empty());
+    }
+
+    // Only the droplets named leave `to_apply`, in the order they were
+    // named, each blocked alone with the reason; the others and the
+    // excluded list stay as they were.
+    #[test]
+    fn test_block_alone_moves_only_the_named_droplets() {
+        let mut result = resolve(
+            &[droplet("a"), droplet("b"), droplet("c")],
+            &hardware(),
+            Edition::Community,
+        )
+        .unwrap();
+        assert_eq!(names(&result.to_apply), ["a", "b", "c"]);
+        let aside = [
+            DropletName::new("c".to_string()).unwrap(),
+            DropletName::new("a".to_string()).unwrap(),
+        ];
+        block_alone(&mut result, &aside, BlockReason::SystemUpdateNeeded);
+        assert_eq!(names(&result.to_apply), ["b"]);
+        assert_eq!(
+            result.blocked,
+            vec![
+                BlockedDroplet {
+                    name: aside[0].clone(),
+                    reasons: vec![BlockReason::SystemUpdateNeeded],
+                },
+                BlockedDroplet {
+                    name: aside[1].clone(),
+                    reasons: vec![BlockReason::SystemUpdateNeeded],
+                },
+            ]
+        );
+        assert!(result.excluded.is_empty());
+
+        block_alone(&mut result, &[], BlockReason::SystemUpdateNeeded);
+        assert_eq!(names(&result.to_apply), ["b"]);
+        assert_eq!(result.blocked.len(), 2);
     }
 }

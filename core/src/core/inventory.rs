@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 
-use super::compat::{droplet_compat, CompatCode};
+use super::compat::{droplet_compat, runs_pacman_install, CompatCode};
 use super::devices::{clean_text, Bus, DeviceScan, PciIds, ScannedDevice};
 use super::discovery::{DiscoveredDroplet, Discovery, DropletSource};
 use super::droplet::Droplet;
@@ -31,7 +31,8 @@ use super::family::Family;
 use super::hardware::{dmi_text, DmiInfo, Hardware};
 use super::resolver::{self, ExclusionReason, ResolutionResult};
 use super::selector::Selector;
-use super::system::{BlockReason, SystemFacts};
+use super::system::{BlockReason, SystemFacts, SystemUpdates};
+use super::types::DropletName;
 use crate::engine::disable::undo_plan;
 use crate::engine::state::{AppliedDroplet, DropletStatus, State};
 use crate::error::DropletError;
@@ -212,6 +213,8 @@ pub enum BlockCode {
     ExternalModule,
     PackagePresent,
     PackagesUnreadable,
+    /// System updates are pending and an install would run `pacman -S`.
+    SystemUpdateNeeded,
 }
 
 impl BlockCode {
@@ -227,6 +230,7 @@ impl BlockCode {
             BlockReason::ExternalModule { .. } => BlockCode::ExternalModule,
             BlockReason::PackagePresent { .. } => BlockCode::PackagePresent,
             BlockReason::PackagesUnreadable { .. } => BlockCode::PackagesUnreadable,
+            BlockReason::SystemUpdateNeeded => BlockCode::SystemUpdateNeeded,
         }
     }
 }
@@ -311,6 +315,12 @@ struct DeviceBuild {
 /// A droplet has a row when the state records it, or when it matches this
 /// machine (available, blocked, or only wrong for the edition). A droplet for
 /// other hardware, or set aside by a more specific one, has no row.
+///
+/// `updates` is what pacman said about pending system updates, asked by the
+/// caller. With updates pending, a droplet the state does not record and
+/// whose install would run `pacman -S` is blocked alone with
+/// `system_update_needed`, like the install sets it aside. An answer that is
+/// not `Pending` changes nothing, and neither does a refusal of the resolver.
 pub fn assemble(
     edition: Edition,
     hardware: &Hardware,
@@ -318,9 +328,24 @@ pub fn assemble(
     discovery: &Discovery,
     system: &SystemFacts,
     state: &State,
+    updates: SystemUpdates,
 ) -> Inventory {
-    let resolution = resolver::resolve_discovered(discovery, hardware, Some(system), edition);
+    let mut resolution = resolver::resolve_discovered(discovery, hardware, Some(system), edition);
     let resolution_error = resolution.is_err();
+    if let (Ok(result), SystemUpdates::Pending) = (&mut resolution, updates) {
+        let aside: Vec<DropletName> = discovery
+            .droplets
+            .iter()
+            .map(|found| &found.droplet)
+            .filter(|d| {
+                result.to_apply.contains(&d.name)
+                    && state.get_droplet(&d.name).is_none()
+                    && runs_pacman_install(d, system)
+            })
+            .map(|d| d.name.clone())
+            .collect();
+        resolver::block_alone(result, &aside, BlockReason::SystemUpdateNeeded);
+    }
     let preview = discovery
         .droplets
         .iter()
@@ -949,9 +974,7 @@ mod tests {
     use super::*;
     use crate::core::hardware::{AcpiDevice, CpuInfo, PciDevice};
     use crate::core::system::{BootKernel, ModuleIndex};
-    use crate::core::types::{
-        AcpiHid, DropletName, KernelVersion, PciClass, PciDeviceId, PciVendorId,
-    };
+    use crate::core::types::{AcpiHid, KernelVersion, PciClass, PciDeviceId, PciVendorId};
     use crate::engine::state::{AppliedFile, AppliedPatch, StateSnapshot};
     use std::path::{Path, PathBuf};
 
@@ -1100,7 +1123,33 @@ mod tests {
         system: &SystemFacts,
         state: &State,
     ) -> Inventory {
-        assemble(Edition::Community, hardware, scan, discovery, system, state)
+        run_with(
+            hardware,
+            scan,
+            discovery,
+            system,
+            state,
+            SystemUpdates::Unknown,
+        )
+    }
+
+    fn run_with(
+        hardware: &Hardware,
+        scan: &DeviceScan,
+        discovery: &Discovery,
+        system: &SystemFacts,
+        state: &State,
+        updates: SystemUpdates,
+    ) -> Inventory {
+        assemble(
+            Edition::Community,
+            hardware,
+            scan,
+            discovery,
+            system,
+            state,
+            updates,
+        )
     }
 
     fn no_scan() -> DeviceScan {
@@ -1133,6 +1182,7 @@ mod tests {
             &Discovery::default(),
             &facts(&[]),
             &State::new(),
+            SystemUpdates::Unknown,
         );
         let machine = r#""machine":{"vendor":"Example Vendor","model":"21XX0000","version":"Example Laptop 1","family":null}"#;
         assert_eq!(
@@ -1351,6 +1401,7 @@ mod tests {
             BlockCode::ExternalModule,
             BlockCode::PackagePresent,
             BlockCode::PackagesUnreadable,
+            BlockCode::SystemUpdateNeeded,
         ])
         .unwrap();
         assert_eq!(
@@ -1364,7 +1415,8 @@ mod tests {
                 "module_missing",
                 "external_module",
                 "package_present",
-                "packages_unreadable"
+                "packages_unreadable",
+                "system_update_needed"
             ])
         );
     }
@@ -2249,6 +2301,135 @@ mod tests {
             assert!(row.compat.is_empty());
             let json = serde_json::to_string(row).unwrap();
             assert!(!json.contains("compat"), "{json}");
+        }
+    }
+
+    const ADDS: &str = "packages:\n  install: [pkg-a]\n";
+
+    // With updates pending, a droplet that would add a package is blocked
+    // alone with its own code, and a droplet with no package goes on.
+    #[test]
+    fn test_pending_updates_block_a_droplet_that_adds_packages() {
+        let discovery = discovery(vec![
+            pci_droplet("adds", "7d19", ADDS),
+            pci_droplet("plain", "7d20", ""),
+        ]);
+        let inventory = run_with(
+            &pci_hardware(&["7d19", "7d20"]),
+            &no_scan(),
+            &discovery,
+            &facts(&[]),
+            &State::new(),
+            SystemUpdates::Pending,
+        );
+        let adds = droplet_row(&inventory, "adds");
+        assert_eq!(adds.state, DropletState::Blocked);
+        assert_eq!(adds.blocked, [BlockCode::SystemUpdateNeeded]);
+        assert_eq!(
+            serde_json::to_value(&adds.blocked).unwrap(),
+            serde_json::json!(["system_update_needed"])
+        );
+        let plain = droplet_row(&inventory, "plain");
+        assert_eq!(plain.state, DropletState::Available);
+        assert!(plain.blocked.is_empty());
+        assert!(!inventory.resolution_error);
+    }
+
+    // Nothing to add, nothing set aside.
+    #[test]
+    fn test_pending_updates_leave_a_droplet_with_every_package_installed_available() {
+        let discovery = discovery(vec![pci_droplet("adds", "7d19", ADDS)]);
+        let inventory = run_with(
+            &pci_hardware(&["7d19"]),
+            &no_scan(),
+            &discovery,
+            &facts(&["pkg-a"]),
+            &State::new(),
+            SystemUpdates::Pending,
+        );
+        let row = droplet_row(&inventory, "adds");
+        assert_eq!(row.state, DropletState::Available);
+        assert!(row.blocked.is_empty());
+    }
+
+    // A recorded droplet keeps its row and gets no code.
+    #[test]
+    fn test_pending_updates_leave_recorded_droplets_alone() {
+        let discovery = discovery(vec![
+            pci_droplet("whole", "7d19", ADDS),
+            pci_droplet("cut", "7d20", ADDS),
+        ]);
+        let state = state_with(vec![
+            record("whole", DropletStatus::Applied),
+            record("cut", DropletStatus::Partial),
+        ]);
+        let inventory = run_with(
+            &pci_hardware(&["7d19", "7d20"]),
+            &no_scan(),
+            &discovery,
+            &facts(&[]),
+            &state,
+            SystemUpdates::Pending,
+        );
+        let whole = droplet_row(&inventory, "whole");
+        assert_eq!(whole.state, DropletState::Applied);
+        assert!(whole.blocked.is_empty());
+        let cut = droplet_row(&inventory, "cut");
+        assert_eq!(cut.state, DropletState::Partial);
+        assert!(cut.blocked.is_empty());
+    }
+
+    // An answer that is not "pending" gives the inventory it gave before.
+    #[test]
+    fn test_up_to_date_and_unknown_change_nothing() {
+        let discovery = discovery(vec![
+            pci_droplet("adds", "7d19", ADDS),
+            pci_droplet("plain", "7d20", ""),
+        ]);
+        let hardware = pci_hardware(&["7d19", "7d20"]);
+        let ask = |updates: SystemUpdates| {
+            run_with(
+                &hardware,
+                &no_scan(),
+                &discovery,
+                &facts(&[]),
+                &State::new(),
+                updates,
+            )
+        };
+        let unknown = ask(SystemUpdates::Unknown);
+        assert_eq!(ask(SystemUpdates::UpToDate), unknown);
+        let adds = droplet_row(&unknown, "adds");
+        assert_eq!(adds.state, DropletState::Available);
+        assert!(adds.blocked.is_empty());
+        assert_ne!(ask(SystemUpdates::Pending), unknown);
+    }
+
+    // A resolver refusal is the plain match: blocked stays empty, whatever
+    // pacman said.
+    #[test]
+    fn test_resolution_error_with_pending_updates_has_no_code() {
+        let discovery = discovery(vec![
+            pci_droplet(
+                "a-one",
+                "7d19",
+                "conflicts: [a-two]\npackages:\n  install: [pkg-a]\n",
+            ),
+            pci_droplet("a-two", "7d19", ADDS),
+        ]);
+        let inventory = run_with(
+            &pci_hardware(&["7d19"]),
+            &no_scan(),
+            &discovery,
+            &facts(&[]),
+            &State::new(),
+            SystemUpdates::Pending,
+        );
+        assert!(inventory.resolution_error);
+        assert_eq!(inventory.droplets.len(), 2);
+        for row in &inventory.droplets {
+            assert_eq!(row.state, DropletState::Available, "{}", row.name);
+            assert!(row.blocked.is_empty(), "{}", row.name);
         }
     }
 }

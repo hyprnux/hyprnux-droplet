@@ -15,7 +15,11 @@
 #    droplet matches this machine, or every one left was abandoned): the
 #    marker is written and neither
 #    pacman nor the inhibitor is ever started, so a machine with no covered
-#    hardware never runs a system update here.
+#    hardware never runs a system update here. One exception, at this first
+#    read only: when the plan's key "updates_pending" is true (the engine
+#    sets aside the droplets that add packages while system updates are
+#    pending, so an empty "apply" proves nothing), the script goes on to
+#    the update below and the second read decides.
 # 2. Otherwise: `pacman -Sy` (the databases of a new installation are
 #    empty, and the engine never refreshes them), then the keyrings
 #    (`pacman -S --needed archlinux-keyring hyprnux-keyring`, as the build
@@ -338,19 +342,27 @@ declare -A held=()
 declare -A na=()
 declare -A told=()
 todo=()
+# 1 when the last plan read says droplets wait for pending system updates.
+updates_pending=0
 
-# read_plan: what install would apply, in order, with what each needs.
+# read_plan: what install would apply, in order, with what each needs, and
+# whether droplets were set aside for pending system updates.
 read_plan() {
     local plan rows name act requires word
     order=()
     needs=()
     action=()
+    updates_pending=0
     if ! plan=$(hyprnux-droplet install --dry-run --json); then
         run_failed "hyprnux-droplet could not read the plan"
     fi
     if ! jq -e '.apply | type == "array" and all(.[]; (.name | type) == "string" and ((.action // "install") | type) == "string")' <<< "$plan" > /dev/null 2>&1 \
         || ! rows=$(jq -r '.apply[] | [.name, (.action // "install"), ((.requires // []) | join(" "))] | @tsv' <<< "$plan"); then
         run_failed "the plan of hyprnux-droplet is not readable"
+    fi
+    # Absent unless a droplet is set aside for pending updates.
+    if jq -e '(.updates_pending // false) == true' <<< "$plan" > /dev/null 2>&1; then
+        updates_pending=1
     fi
     while IFS=$'\t' read -r name act requires; do
         [[ -n $name ]] || continue
@@ -405,17 +417,21 @@ classify() {
 # 1. Read only.
 read_plan
 classify
-if (( ${#order[@]} == 0 )); then
+if (( ${#todo[@]} == 0 )) && (( updates_pending )); then
+    # The engine set droplets aside until the system is current, which the
+    # update below does: the plan after it says what is left to apply.
+    info "system updates are pending, so nothing can be planned yet: the plan is read again after the update"
+elif (( ${#order[@]} == 0 )); then
     done_marker
     info "no droplet to apply on this machine: marker written, nothing changed, pacman not started"
     exit 0
-fi
-if (( ${#todo[@]} == 0 )); then
+elif (( ${#todo[@]} == 0 )); then
     done_marker
     info "nothing left to try: every droplet to apply was abandoned, nothing changed, pacman not started"
     exit 0
+else
+    info "${#todo[@]} droplet(s) to try, in order: ${todo[*]}"
 fi
-info "${#todo[@]} droplet(s) to try, in order: ${todo[*]}"
 
 # inhibit <command...>: the command under a blocking shutdown lock.
 INHIBIT=()

@@ -3,17 +3,23 @@
 //! the real `install` applies: same discovery rules, same
 //! resolution, same checks, same steps in the same order. For each droplet
 //! to apply it lists the packages to add, the patches, the files and the
-//! checks run. It writes nothing and runs no process; the boot image
-//! (initramfs) stays « not checked ».
+//! checks run. It writes nothing. Its one process is the read-only pacman
+//! listing of pending system updates, started without root and only on the
+//! real root (never with `--sysroot` or `--droplets-dir`); a droplet the
+//! real install would set aside for them is set aside here too. The boot
+//! image (initramfs) stays « not checked ».
 
 use colored::Colorize;
 
 use hyprnux_droplet_core::core::droplet::Droplet;
+use hyprnux_droplet_core::core::system::BlockReason;
 use hyprnux_droplet_core::core::types::DropletName;
-use hyprnux_droplet_core::engine::plan::{self, names, plan, DropletAction, DropletStep, Plan};
+use hyprnux_droplet_core::engine::plan::{
+    self, names, plan_with_updates, DropletAction, DropletStep, Plan,
+};
 
 use super::info::{blocked_lines, boot_image_unchecked, plan_json};
-use super::sources::{print_issues, ReadOptions};
+use super::sources::{print_issues, say_if_unknown, ReadOptions};
 
 fn step_json(step: &DropletStep, droplet: &Droplet) -> serde_json::Value {
     let kernel = droplet.kernel.clone().unwrap_or_default();
@@ -69,9 +75,17 @@ fn action_note(step: &DropletStep) -> String {
 }
 
 /// `install --dry-run --json`: the `plan` JSON (`selected`, `excluded`,
-/// `blocked`, `boot_image`) plus what `install` does. Stable keys.
+/// `blocked`, `boot_image`) plus what `install` does. Stable keys. The key
+/// `updates_pending` is `true` when a blocked droplet is set aside for
+/// pending system updates, and absent otherwise: the first-boot script reads
+/// it, since an empty `apply` then does not mean there is nothing to apply.
 pub fn dry_run_json(run: &Plan) -> serde_json::Value {
     let mut output = plan_json(&run.result, &run.droplets);
+    let updates_pending = run
+        .result
+        .blocked
+        .iter()
+        .any(|b| b.reasons.contains(&BlockReason::SystemUpdateNeeded));
     let apply: Vec<_> = run
         .steps
         .iter()
@@ -97,6 +111,9 @@ pub fn dry_run_json(run: &Plan) -> serde_json::Value {
                 "unreadable"
             }),
         );
+        if updates_pending {
+            map.insert("updates_pending".to_string(), serde_json::Value::Bool(true));
+        }
     }
     output
 }
@@ -219,7 +236,13 @@ pub fn cmd_install_dry_run(
         eprintln!("{} {}", "!".yellow(), note);
     }
 
-    let mut run = plan(&discovery, &hardware, &system, &state, edition)?;
+    // With a read flag nothing is asked, so nothing is said either.
+    let updates = read.updates();
+    if !read.is_set() {
+        say_if_unknown(updates);
+    }
+
+    let mut run = plan_with_updates(&discovery, &hardware, &system, &state, edition, updates)?;
     if let Some(name) = only {
         run = plan::only(run, name, &state, edition)?;
     }
@@ -242,8 +265,10 @@ mod tests {
     use super::*;
     use hyprnux_droplet_core::core::discovery::{DiscoveredDroplet, Discovery, DropletSource};
     use hyprnux_droplet_core::core::edition::Edition;
-    use hyprnux_droplet_core::core::system::{self, SystemFacts};
+    use hyprnux_droplet_core::core::system::{self, SystemFacts, SystemUpdates};
+    use hyprnux_droplet_core::engine::plan::plan;
     use hyprnux_droplet_core::engine::state::{AppliedDroplet, DropletStatus, State};
+    use hyprnux_droplet_core::DropletError;
     use std::path::{Path, PathBuf};
 
     fn fixture(name: &str) -> PathBuf {
@@ -260,14 +285,19 @@ mod tests {
     }
 
     fn camera_run(system: &SystemFacts, state: &State) -> Plan {
+        camera_run_with(system, state, SystemUpdates::Unknown)
+    }
+
+    fn camera_run_with(system: &SystemFacts, state: &State, updates: SystemUpdates) -> Plan {
         let read = camera_options();
         let (discovery, _) = read.discover(false).unwrap();
-        plan(
+        plan_with_updates(
             &discovery,
             &read.hardware().unwrap(),
             system,
             state,
             Edition::Community,
+            updates,
         )
         .unwrap()
     }
@@ -287,6 +317,80 @@ mod tests {
             "{}",
             serde_json::to_string_pretty(&actual).unwrap()
         );
+    }
+
+    // With system updates pending, the camera droplet adds packages, so the
+    // dry run sets it aside as the real install does: no step, a blocked
+    // droplet with its reason and remedy, in JSON and in text. With nothing
+    // pending the output is the golden file.
+    #[test]
+    fn test_dry_run_shows_a_droplet_set_aside_for_pending_updates() {
+        let read = camera_options();
+        let facts = read.system_facts();
+        let run = camera_run_with(&facts, &State::new(), SystemUpdates::Pending);
+
+        assert!(run.steps.is_empty());
+        let json = dry_run_json(&run);
+        assert_eq!(json["apply"], serde_json::json!([]));
+        assert_eq!(json["blocked"][0]["name"], "intel-ipu6-camera");
+        let reasons = &json["blocked"][0]["reasons"];
+        let reason = reasons[0]["reason"].as_str().unwrap();
+        assert!(reason.contains("system updates are pending"), "{reason}");
+        let text = dry_run_lines(&run).join("\n");
+        assert!(text.contains("Blocked (1)"), "{text}");
+        assert!(text.contains("remedy: "), "{text}");
+        assert_eq!(json["updates_pending"], true);
+
+        let run = camera_run_with(&facts, &State::new(), SystemUpdates::UpToDate);
+        let golden = std::fs::read_to_string(fixture("golden/install-dry-run-ipu6.json")).unwrap();
+        let expected: serde_json::Value = serde_json::from_str(&golden).unwrap();
+        assert_eq!(dry_run_json(&run), expected);
+    }
+
+    // The key `updates_pending` is there, true, only when a droplet is set
+    // aside for pending updates: not with the updates current or unknown,
+    // nor with a droplet blocked for another reason.
+    #[test]
+    fn test_dry_run_json_says_updates_pending_only_when_a_droplet_waits_for_them() {
+        let read = camera_options();
+        let facts = read.system_facts();
+
+        let run = camera_run_with(&facts, &State::new(), SystemUpdates::Pending);
+        assert_eq!(run.result.blocked.len(), 1);
+        assert_eq!(dry_run_json(&run)["updates_pending"], true);
+
+        for updates in [SystemUpdates::UpToDate, SystemUpdates::Unknown] {
+            let run = camera_run_with(&facts, &State::new(), updates);
+            assert!(dry_run_json(&run).get("updates_pending").is_none());
+        }
+
+        let mut facts = facts;
+        let index = facts.kernels.as_mut().unwrap()[0].modules.as_mut().unwrap();
+        *index = system::ModuleIndex::parse(
+            "7.3.0-1-test",
+            "updates/dkms/ov08x40.ko.zst:\n",
+            "kernel/drivers/usb/misc/usbio.ko\n\
+             kernel/drivers/gpio/gpio-usbio.ko\n\
+             kernel/drivers/i2c/busses/i2c-usbio.ko\n",
+        );
+        let run = camera_run_with(&facts, &State::new(), SystemUpdates::UpToDate);
+        assert!(!run.result.blocked.is_empty());
+        assert!(dry_run_json(&run).get("updates_pending").is_none());
+    }
+
+    // `install --dry-run --only` of a droplet set aside is refused the way
+    // the real install refuses it, with the reason.
+    #[test]
+    fn test_dry_run_only_refuses_a_set_aside_droplet() {
+        let read = camera_options();
+        let facts = read.system_facts();
+        let state = State::new();
+        let run = camera_run_with(&facts, &state, SystemUpdates::Pending);
+        let name = DropletName::new("intel-ipu6-camera".to_string()).unwrap();
+        let error = plan::only(run, &name, &state, Edition::Community).unwrap_err();
+        let text = error.to_string();
+        assert!(matches!(error, DropletError::InstallRefused(_)), "{text}");
+        assert!(text.contains("system updates are pending"), "{text}");
     }
 
     // Text: the same facts, and the boot image is never called free.

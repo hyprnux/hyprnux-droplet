@@ -475,7 +475,7 @@ mod tests {
         use hyprnux_droplet_core::core::devices::DeviceScan;
         use hyprnux_droplet_core::core::hardware::{CpuInfo, DmiInfo};
         use hyprnux_droplet_core::core::inventory::assemble;
-        use hyprnux_droplet_core::core::system::SystemFacts;
+        use hyprnux_droplet_core::core::system::{SystemFacts, SystemUpdates};
 
         let hw = Hardware {
             pci_devices: Vec::new(),
@@ -506,6 +506,7 @@ mod tests {
             &Discovery::default(),
             &system,
             &State::new(),
+            SystemUpdates::Unknown,
         );
         let hidden = ["X.Y.Z", "ExampleCpuVendor", "Example CPU Model"];
 

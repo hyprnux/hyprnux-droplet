@@ -195,8 +195,10 @@ current when DKMS builds; the headers come with the droplets' own packages,
 kernel that makes one eligible, and runs one
 `hyprnux-droplet install --only <name>` per droplet. With nothing to apply
 at first, it writes its marker and never starts pacman or the inhibitor:
-a machine with no covered hardware runs no system update here. Every pacman
-call and every install runs under a blocking shutdown inhibitor
+a machine with no covered hardware runs no system update here, unless that
+first plan carries `updates_pending: true` (droplets set aside until the
+system is current): then it goes on to the update and the second read
+decides. Every pacman call and every install runs under a blocking shutdown inhibitor
 (`systemd-inhibit --what=shutdown`, reason "Hyprnux installe les pilotes de
 votre matériel"): a shutdown or restart asked from the session is refused
 while it holds. Sleep is not blocked (a closed lid suspends pacman, it does
@@ -291,6 +293,16 @@ does not apply the droplets again; `firstboot --retry` lets it.
 
 ### Upgrade, downgrade, repair
 
+Before installing anything, the engine asks pacman, with the read-only
+`pacman -Qu` (it reads the databases already on disk and uses no network),
+whether system updates are waiting. If they are, each droplet whose install
+would run `pacman -S` (a package to add, or a DKMS package to install again,
+as a repair does) is set aside alone, with a message to update the system
+first (`sudo pacman -Syu`), and the others go on: nothing is installed by
+halves. A package held back with `IgnorePkg` does not count. When pacman
+cannot answer, the install goes on as before, with one warning line.
+`check-compat` never asks.
+
 `install` (and `upgrade`, which runs it after syncing the repositories)
 reads each droplet's record in the state and decides:
 
@@ -326,7 +338,10 @@ that end in `-dkms`, are installed again, without `--needed`, which makes DKMS
 build for every kernel with headers, and the check runs once more. The plan
 gives it a step only when the droplet lists at least one `-dkms` package and
 every one is installed; otherwise the droplet stays listed as already
-applied. If pacman fails or the module is still not built, the run reports
+applied. With system updates waiting, this reinstall is a `pacman -S` like
+any other: the droplet is set aside with the message to update the system
+first, and the reinstall itself asks again right before pacman and installs
+nothing while updates wait. If pacman fails or the module is still not built, the run reports
 the failure for that droplet (exit 1), the record stays applied whole and
 nothing else is changed. A series no kernel has gets no step, since only a new
 package can follow it.

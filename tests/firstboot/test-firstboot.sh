@@ -277,6 +277,58 @@ check "none: a clear journal line" says "<6>no droplet to apply on this machine:
 check "none: no counter, no restart flag" test ! -e "$ROOT/$STATE/firstboot-attempts"
 run
 check "none, next boot: nothing started" test -z "$(calls)"
+# The case above has no "updates_pending" key, as the engine writes none
+# when nothing waits for updates: it is the check that an empty first plan
+# alone still writes the marker at once and never starts pacman.
+
+echo "-- updates pending at the first read: the update comes before the verdict --"
+PENDING_NONE='{"selected": [], "apply": [], "already_applied": [], "blocked": [{"name": "camera-ipu6", "reasons": []}], "updates_pending": true}'
+PLAN_ONE='{"apply": [{"name": "camera-ipu6", "requires": []}]}'
+fresh
+FAKE_PLAN=$PENDING_NONE
+FAKE_PLAN_AFTER=$PLAN_ONE
+run
+check "pending, empty plan: exit 0" test "$rc" -eq 0
+check "pending, empty plan: plan, -Sy, keyrings, -Su, the plan again, then the install" test "$(calls)" == "$PLAN_READ|$SY|$KEY|$SU|$PLAN_READ|hyprnux-droplet install --only camera-ipu6"
+check "pending, empty plan: says the plan is read again after the update" says "<6>system updates are pending, so nothing can be planned yet: the plan is read again after the update"
+check "pending, empty plan: no early marker line" says_not "marker written"
+check "pending, empty plan: the droplet of the second plan is applied" test "$(applied)" == "camera-ipu6"
+check "pending, empty plan: the update ran under the inhibitor" held_for "$SU"
+check "pending, empty plan: marker written at the end" done_written
+check "pending, empty plan: names the droplet" says "droplets applied in this run: camera-ipu6"
+
+# The marker comes only at the end: with the update failing, none is written
+# and the boot is counted as one without a droplet tried.
+fresh
+FAKE_PLAN=$PENDING_NONE
+FAKE_PLAN_AFTER=$PLAN_ONE
+FAKE_SU_RC=1
+run
+check "pending, -Su fails: exit 1" test "$rc" -eq 1
+check "pending, -Su fails: plan, -Sy, keyrings, -Su, nothing more" test "$(calls)" == "$PLAN_READ|$SY|$KEY|$SU"
+check "pending, -Su fails: no marker" no_done
+check "pending, -Su fails: counted as a boot without a droplet tried" attempts_are .run 1
+
+# Every droplet of the first plan abandoned, updates pending: the update
+# runs, and the droplet that the update brings is applied.
+fresh
+mkdir -p "$ROOT/$STATE/firstboot-attempts"
+echo 3 > "$ROOT/$STATE/firstboot-attempts/camera-ipu6"
+FAKE_PLAN='{"apply": [{"name": "camera-ipu6", "requires": []}], "updates_pending": true}'
+FAKE_PLAN_AFTER=$PLAN_TWO
+run
+check "pending, all abandoned: exit 0" test "$rc" -eq 0
+check "pending, all abandoned: the update runs, then only the other droplet is installed" test "$(calls)" == "$PLAN_READ|$SY|$KEY|$SU|$PLAN_READ|hyprnux-droplet install --only camera-ov08x40-cvs"
+check "pending, all abandoned: no early marker line" says_not "marker written"
+check "pending, all abandoned: marker written at the end" done_written
+
+# The key false (the engine never writes it, the script reads it as absent):
+# an empty plan still ends at once.
+fresh
+FAKE_PLAN='{"selected": [], "apply": [], "already_applied": [], "updates_pending": false}'
+run
+check "key false, empty plan: only the read-only plan, pacman never started" test "$(calls)" == "$PLAN_READ"
+check "key false, empty plan: marker written at once" done_written
 
 echo "-- offline: no repository reachable --"
 fresh

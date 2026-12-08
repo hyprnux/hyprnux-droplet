@@ -1,6 +1,8 @@
 //! Where the read-only commands (`list`, `plan`, `validate`,
 //! `install --dry-run`) look for droplets and hardware. They share the
-//! discovery of the core library.
+//! discovery of the core library, and the one query of pacman, the read-only
+//! listing of pending system updates (`ask_updates`), which only the real
+//! root is asked.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -8,7 +10,8 @@ use colored::Colorize;
 use hyprnux_droplet_core::core::discovery::{self, Discovery, Severity, SourceSpec, Trust};
 use hyprnux_droplet_core::core::edition::Edition;
 use hyprnux_droplet_core::core::hardware::Hardware;
-use hyprnux_droplet_core::core::system::SystemFacts;
+use hyprnux_droplet_core::core::system::{SystemFacts, SystemUpdates};
+use hyprnux_droplet_core::engine::packages::Pacman;
 use hyprnux_droplet_core::engine::state::State;
 use hyprnux_droplet_core::repo::config::{RepoConfig, CONFIG_FILE};
 
@@ -44,6 +47,19 @@ impl ReadOptions {
     /// True when a read flag is given: only read-only commands honour them.
     pub fn is_set(&self) -> bool {
         self.droplets_dir.is_some() || self.sysroot.is_some()
+    }
+
+    /// What pacman says about pending system updates, for a read command.
+    /// With a read flag nothing is asked and the answer is `Unknown`: under
+    /// `--sysroot` the pacman of this machine does not speak for the tree,
+    /// and the droplets of `--droplets-dir` are a preview the real install
+    /// never reads. Silent, whatever the answer.
+    pub fn updates(&self) -> SystemUpdates {
+        if self.is_set() {
+            SystemUpdates::Unknown
+        } else {
+            ask_updates()
+        }
     }
 
     /// The applied droplets, read under the same root as the hardware, with
@@ -137,6 +153,27 @@ impl ReadOptions {
     }
 }
 
+/// Asks the pacman of this machine whether system updates are pending, with
+/// its read-only listing (no root, no network). Silent: the caller decides
+/// whether an answer that is not known is worth a line.
+pub(super) fn ask_updates() -> SystemUpdates {
+    Pacman::system().pending()
+}
+
+/// Says in one line on standard error that pacman could not say whether
+/// system updates are pending, when `updates` is `Unknown`, and nothing
+/// otherwise. Never a refusal: the plan goes on as it would without the
+/// check. The text is neutral because the install and its dry run say it
+/// alike.
+pub(super) fn say_if_unknown(updates: SystemUpdates) {
+    if updates == SystemUpdates::Unknown {
+        eprintln!(
+            "{} pacman could not say whether system updates are pending: the check is skipped",
+            "!".yellow()
+        );
+    }
+}
+
 /// `path` (absolute, without `..`) moved under `root`.
 pub fn rebase(root: &Path, path: &Path) -> anyhow::Result<PathBuf> {
     if !path.is_absolute() {
@@ -178,6 +215,27 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/fixtures")
             .join(name)
+    }
+
+    // A read flag asks pacman nothing: the answer is `Unknown` with a
+    // sysroot, with a droplets folder and with both. The source says the
+    // flag is looked at before pacman is asked.
+    #[test]
+    fn test_updates_are_not_asked_under_a_read_flag() {
+        let root = Some(PathBuf::from("/nonexistent-root"));
+        let dir = Some(fixture("droplets-ipu6"));
+        let cases = [(None, root.clone()), (dir.clone(), None), (dir, root)];
+        for (droplets_dir, sysroot) in cases {
+            let opts = ReadOptions {
+                droplets_dir,
+                sysroot,
+            };
+            assert_eq!(opts.updates(), SystemUpdates::Unknown);
+        }
+        let source = include_str!("sources.rs");
+        let code = source.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+        let body = &code[code.find("pub fn updates(").unwrap()..];
+        assert!(body.find("is_set()").unwrap() < body.find("ask_updates()").unwrap());
     }
 
     #[test]

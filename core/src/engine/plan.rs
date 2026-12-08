@@ -3,19 +3,23 @@
 //! the real install applies its steps, in its order, and nothing else.
 //!
 //! It reads nothing itself: discovery, hardware, system facts, state and
-//! edition are given. A non-system droplet is listed excluded, never a
+//! edition are given, and so is what pacman says about pending system
+//! updates, as a value ([`plan_with_updates`]): the plan still starts no
+//! process. A non-system droplet is listed excluded, never a
 //! step; a droplet whose checks do not pass is excluded or
-//! blocked, never a step.
+//! blocked, never a step. With updates pending, a droplet whose install
+//! would run `pacman -S` is set aside alone, blocked with
+//! [`BlockReason::SystemUpdateNeeded`], and the others go on.
 
 use std::collections::HashSet;
 
-use crate::core::compat::repair_packages;
+use crate::core::compat::{repair_packages, runs_pacman_install};
 use crate::core::discovery::{DiscoveredDroplet, Discovery};
 use crate::core::droplet::Droplet;
 use crate::core::edition::Edition;
 use crate::core::hardware::Hardware;
 use crate::core::resolver::{self, ResolutionResult};
-use crate::core::system::{self, SystemFacts};
+use crate::core::system::{self, BlockReason, SystemFacts, SystemUpdates};
 use crate::core::types::DropletName;
 use crate::engine::state::{AppliedDroplet, DropletStatus, State};
 use crate::error::DropletError;
@@ -129,7 +133,10 @@ pub struct Plan {
     pub packages_known: bool,
 }
 
-/// Builds the plan from what was read. Reads nothing itself.
+/// Builds the plan from what was read, with no answer about pending system
+/// updates (`SystemUpdates::Unknown`): nothing is set aside for them. The
+/// real install and its dry run give the answer through
+/// [`plan_with_updates`]. Reads nothing itself.
 pub fn plan(
     discovery: &Discovery,
     hardware: &Hardware,
@@ -137,12 +144,40 @@ pub fn plan(
     state: &State,
     edition: Edition,
 ) -> Result<Plan, DropletError> {
+    plan_with_updates(
+        discovery,
+        hardware,
+        system,
+        state,
+        edition,
+        SystemUpdates::Unknown,
+    )
+}
+
+/// Builds the plan from what was read and from `updates`, what pacman said
+/// about pending system updates. With `Pending`, each droplet that has a
+/// step whose install would run `pacman -S` (a package to add, or a DKMS
+/// package to install again for a module not built) is set aside alone:
+/// it has no step and is blocked with [`BlockReason::SystemUpdateNeeded`].
+/// This is done after the resolution, so that a droplet that requires it
+/// is not refused with it: one that has no package to add keeps its step.
+/// A removal and an undo are not part of a plan. With any other answer the
+/// plan is the one [`plan`] makes. Reads nothing itself.
+pub fn plan_with_updates(
+    discovery: &Discovery,
+    hardware: &Hardware,
+    system: &SystemFacts,
+    state: &State,
+    edition: Edition,
+    updates: SystemUpdates,
+) -> Result<Plan, DropletError> {
     let droplets = discovery.to_droplets();
     // A non-system droplet is listed excluded, never a step.
-    let result = resolver::resolve_discovered(discovery, hardware, Some(system), edition)?;
+    let mut result = resolver::resolve_discovered(discovery, hardware, Some(system), edition)?;
 
     let mut steps = Vec::new();
     let mut already_applied = Vec::new();
+    let mut aside: Vec<DropletName> = Vec::new();
     for name in &result.to_apply {
         let found = discovery
             .droplets
@@ -175,6 +210,10 @@ pub fn plan(
             already_applied.push(name.to_string());
             continue;
         };
+        if updates == SystemUpdates::Pending && runs_pacman_install(&found.droplet, system) {
+            aside.push(name.clone());
+            continue;
+        }
         let mut built = step(found, system, action, from_version)?;
         if let Some(again) = reinstall {
             // Only the DKMS packages are installed again: no patch, file or
@@ -186,6 +225,7 @@ pub fn plan(
         }
         steps.push(built);
     }
+    resolver::block_alone(&mut result, &aside, BlockReason::SystemUpdateNeeded);
 
     Ok(Plan {
         result,
@@ -243,9 +283,10 @@ pub fn only(
 /// droplet that requires it goes after it. A requirement applied whole is
 /// left out, whatever the shipped version. Refused, before anything is
 /// written, like [`only`], when `name` has no step while it is not applied
-/// whole, or when a requirement that is not applied whole has no step
-/// (it does not match this machine, or it is not found): the run could not
-/// make `name` work.
+/// whole or while it was set aside for pending system updates (a repair or an
+/// upgrade of a recorded droplet included), or when a requirement that is
+/// not applied whole has no step (it does not match this machine, or it is
+/// not found): the run could not make `name` work.
 ///
 /// When `name` has no step because it is applied whole, the plan keeps only
 /// the steps of its requirements that are not: a partial requirement is
@@ -281,8 +322,10 @@ pub fn only_with_requirements(
     let has_step = |plan: &Plan, n: &str| plan.steps.iter().any(|s| s.name == n);
     if !has_step(&run, name.as_str()) {
         // Applied whole, `name` needs nothing more; what is left is the
-        // repair of its requirements, if any is recorded `partial`.
-        if unmet_requirement(name, state).is_some() {
+        // repair of its requirements, if any is recorded `partial`. A droplet
+        // set aside for pending updates is refused whatever its record: a
+        // repair or an upgrade that was set aside must not end as if done.
+        if unmet_requirement(name, state).is_some() || is_set_aside(&run, name) {
             return Err(no_step_error(&run, name, state, edition));
         }
     } else if !run.droplets.iter().any(|d| &d.name == name) {
@@ -296,6 +339,13 @@ pub fn only_with_requirements(
     run.steps
         .retain(|s| s.name == name.as_str() || reached.iter().any(|r| r.as_str() == s.name));
     Ok(run)
+}
+
+/// True when `plan` sets `name` aside alone for pending system updates.
+fn is_set_aside(plan: &Plan, name: &DropletName) -> bool {
+    plan.result.blocked.iter().any(|b| {
+        &b.name == name && matches!(b.reasons.as_slice(), [BlockReason::SystemUpdateNeeded])
+    })
 }
 
 /// The refusal for a droplet that has no step in `plan`, with the reason.
@@ -344,6 +394,9 @@ fn why_no_step(plan: &Plan, name: &str, state: &State, edition: Edition) -> Stri
         return format!("it is already applied{version}");
     }
     if let Some(b) = plan.result.blocked.iter().find(|b| b.name.as_str() == name) {
+        if matches!(b.reasons.as_slice(), [BlockReason::SystemUpdateNeeded]) {
+            return format!("it is set aside: {}", BlockReason::SystemUpdateNeeded);
+        }
         return format!("it is blocked ({:?})", b.reasons);
     }
     if let Some(e) = plan
@@ -1067,5 +1120,286 @@ mod tests {
         .unwrap();
         assert!(planned.steps.is_empty());
         assert_eq!(planned.already_applied, ["cam"]);
+    }
+
+    /// A droplet that matches every machine, of version `version`, with
+    /// `extra` after its selectors.
+    fn pkg_droplet(name: &str, version: u32, extra: &str) -> Droplet {
+        Droplet::from_yaml_str(
+            &format!(
+                "name: {name}\nversion: {version}\ndescription: \"test\"\n\
+                 selectors:\n  - type: pci\n    vendor: \"ffff\"\n    not: true\n{extra}"
+            ),
+            Path::new("droplet.yaml"),
+        )
+        .unwrap()
+    }
+
+    const ADDS: &str = "packages:\n  install: [pkg-a]\n";
+    const ADDS_TWO: &str = "packages:\n  install: [pkg-a, pkg-b]\n";
+
+    fn discovery_of(droplets: Vec<Droplet>) -> Discovery {
+        Discovery {
+            droplets: droplets
+                .into_iter()
+                .map(|droplet| DiscoveredDroplet {
+                    droplet,
+                    path: PathBuf::from("droplet.yaml"),
+                    source: DropletSource::System,
+                    access: None,
+                })
+                .collect(),
+            issues: Vec::new(),
+        }
+    }
+
+    /// No kernel facts, `installed` packages.
+    fn installed_facts(installed: &[&str]) -> SystemFacts {
+        SystemFacts {
+            kernels: Ok(Vec::new()),
+            packages: Ok(installed.iter().map(|p| p.to_string()).collect()),
+            notes: Vec::new(),
+        }
+    }
+
+    fn plan_updates(
+        droplets: Vec<Droplet>,
+        system: &SystemFacts,
+        state: &State,
+        updates: SystemUpdates,
+    ) -> Plan {
+        plan_with_updates(
+            &discovery_of(droplets),
+            &no_hardware(),
+            system,
+            state,
+            Edition::Community,
+            updates,
+        )
+        .unwrap()
+    }
+
+    /// The droplets set aside for pending updates, alone, by name.
+    fn set_aside(plan: &Plan) -> Vec<resolver::BlockedDroplet> {
+        plan.result
+            .blocked
+            .iter()
+            .filter(|b| b.reasons == [BlockReason::SystemUpdateNeeded])
+            .cloned()
+            .collect()
+    }
+
+    fn aside_of(name: &str) -> resolver::BlockedDroplet {
+        resolver::BlockedDroplet {
+            name: dn(name),
+            reasons: vec![BlockReason::SystemUpdateNeeded],
+        }
+    }
+
+    // With updates pending, the droplet that would add a package is set
+    // aside alone and the other one goes on.
+    #[test]
+    fn test_pending_updates_set_aside_a_droplet_that_adds_packages() {
+        let planned = plan_updates(
+            vec![pkg_droplet("cam", 1, ADDS), pkg_droplet("plain", 1, "")],
+            &installed_facts(&[]),
+            &State::new(),
+            SystemUpdates::Pending,
+        );
+        assert_eq!(steps(&planned), vec!["plain"]);
+        assert_eq!(planned.result.to_apply, [dn("plain")]);
+        assert_eq!(planned.result.blocked, [aside_of("cam")]);
+        assert!(planned.already_applied.is_empty());
+    }
+
+    // Every package there: nothing to add, so nothing is set aside.
+    #[test]
+    fn test_pending_updates_leave_a_droplet_with_every_package_installed() {
+        let planned = plan_updates(
+            vec![pkg_droplet("cam", 1, ADDS)],
+            &installed_facts(&["pkg-a"]),
+            &State::new(),
+            SystemUpdates::Pending,
+        );
+        assert_eq!(steps(&planned), vec!["cam"]);
+        assert!(planned.result.blocked.is_empty());
+    }
+
+    // A repair for a module not built reinstalls the DKMS package, which is
+    // `pacman -S`: set aside with updates pending, planned otherwise.
+    #[test]
+    fn test_pending_updates_set_aside_a_repair_for_a_module_not_built() {
+        let system = kernel_facts("7.3.6-arch1-2", "");
+        let mut state = State::new();
+        state.add_droplet(applied("cam"));
+        let planned = plan_updates(
+            vec![dkms_droplet()],
+            &system,
+            &state,
+            SystemUpdates::Pending,
+        );
+        assert!(planned.steps.is_empty(), "{:?}", planned.steps);
+        assert_eq!(planned.result.blocked, [aside_of("cam")]);
+        assert!(planned.result.to_apply.is_empty());
+        assert!(planned.already_applied.is_empty());
+
+        for updates in [SystemUpdates::UpToDate, SystemUpdates::Unknown] {
+            let planned = plan_updates(vec![dkms_droplet()], &system, &state, updates);
+            assert_eq!(steps(&planned), vec!["cam"]);
+            assert_eq!(planned.steps[0].action, DropletAction::Repair);
+            assert!(planned.result.blocked.is_empty());
+        }
+    }
+
+    // A first install whose DKMS package is there already but whose module
+    // is not built reinstalls it too.
+    #[test]
+    fn test_pending_updates_set_aside_a_first_install_whose_dkms_package_is_present() {
+        let system = kernel_facts("7.3.6-arch1-2", "");
+        let planned = plan_updates(
+            vec![dkms_droplet()],
+            &system,
+            &State::new(),
+            SystemUpdates::Pending,
+        );
+        assert!(planned.steps.is_empty(), "{:?}", planned.steps);
+        assert_eq!(planned.result.blocked, [aside_of("cam")]);
+
+        let built = kernel_facts("7.3.6-arch1-2", BUILT_DEP);
+        let planned = plan_updates(
+            vec![dkms_droplet()],
+            &built,
+            &State::new(),
+            SystemUpdates::Pending,
+        );
+        assert_eq!(steps(&planned), vec!["cam"]);
+    }
+
+    // An upgrade that adds a package runs `pacman -S` as an install does.
+    #[test]
+    fn test_pending_updates_set_aside_an_upgrade_that_adds_a_package() {
+        let mut state = State::new();
+        state.add_droplet(applied_at("cam", 1));
+        let droplets = || vec![pkg_droplet("cam", 2, ADDS_TWO)];
+        let system = installed_facts(&["pkg-a"]);
+        let planned = plan_updates(droplets(), &system, &state, SystemUpdates::Pending);
+        assert!(planned.steps.is_empty(), "{:?}", planned.steps);
+        assert_eq!(planned.result.blocked, [aside_of("cam")]);
+
+        let planned = plan_updates(droplets(), &system, &state, SystemUpdates::UpToDate);
+        assert_eq!(planned.steps[0].action, DropletAction::Upgrade);
+        assert_eq!(planned.steps[0].packages_to_add, ["pkg-b"]);
+    }
+
+    // An answer that is not "pending" gives the plan `plan` gives.
+    #[test]
+    fn test_up_to_date_and_unknown_plan_like_plan() {
+        let droplets = || vec![pkg_droplet("cam", 1, ADDS), pkg_droplet("plain", 1, "")];
+        let system = installed_facts(&[]);
+        let state = State::new();
+        let before = plan(
+            &discovery_of(droplets()),
+            &no_hardware(),
+            &system,
+            &state,
+            Edition::Community,
+        )
+        .unwrap();
+        assert_eq!(steps(&before), vec!["cam", "plain"]);
+        for updates in [SystemUpdates::UpToDate, SystemUpdates::Unknown] {
+            let planned = plan_updates(droplets(), &system, &state, updates);
+            assert_eq!(planned.steps, before.steps);
+            assert!(planned.result.blocked.is_empty());
+            assert_eq!(planned.result.to_apply, before.result.to_apply);
+        }
+    }
+
+    // The droplet that requires a set-aside one is not refused with it: it
+    // has no package to add, so it keeps its step.
+    #[test]
+    fn test_dependant_without_packages_keeps_its_step_when_its_requirement_is_set_aside() {
+        let planned = plan_updates(
+            vec![
+                pkg_droplet("base", 1, ADDS),
+                pkg_droplet("user", 1, "requires: [base]\n"),
+            ],
+            &installed_facts(&[]),
+            &State::new(),
+            SystemUpdates::Pending,
+        );
+        assert_eq!(steps(&planned), vec!["user"]);
+        assert_eq!(set_aside(&planned), [aside_of("base")]);
+        assert_eq!(planned.result.blocked.len(), 1);
+    }
+
+    // With the package database unreadable, pacman is never started, and
+    // the install refuses the droplet on its own: nothing is set aside here.
+    #[test]
+    fn test_pending_updates_set_aside_nothing_when_the_package_database_is_unreadable() {
+        let system = SystemFacts {
+            kernels: Ok(Vec::new()),
+            packages: Err("database gone".to_string()),
+            notes: Vec::new(),
+        };
+        let planned = plan_updates(
+            vec![pkg_droplet("cam", 1, ADDS)],
+            &system,
+            &State::new(),
+            SystemUpdates::Pending,
+        );
+        assert_eq!(steps(&planned), vec!["cam"]);
+        assert!(!planned.packages_known);
+        assert!(planned.result.blocked.is_empty());
+    }
+
+    // `--only` and `--with-requirements` refuse a set-aside droplet before
+    // anything is written, and say why.
+    #[test]
+    fn test_only_with_requirements_refuses_a_set_aside_droplet() {
+        let planned = || {
+            plan_updates(
+                vec![pkg_droplet("cam", 1, ADDS)],
+                &installed_facts(&[]),
+                &State::new(),
+                SystemUpdates::Pending,
+            )
+        };
+        let state = State::new();
+        let error =
+            only_with_requirements(planned(), &dn("cam"), &state, Edition::Community).unwrap_err();
+        let DropletError::InstallRefused(text) = &error else {
+            panic!("expected InstallRefused, got {error}");
+        };
+        assert!(text.contains("system updates are pending"), "{text}");
+        assert!(text.contains("it is set aside"), "{text}");
+
+        let error = only(planned(), &dn("cam"), &state, Edition::Community).unwrap_err();
+        assert!(matches!(error, DropletError::InstallRefused(_)), "{error}");
+    }
+
+    // A repair that was set aside is refused too, though the droplet is
+    // recorded whole: it must not end as if it were done.
+    #[test]
+    fn test_only_with_requirements_refuses_a_set_aside_repair() {
+        let system = kernel_facts("7.3.6-arch1-2", "");
+        let mut state = State::new();
+        state.add_droplet(applied("cam"));
+        let planned = || {
+            plan_updates(
+                vec![dkms_droplet()],
+                &system,
+                &state,
+                SystemUpdates::Pending,
+            )
+        };
+        let error =
+            only_with_requirements(planned(), &dn("cam"), &state, Edition::Community).unwrap_err();
+        let DropletError::InstallRefused(text) = &error else {
+            panic!("expected InstallRefused, got {error}");
+        };
+        assert!(text.contains("system updates are pending"), "{text}");
+
+        let error = only(planned(), &dn("cam"), &state, Edition::Community).unwrap_err();
+        assert!(matches!(error, DropletError::InstallRefused(_)), "{error}");
     }
 }

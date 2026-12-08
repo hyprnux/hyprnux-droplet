@@ -80,7 +80,9 @@ All 10 phases of the implementation plan have been successfully completed.
   - install: `-S --needed --noconfirm --`; only the packages it added
     (read from the pacman local database before and after) are recorded
   - remove: `-R --noconfirm --`, the added packages only
-  - installed packages read from the local database, never by `pacman -Q`
+  - installed packages read from the local database, never by asking pacman
+  - the one read-only query: `-Qu`, the pending updates, same path, environment,
+    folder and input; its output is read with a bound, its error is dropped
 - **Script execution** (removed since, kept here as history):
   - execute_script (from file)
   - execute_script_content (from string)

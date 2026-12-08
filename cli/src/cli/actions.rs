@@ -14,13 +14,13 @@ use hyprnux_droplet_core::engine::journal;
 use hyprnux_droplet_core::engine::lock::RunLock;
 use hyprnux_droplet_core::engine::operation;
 use hyprnux_droplet_core::engine::packages::Pacman;
-use hyprnux_droplet_core::engine::plan::{self, plan, Plan};
+use hyprnux_droplet_core::engine::plan::{self, plan_with_updates, Plan};
 use hyprnux_droplet_core::engine::state::State;
 use hyprnux_droplet_core::error::package_list;
 
 use super::compat;
 use super::dry_run::plan_lines;
-use super::sources::print_issues;
+use super::sources::{ask_updates, print_issues, say_if_unknown};
 use hyprnux_droplet_core::repo::config::{RepoConfig, CONFIG_FILE};
 use hyprnux_droplet_core::repo::git;
 use hyprnux_droplet_core::DropletError;
@@ -154,7 +154,13 @@ pub(super) fn install_locked<W: Watch>(
         eprintln!("{} {}", "!".yellow(), note);
     }
 
-    let mut run = plan(&discovery, &hardware, &system, state, edition)?;
+    // Asked once, after the facts, under the lock: a droplet that would run
+    // `pacman -S` while updates wait is set aside by the plan. An answer
+    // that is not known is said in one line and changes nothing.
+    let updates = ask_updates();
+    say_if_unknown(updates);
+
+    let mut run = plan_with_updates(&discovery, &hardware, &system, state, edition, updates)?;
     run = match scope {
         Scope::All => run,
         Scope::Only(name) => plan::only(run, name, state, edition)?,
@@ -588,7 +594,9 @@ mod tests {
             "Pacman::system()",
             "Writer::system()",
             "Edition::for_real_install()",
-            "plan(&discovery",
+            "ask_updates(",
+            "say_if_unknown(",
+            "plan_with_updates(&discovery",
             "install::install_observed(",
         ] {
             assert!(code.contains(present), "{present} missing in cmd_install");
@@ -784,10 +792,32 @@ mod tests {
             at("SystemFacts::read("),
             at("RepoConfig::for_real_install()"),
             at("discover(&install_sources_for("),
-            at("plan(&discovery"),
+            at("ask_updates("),
+            at("plan_with_updates(&discovery"),
             at("install::install_observed("),
         ];
         assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+    }
+
+    // `check-compat` runs while pacman holds its transaction: it never
+    // asks pacman anything, so it names neither the pacman wrapper nor the
+    // question about pending updates.
+    #[test]
+    fn test_check_compat_never_asks_pacman() {
+        let source = include_str!("compat.rs");
+        let code = source.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+        let hook = body("cmd_check_compat");
+        for marker in [
+            "Pacman",
+            "ask_updates",
+            "say_if_unknown",
+            "updates(",
+            "pending",
+            "runs_pacman_install",
+        ] {
+            assert!(!code.contains(marker), "{marker} in compat.rs");
+            assert!(!hook.contains(marker), "{marker} in cmd_check_compat");
+        }
     }
 
     // No path of install leads to a program a droplet ships: the
