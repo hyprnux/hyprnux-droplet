@@ -30,7 +30,7 @@ hyprnux-droplet/
 ├── cli/           → hyprnux-droplet (binary)
 ├── gui/           → hyprnux-droplet-gui (binary)
 ├── config/        → Default config files (repos.yaml.example)
-├── hooks/         → Pacman alpm hook (runs `check-compat` after package changes; the command does nothing yet)
+├── hooks/         → Pacman alpm hook (runs `check-compat` after package changes: it reports applied droplets whose kernel modules no longer match the kernels)
 ├── droplets/      → Hardware droplets shipped by the package (`<name>/droplet.yaml` → `/usr/share/hyprnux/droplets/<name>/droplet.yaml`): camera-ipu6 (base: hyprnux-camera-tuning, excludes camera-libcamera), camera-ipu6-libcamera (libcamera route: hyprnux-camera, pipewire-libcamera), camera-ov08x40-cvs (Rust stack route: hyprnux-camera-dkms, hyprnux-camera-stack; excludes camera-ipu6-libcamera), camera-hm1092-ir (kernel 7.3+), camera-ov02e10-ivsc (Rust stack route: hyprnux-camera-stack, hyprnux-camera-relay; excludes camera-ipu6-libcamera) (each requires camera-ipu6), camera-libcamera (fallback on other Intel imaging units), face-ipu6-hm1092 (hyprnux-gaze and its hm1092 profile, gazed left disabled; kernel 7.3+, requires camera-hm1092-ir)
 ├── tests/fixtures → Test droplets (nvidia, amd-gpu, intel-wifi)
 ├── Cargo.toml     → Workspace root
@@ -73,7 +73,8 @@ CLI binary using clap derive.
 
 - `main.rs` — Entry point, root check, clap parsing
 - `cli/mod.rs` — `Commands` and `RepoCommands` enums, dispatch
-- `cli/actions.rs` — install, enable, disable, cleanup, upgrade, undo, check-compat
+- `cli/actions.rs` — install, enable, disable, cleanup, upgrade, undo
+- `cli/compat.rs` — `check-compat`, the pacman hook: no run lock, always exits 0, writes `/run/hyprnux-droplet/compat.json` as root
 - `cli/info.rs` — status, list, plan, validate (read-only, no root); `status` shows device counts, never DMI or CPU
 - `cli/inventory.rs` — `inventory` (read-only, no root): the typed inventory of `core/inventory.rs` as JSON (schema 1, golden `tests/golden/inventory-v1.json`, contract in `SETTINGS-CONTRACT.md`) or as short text; `inventory --json` gives the vendor and the model; `status` gives neither, and neither shows the BIOS or the CPU
 - `cli/dry_run.rs` — `install --dry-run` (read-only, no root): the plan, then per droplet the packages to add, patches, files and checks run (golden JSON `tests/fixtures/golden/`)
@@ -163,7 +164,7 @@ conditions:
 kernel:                           # Read-only module checks on each bootable kernel >= min
   modules_in_tree: [ov08x40]      # modules.builtin or kernel/ in modules.dep; elsewhere = blocked
   modules_not_external: [intel_ipu6_psys]  # no copy outside kernel/ in modules.dep
-  dkms_built:                     # After the install, never in a plan
+  dkms_built:                     # After the install; a plan only reads it to repair a recorded droplet whose module is not built
     series: "7.3"                 # X.Y: the series of the package's BUILD_EXCLUSIVE_KERNEL
     modules: [hm1092]             # 1 to 16; each outside kernel/ on every bootable X.Y kernel, else rolled back
     skip_when_uncovered: []       # Optional, names in packages.install: left out when NO bootable kernel is of X.Y (the install says so), on a FIRST laying down only: a droplet the state records keeps its old version whole, as with an empty list; empty = exit 20 before pacman

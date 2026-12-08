@@ -16,7 +16,7 @@ Hardware optimization droplets for Hyprnux - automatic hardware-specific configu
 - **State Tracking**: YAML state with the last 10 runs, written by rename, no backup copy; `undo` disables every droplet of the last install
 - **Git Repository Management**: Clone and sync droplet repositories over `https://` only, by `/usr/bin/git` with a cleared environment and no hooks (repositories are not signed yet)
 - **No Scripts**: a droplet never runs a program; `scripts:` is refused on load
-- **Pacman Hook Integration**: A hook runs `check-compat` after package changes (the check does nothing yet)
+- **Pacman Hook Integration**: A hook runs `check-compat` after package changes, which reports applied droplets whose kernel modules no longer match the kernels
 
 ## Project Structure
 
@@ -316,6 +316,13 @@ record is `partial`, a repair being still to finish), even when
 `skip_when_uncovered` names its DKMS package: that key is for a first
 laying down only.
 
+A droplet the state records whole, at the shipped version, is a repair as
+well when a bootable kernel of its `kernel.dkms_built` series has no built
+copy of a module (a kernel update came after the build): the same route
+installs the droplet's DKMS packages again, without `--needed`, which makes
+DKMS build for every kernel, and the check runs once more. A series no
+kernel has gets no step, since only a new package can follow it.
+
 If the take-out finds a file or a patch file edited by hand (or a patch
 recorded without a creation proof), nothing of the new version is laid down:
 the droplet stays recorded `partial` with only what is left, the exit is 1,
@@ -606,7 +613,7 @@ perf report
 
 ## Pacman Hook
 
-The package installs a pacman hook that runs `hyprnux-droplet check-compat --quiet` after packages are installed, upgraded or removed. The `check-compat` command does nothing yet, so the hook checks no droplet compatibility.
+The package installs a pacman hook that runs `hyprnux-droplet check-compat --quiet` after packages are installed, upgraded or removed. The `check-compat` command checks each applied droplet against the kernels the machine can boot, prints one line for each droplet that may no longer work (for example a DKMS module not built for a new kernel), writes `/run/hyprnux-droplet/compat.json` as root so that Settings looks again, and always exits 0 so that it never fails the transaction.
 
 ## Install the packages
 

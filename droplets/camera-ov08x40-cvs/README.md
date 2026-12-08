@@ -186,7 +186,8 @@ the packages hold them:
 - On a Hyprnux installation the first-boot service applies the droplet
   (`install --only camera-ov08x40-cvs`, once the first-boot assistant is
   done). A machine without that marker applies it with the root command
-  `install`. The pacman hook runs `check-compat`, which does nothing.
+  `install`. The pacman hook runs `check-compat`, which reports the droplet
+  when its DKMS module is not built for a kernel the machine can boot.
 - The engine never removes a package it did not add. A machine that had
   the libcamera route keeps `hyprnux-camera` and `pipewire-libcamera`
   until they are removed by hand (« Remove libcamera » in

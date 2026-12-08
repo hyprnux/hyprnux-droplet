@@ -1,6 +1,7 @@
 use clap::Subcommand;
 
 pub mod actions;
+pub mod compat;
 pub mod dry_run;
 pub mod info;
 pub mod inventory;
@@ -256,7 +257,7 @@ pub fn execute(command: Commands, dry_run: bool, json: bool) -> anyhow::Result<(
         Commands::Upgrade => actions::cmd_upgrade(dry_run),
         Commands::Undo => actions::cmd_undo(dry_run),
         Commands::Validate { read } => info::cmd_validate(json, &read),
-        Commands::CheckCompat { quiet } => actions::cmd_check_compat(quiet),
+        Commands::CheckCompat { quiet } => actions::cmd_check_compat(quiet, dry_run),
         Commands::Op { .. } | Commands::Resume if dry_run => {
             anyhow::bail!("op and resume change the machine: they take no --dry-run")
         }

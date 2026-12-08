@@ -18,6 +18,7 @@ use hyprnux_droplet_core::engine::plan::{self, plan, Plan};
 use hyprnux_droplet_core::engine::state::State;
 use hyprnux_droplet_core::error::package_list;
 
+use super::compat;
 use super::dry_run::plan_lines;
 use super::sources::print_issues;
 use hyprnux_droplet_core::repo::config::{RepoConfig, CONFIG_FILE};
@@ -518,8 +519,10 @@ pub(super) fn undo_locked(
     Ok(())
 }
 
-pub fn cmd_check_compat(_quiet: bool) -> anyhow::Result<()> {
-    Ok(())
+/// What the pacman hook runs. It never takes the run lock and never fails:
+/// see `compat.rs`.
+pub fn cmd_check_compat(quiet: bool, dry_run: bool) -> anyhow::Result<()> {
+    compat::check(quiet, dry_run)
 }
 
 #[cfg(test)]
@@ -789,7 +792,23 @@ mod tests {
             let lock = code.find("lock_and_resume(").unwrap();
             assert!(!code[..lock].contains("State::load"), "{name}");
         }
-        assert!(!body("cmd_check_compat").contains("lock"));
+        let hook = body("cmd_check_compat");
+        assert!(hook.contains("compat::check("));
+        assert!(!hook.contains("lock"));
+        // The check itself lives in compat.rs: no run lock and no state
+        // helper of the commands that write.
+        let source = include_str!("compat.rs");
+        let code = source.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+        for marker in [
+            "RunLock",
+            "lock_and_resume",
+            "take_lock",
+            "take_state",
+            "resume_run",
+            ".lock(",
+        ] {
+            assert!(!code.contains(marker), "{marker} in compat.rs");
+        }
     }
 
     // Tested in the core, on a test root: disable and undo

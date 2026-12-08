@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 
+use super::compat::{droplet_compat, CompatCode};
 use super::devices::{clean_text, Bus, DeviceScan, PciIds, ScannedDevice};
 use super::discovery::{DiscoveredDroplet, Discovery, DropletSource};
 use super::droplet::Droplet;
@@ -116,6 +117,11 @@ pub enum DropletState {
 }
 
 impl DropletState {
+    /// True for a droplet the state records, whole or partial.
+    const fn is_recorded(self) -> bool {
+        matches!(self, DropletState::Partial | DropletState::Applied)
+    }
+
     /// How strongly a droplet claims a device: applied, then partial, then
     /// available, then blocked, then other edition. Lower is stronger.
     const fn strength(self) -> u8 {
@@ -146,6 +152,11 @@ pub struct DropletRow {
     pub catalog_unavailable: bool,
     pub description: String,
     pub blocked: Vec<BlockCode>,
+    /// Why an applied or partial droplet may not work on this machine's
+    /// kernels, from [`droplet_compat`]. Absent from the JSON when empty:
+    /// Settings reads an absent key as nothing to report.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub compat: Vec<CompatCode>,
     pub editions: Vec<Edition>,
     pub targets: Vec<Target>,
     /// The `id` of every device row this droplet is linked to.
@@ -331,6 +342,11 @@ pub fn assemble(
         if let Some(names) = required_by.get(&entry.row.name) {
             entry.row.required_by = names.iter().cloned().collect();
         }
+        // Only a droplet the machine has applied can have stopped working,
+        // and only a droplet file says what it needs.
+        if let Some(droplet) = entry.droplet.filter(|_| entry.row.state.is_recorded()) {
+            entry.row.compat = droplet_compat(droplet, system);
+        }
     }
 
     let mut builds = scanned_builds(scan, &entries);
@@ -514,6 +530,7 @@ fn shipped_row(
         catalog_unavailable: false,
         description: droplet.description.clone(),
         blocked,
+        compat: Vec::new(),
         editions: Edition::ALL
             .into_iter()
             .filter(|e| droplet.matches_edition(*e))
@@ -546,6 +563,7 @@ fn state_only_row(record: &AppliedDroplet) -> DropletRow {
         catalog_unavailable: false,
         description: String::new(),
         blocked: Vec::new(),
+        compat: Vec::new(),
         editions: Edition::ALL.to_vec(),
         targets: Vec::new(),
         device_ids: Vec::new(),
@@ -930,7 +948,10 @@ fn stamp(at: DateTime<Utc>) -> String {
 mod tests {
     use super::*;
     use crate::core::hardware::{AcpiDevice, CpuInfo, PciDevice};
-    use crate::core::types::{AcpiHid, DropletName, PciClass, PciDeviceId, PciVendorId};
+    use crate::core::system::{BootKernel, ModuleIndex};
+    use crate::core::types::{
+        AcpiHid, DropletName, KernelVersion, PciClass, PciDeviceId, PciVendorId,
+    };
     use crate::engine::state::{AppliedFile, AppliedPatch, StateSnapshot};
     use std::path::{Path, PathBuf};
 
@@ -2128,5 +2149,106 @@ mod tests {
         let a = run(&hardware, &no_scan(), &forward, &facts(&[]), &State::new());
         let b = run(&hardware, &no_scan(), &backward, &facts(&[]), &State::new());
         assert_eq!(a, b);
+    }
+
+    const BUILT: &str = "kernel:\n  dkms_built:\n    series: \"7.3\"\n    modules: [hm1092]\n";
+    const DKMS_COPY: &str =
+        "updates/dkms/hm1092.ko.zst: kernel/drivers/media/v4l2-core/v4l2-fwnode.ko.zst\n";
+
+    /// One bootable kernel whose `modules.dep` is `dep`.
+    fn facts_with_kernel(release: &str, dep: &str) -> SystemFacts {
+        SystemFacts {
+            kernels: Ok(vec![BootKernel {
+                release: release.to_string(),
+                version: KernelVersion::from_release(release),
+                modules: Ok(ModuleIndex::parse(release, dep, "")),
+            }]),
+            packages: Ok(BTreeSet::new()),
+            notes: Vec::new(),
+        }
+    }
+
+    /// The inventory of one droplet `cam` for a device the machine has.
+    fn compat_run(records: Vec<AppliedDroplet>, extra: &str, system: &SystemFacts) -> Inventory {
+        run(
+            &pci_hardware(&["7d19"]),
+            &no_scan(),
+            &discovery(vec![pci_droplet("cam", "7d19", extra)]),
+            system,
+            &state_with(records),
+        )
+    }
+
+    // An applied droplet whose module no bootable kernel of the series holds
+    // shows the code, right after `blocked` in the JSON.
+    #[test]
+    fn test_applied_droplet_with_a_module_not_built_shows_the_code() {
+        let inventory = compat_run(
+            vec![record("cam", DropletStatus::Applied)],
+            BUILT,
+            &facts_with_kernel("7.3.6-arch1-2", ""),
+        );
+        let row = droplet_row(&inventory, "cam");
+        assert_eq!(row.state, DropletState::Applied);
+        assert_eq!(row.compat, vec![CompatCode::ModuleNotBuilt]);
+        let json = serde_json::to_string(row).unwrap();
+        assert!(
+            json.contains(r#""blocked":[],"compat":["module_not_built"],"editions""#),
+            "{json}"
+        );
+    }
+
+    // A droplet that is not applied has no compat key, even when the same
+    // kernel would fail it: the install checks it then, not the inventory.
+    #[test]
+    fn test_droplet_not_applied_has_no_compat_key() {
+        let inventory = compat_run(Vec::new(), BUILT, &facts_with_kernel("7.3.6-arch1-2", ""));
+        let row = droplet_row(&inventory, "cam");
+        assert_eq!(row.state, DropletState::Available);
+        assert!(row.compat.is_empty());
+        let json = serde_json::to_string(row).unwrap();
+        assert!(!json.contains("compat"), "{json}");
+    }
+
+    // A partial droplet is checked like an applied one.
+    #[test]
+    fn test_partial_droplet_shows_its_codes() {
+        let inventory = compat_run(
+            vec![record("cam", DropletStatus::Partial)],
+            BUILT,
+            &facts_with_kernel("7.4.1-arch1-1", DKMS_COPY),
+        );
+        let row = droplet_row(&inventory, "cam");
+        assert_eq!(row.state, DropletState::Partial);
+        assert_eq!(row.compat, vec![CompatCode::KernelSeriesNotCovered]);
+    }
+
+    // Nothing to report: the module is built, the droplet asks for no module
+    // or the state alone knows it. The key stays out of the JSON.
+    #[test]
+    fn test_nothing_wrong_means_no_compat_key() {
+        let built = compat_run(
+            vec![record("cam", DropletStatus::Applied)],
+            BUILT,
+            &facts_with_kernel("7.3.6-arch1-2", DKMS_COPY),
+        );
+        let plain = compat_run(
+            vec![record("cam", DropletStatus::Applied)],
+            "",
+            &facts_with_kernel("7.3.6-arch1-2", ""),
+        );
+        let state_only = run(
+            &pci_hardware(&["7d19"]),
+            &no_scan(),
+            &Discovery::default(),
+            &facts_with_kernel("7.3.6-arch1-2", ""),
+            &state_with(vec![record("cam", DropletStatus::Applied)]),
+        );
+        for inventory in [built, plain, state_only] {
+            let row = droplet_row(&inventory, "cam");
+            assert!(row.compat.is_empty());
+            let json = serde_json::to_string(row).unwrap();
+            assert!(!json.contains("compat"), "{json}");
+        }
     }
 }

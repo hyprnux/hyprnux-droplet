@@ -2,7 +2,9 @@
 //! holds the lock. check-compat never takes the lock (the source test
 //! `test_lock_taken_by_writing_runs_never_by_check_compat`); here the
 //! built binary, started as the hook starts it (pacman's environment,
-//! folder `/`, no input), ends with rc 0 and prints nothing.
+//! folder `/`, no input), ends with rc 0 and prints nothing when no droplet
+//! is applied. Run as root, it also writes the compatibility report, an empty
+//! one, which is what the hook does on every machine.
 
 use std::process::{Command, Stdio};
 

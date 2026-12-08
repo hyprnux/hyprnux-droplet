@@ -7,8 +7,8 @@ prints or writes in the formats below. Anything not described here is not part
 of the contract and can change in any release.
 
 The contract has one version number per document, `schema`. The inventory
-(`hyprnux-droplet inventory --json`) and the operation file (section 4) are
-both at schema 1. The engine carries the
+(`hyprnux-droplet inventory --json`), the operation file (section 4) and the
+compatibility file (section 5) are all at schema 1. The engine carries the
 contract in this file and in its golden file,
 [`tests/golden/inventory-v1.json`](tests/golden/inventory-v1.json), which the
 test `test_inventory_matches_golden_file` compares with the real output on a
@@ -47,18 +47,21 @@ All words in closed lists are written in snake_case.
 | `blocked[]` | `kernel_too_old`, `no_boot_kernel`, `kernels_unreadable`, `module_index_unreadable`, `module_masked`, `module_missing`, `external_module`, `package_present`, `packages_unreadable`; reserved for later: `withdrawn`, `requires_withdrawn`, `catalog_unresolvable`, `needs_newer_engine`, `system_update_needed` | Generic "blocked for another reason" |
 | `withdrawn.reason` | `malicious`, `vulnerable`, `superseded`, `broken`, `other` | As `other` |
 | `last_run.reason` | `null`, `nothing`, `last_was_remove`, `last_was_resume`, `legacy_entry`, `other` | As `other` |
-| `compat[]` (optional key, reserved) | `module_not_built`, `kernel_series_not_covered`, and the module codes of `blocked[]` | Not repairable, generic text |
+| `compat[]` (optional key) | `module_not_built`, `kernel_series_not_covered`, `kernel_too_old`, `no_boot_kernel`, `kernels_unreadable`, `module_index_unreadable`, `module_masked`, `module_missing`, `external_module` | Not repairable, generic text |
 | `catalog.state` (optional block, reserved) | `verified`, `stale`, `invalid`, `absent`, `no_anchor` | As `absent` |
 | Operation file `verb` | `install`, `remove`, `undo`, `sync` | Generic "operation in progress" label, no step text |
 | Operation file `step` | `queued`, `planning`, `applying`, `removing`, `fetching`, `finishing`, `null` | No text |
 | Operation file `result` | `ok`, `partial`, `busy`, `not_applicable`, `refused`, `failed`, `interrupted`, `null` | As `failed` |
 
-The `compat[]` and `catalog.state` rows, the `sync` verb, the `fetching` step
-and the reserved values of `blocked[]` name what later versions of the engine
-may add without a new schema; the engine does not produce them yet. Of the
-`compat[]` codes only `module_not_built` can be repaired by installing the
-droplet again; every other code, and any code a reader does not know, is not
-repairable.
+The `catalog.state` row, the `sync` verb, the `fetching` step and the reserved
+values of `blocked[]` name what later versions of the engine may add without a
+new schema; the engine does not produce them yet. Of the `compat[]` codes only
+`module_not_built` can be repaired by installing the droplet again; every other
+code, and any code a reader does not know, is not repairable and gets a
+generic text. The texts shown for the codes belong to the Settings page the
+`hyprnux-droplet` package ships, not to the Settings app. `kernel_too_old` has
+its own: "Noyau trop ancien. Mettez le système à jour." in French and "Kernel
+too old. Update the system." in English.
 
 ## 3. `inventory --json`, schema 1
 
@@ -239,12 +242,12 @@ Sorted by `state` in the order of the closed list (`partial`, `applied`,
 `available`, `blocked`, `other_edition`), then by `name`.
 
 A droplet has a row when the state records it (then it is `partial` or
-`applied`, and `blocked` is empty), or when all its selectors match this
-machine and its source is one `install` applies. The state is then
-`other_edition` when only the edition condition fails, `available` when
-`install` would apply it, and `blocked` when a system check refuses it. A
-droplet for other hardware, or set aside by a more specific droplet, has no
-row.
+`applied`, `blocked` is empty and `compat` may be set), or when all its
+selectors match this machine and its source is one `install` applies. The
+state is then `other_edition` when only the edition condition fails,
+`available` when `install` would apply it, and `blocked` when a system check
+refuses it. A droplet for other hardware, or set aside by a more specific
+droplet, has no row.
 
 | Key | Type | Meaning |
 |-----|------|---------|
@@ -257,12 +260,35 @@ row.
 | `catalog_unavailable` | boolean | Always `false` until a catalog can stop serving a droplet that is applied. |
 | `description` | string | The English description of the droplet file. |
 | `blocked` | array of strings | Why a `blocked` droplet cannot be applied: closed codes only, each once, in the order the checks found them. Never the engine's free text, a module name or a path. |
+| `compat` | array of strings | Optional: absent when there is nothing to report, never an empty list. Why a `partial` or `applied` droplet may not work on this machine's kernels, from the closed list of section 2, each code once, in the order of that list. Computed at each read from the droplet file a source ships today and the bootable kernels, never from the running kernel; a droplet only the state knows has none. See below. |
 | `editions` | array of strings | The editions the droplet is for, in the order `community`, `pro`, `enterprise`; all three when the droplet has no edition condition. |
 | `targets` | array of objects | What the droplet looks for, from its selectors with `or` flattened (see below). |
 | `device_ids` | array of strings | The `id` of every device row linked to the droplet. |
 | `requires` | array of strings | Droplets that must be applied first. |
 | `required_by` | array of strings | Applied or partial droplets that require this one, sorted. Removing the droplet while this list is not empty breaks them. |
 | `changes` | object | What the droplet adds to the system: `packages`, `files` and `patches`, each a list of strings. |
+
+`compat` is placed right after `blocked`. A droplet that has it is one to
+repair, not one that works. The codes, from the engine's checks of the kernels
+it can boot:
+
+| Code | Meaning | Repairable |
+|------|---------|------------|
+| `module_not_built` | A bootable kernel of the series the droplet's DKMS package builds for has no copy of a module of the droplet: the build failed or has not run. | Yes |
+| `kernel_series_not_covered` | No bootable kernel is of that series: the kernel moved on and only a new version of the DKMS package can follow. | No |
+| `kernel_too_old` | No bootable kernel is at least the droplet's `conditions.kernel.min`. | No |
+| `no_boot_kernel`, `kernels_unreadable`, `module_index_unreadable` | The kernels, or the module index of one, cannot be found or read. | No |
+| `module_masked`, `module_missing`, `external_module` | A module the droplet needs resolves outside the kernel tree, is missing, or has a copy outside the kernel tree. | No |
+
+Only `module_not_built` is repairable. Retry means `op install <name>` with
+the name of the droplet, as for a `partial` droplet: no new command. The
+engine then reinstalls the DKMS packages of the droplet, which builds the
+modules again for every kernel, and checks again. A reader that meets a code
+it does not know treats it as not repairable and shows a generic text (the
+texts of the known codes: see section 2). The suggested display: a droplet
+whose codes are all repairable goes in the group to repair with Retry; with
+any other code it is shown as not working, with no button. When several codes
+are present, the most serious wins.
 
 `targets[]` has one entry per selector leaf that names hardware: `kind` is
 `pci` with `id` `vendor:device` (or the vendor alone when the selector has no
@@ -425,3 +451,33 @@ Rules for `op`:
   next boot.
 - `tmpfiles.d/hyprnux-droplet.conf` makes `/run/hyprnux-droplet`
   (`0755 root root`) at every boot.
+
+## 5. Compatibility file
+
+`/run/hyprnux-droplet/compat.json`, schema 1: a wake-up and a summary, never
+the source of truth. The inventory is: after the file changes, Settings runs
+`inventory --json` again and reads `droplets[].compat` there.
+
+The pacman hook (`hooks/hyprnux-droplet.hook`) runs
+`hyprnux-droplet check-compat --quiet` after every transaction. As root, the
+command writes the file, even when no droplet has a problem, so that a page
+that watches the folder hears that a problem went away. It never fails the
+transaction and always exits 0, and it takes no run lock: it only reads the
+state, the droplet sources and the kernels. It writes the file under the same
+exclusive folder lock as the operation file, with the same checks of the
+folder and the same way of replacing the file (a new name, synced, renamed
+over the old one). Owner root, mode 0644, at most 4 KiB: a report that would be
+larger keeps its first droplets.
+
+The file is a single JSON object, the keys always in this order:
+
+| Key | Type | Meaning |
+|-----|------|---------|
+| `schema` | integer | `1`. |
+| `checked_at` | string | RFC 3339, UTC, whole seconds, `Z`. |
+| `droplets` | array of objects | Only the droplets that have at least one code, in the order of the state: `{"name": "...", "compat": ["module_not_built"]}`. Empty when all is well. The codes are those of section 2, with the same fallback. |
+
+A reader accepts a regular file only, owned by root, of at most 64 KiB, and
+reads it without following links, like the operation file. A missing file
+means no check has run since the boot. Reading the file never replaces
+reading the inventory: it can be older than the machine's state.

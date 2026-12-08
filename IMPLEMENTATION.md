@@ -104,7 +104,7 @@ All 10 phases of the implementation plan have been successfully completed.
   - `cleanup`: Show managed packages
   - `upgrade`: Sync + reinstall
   - `undo`: Disable every droplet of the last install
-  - `check-compat`: Pacman hook integration
+  - `check-compat`: Pacman hook: reports applied droplets whose kernel modules are missing (never fails the transaction)
 - **Features**:
   - JSON output support
   - Colored terminal output
