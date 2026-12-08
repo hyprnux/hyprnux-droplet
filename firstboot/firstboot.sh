@@ -27,7 +27,15 @@
 #    then `pacman -Su` once (the kernel is current before DKMS builds, and
 #    the droplets that ship with this package are the new ones), then the
 #    plan is read AGAIN: the update can bring a droplet or a kernel that
-#    makes one eligible.
+#    makes one eligible. When that second plan still says "updates_pending"
+#    (the update left updates pending, whatever the cause), the droplets set
+#    aside are not in it: the script never writes the marker at that boot.
+#    The droplets the plan does list are tried as below; with none to try,
+#    the run fails (exit 1, the unit shows failed) and says so. Each such
+#    boot is counted on its own (.pending), and the count is removed as soon
+#    as the plan no longer says it. At the fifth boot in a row the script
+#    gives up on the droplets set aside: it writes the marker, with a
+#    warning and the way to try again, and ends as the run would.
 # 3. Then one `hyprnux-droplet install --only <name>` per droplet, in the
 #    plan's order. A droplet that fails blocks only the droplets that
 #    require it: they are skipped, the others still go.
@@ -105,8 +113,8 @@ ROOT=${FIRSTBOOT_ROOT:-}
 STATE_DIR="$ROOT/var/lib/hyprnux/droplets"
 DONE="$STATE_DIR/firstboot-done"
 ATTEMPTS="$STATE_DIR/firstboot-attempts"
-# The script's own counters in it are .run and .offline: a droplet name starts
-# with a letter or a digit, so none can take their place.
+# The script's own counters in it are .run, .offline and .pending: a droplet
+# name starts with a letter or a digit, so none can take their place.
 OUTPUT="$STATE_DIR/firstboot-output"
 PACMAN_LOCK="$ROOT/var/lib/pacman/db.lck"
 LIVE="$ROOT/run/archiso"
@@ -213,6 +221,17 @@ run_failed() {
         error "$1 (boot $n of $MAX_RUN_ATTEMPTS without a droplet tried): trying again at the next boot"
     fi
     exit 1
+}
+
+# pending_count: this boot ended with updates still pending after the update:
+# counted in .pending, apart from .run (which the update's success resets).
+pending_count() {
+    bump "$ATTEMPTS/.pending" > /dev/null
+}
+
+# pending_give_up: the warning of the fifth boot in a row, before the marker.
+pending_give_up() {
+    warn "system updates are still pending after the update at $pending_n boots in a row: the droplets set aside for pending system updates are no longer tried at boot. To try again: $RETRY"
 }
 
 # --- the computer must restart: a kernel or a DKMS package changed ---
@@ -344,6 +363,13 @@ declare -A told=()
 todo=()
 # 1 when the last plan read says droplets wait for pending system updates.
 updates_pending=0
+# After the update, with updates still pending: pending_n is this boot's count
+# (written once the boot ends, see pending_count); pending_hold is 1 below the
+# limit (no marker at this boot), pending_max is 1 at the limit (the marker is
+# written, with a warning).
+pending_n=0
+pending_hold=0
+pending_max=0
 
 # read_plan: what install would apply, in order, with what each needs, and
 # whether droplets were set aside for pending system updates.
@@ -526,12 +552,37 @@ stop_if_asked
 # that makes one eligible: the plan is read again, the counts kept.
 read_plan
 classify
+# Updates still pending after the update: the droplets set aside are not in
+# this plan, so it never proves that nothing is left (see the header).
+if (( updates_pending )); then
+    pending_n=$(( $(count "$ATTEMPTS/.pending") + 1 ))
+    if (( pending_n >= MAX_RUN_ATTEMPTS )); then
+        pending_max=1
+    else
+        pending_hold=1
+    fi
+else
+    rm -f "$ATTEMPTS/.pending"
+fi
+if (( ${#order[@]} == 0 || ${#todo[@]} == 0 )) && (( pending_hold )); then
+    pending_count
+    error "system updates are still pending after the update, so the droplets set aside for them cannot be planned: they are tried again at the next boot (boot $pending_n of $MAX_RUN_ATTEMPTS)"
+    exit 1
+fi
 if (( ${#order[@]} == 0 )); then
+    if (( pending_max )); then
+        pending_count
+        pending_give_up
+    fi
     done_marker
     info "no droplet to apply on this machine, after the update either: nothing more to do"
     exit 0
 fi
 if (( ${#todo[@]} == 0 )); then
+    if (( pending_max )); then
+        pending_count
+        pending_give_up
+    fi
     done_marker
     info "nothing left to try: every droplet to apply was abandoned"
     exit 0
@@ -600,7 +651,16 @@ for name in "${todo[@]}"; do
 done
 
 stop_if_asked
-if (( ${#held[@]} == 0 )); then
+if (( updates_pending )); then
+    pending_count
+fi
+if (( pending_hold )); then
+    # The droplets set aside are not in this plan: no marker, whatever else.
+    info "the droplets set aside for pending system updates are tried again at the next boot (boot $pending_n of $MAX_RUN_ATTEMPTS with updates pending after the update): no marker written, applied in this run ${applied[*]:-none}"
+elif (( ${#held[@]} == 0 )); then
+    if (( pending_max )); then
+        pending_give_up
+    fi
     done_marker
     gone=()
     for name in "${order[@]}"; do

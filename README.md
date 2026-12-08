@@ -198,7 +198,10 @@ at first, it writes its marker and never starts pacman or the inhibitor:
 a machine with no covered hardware runs no system update here, unless that
 first plan carries `updates_pending: true` (droplets set aside until the
 system is current): then it goes on to the update and the second read
-decides. Every pacman call and every install runs under a blocking shutdown inhibitor
+decides, and when that second plan still says `updates_pending: true` the
+marker is not written at that boot (counted in `firstboot-attempts/.pending`;
+the fifth boot in a row gives up on those droplets, with a warning). Every pacman call and every install runs under a blocking
+shutdown inhibitor
 (`systemd-inhibit --what=shutdown`, reason "Hyprnux installe les pilotes de
 votre matériel"): a shutdown or restart asked from the session is refused
 while it holds. Sleep is not blocked (a closed lid suspends pacman, it does

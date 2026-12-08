@@ -330,6 +330,144 @@ run
 check "key false, empty plan: only the read-only plan, pacman never started" test "$(calls)" == "$PLAN_READ"
 check "key false, empty plan: marker written at once" done_written
 
+echo "-- updates still pending after the update: the droplets set aside are tried again, no marker --"
+PENDING_ONE='{"apply": [{"name": "camera-ipu6", "requires": []}], "updates_pending": true}'
+PENDING_LINE="<6>the droplets set aside for pending system updates are tried again at the next boot"
+STILL_LINE="<3>system updates are still pending after the update, so the droplets set aside for them cannot be planned: they are tried again at the next boot"
+GIVE_UP_LINE="<4>system updates are still pending after the update at 5 boots in a row: the droplets set aside for pending system updates are no longer tried at boot. To try again: sudo /usr/lib/hyprnux-droplet/firstboot --retry"
+
+# (a) The second plan is empty and says updates are pending: nothing can be
+# proved, the run fails, no marker.
+fresh
+FAKE_PLAN=$PENDING_NONE
+FAKE_PLAN_AFTER=$PENDING_NONE
+run
+check "still pending, empty plan: exit 1" test "$rc" -eq 1
+check "still pending, empty plan: the update ran, the plan was read again, no install" test "$(calls)" == "$PLAN_READ|$SY|$KEY|$SU|$PLAN_READ"
+check "still pending, empty plan: no marker" no_done
+check "still pending, empty plan: counted in .pending" attempts_are .pending 1
+check "still pending, empty plan: the update succeeded, so .run is not set" no_attempts .run
+check "still pending, empty plan: says it and that the droplets are tried again" says "$STILL_LINE (boot 1 of 5)"
+check "still pending, empty plan: no marker line, no 'nothing more to do'" says_not "nothing more to do"
+# The next boot starts again (the marker is absent): the count goes up.
+rm -f "$WORK/su-done"
+run
+check "still pending, second boot: exit 1" test "$rc" -eq 1
+check "still pending, second boot: the whole sequence runs again" test "$(calls)" == "$PLAN_READ|$SY|$KEY|$SU|$PLAN_READ"
+check "still pending, second boot: counted again" attempts_are .pending 2
+check "still pending, second boot: no marker" no_done
+
+# (a2) Every droplet of the second plan abandoned, updates still pending:
+# the same.
+fresh
+mkdir -p "$ROOT/$STATE/firstboot-attempts"
+echo 3 > "$ROOT/$STATE/firstboot-attempts/camera-ipu6"
+FAKE_PLAN=$PENDING_NONE
+FAKE_PLAN_AFTER=$PENDING_ONE
+run
+check "still pending, all abandoned: exit 1" test "$rc" -eq 1
+check "still pending, all abandoned: no install" test "$(calls)" == "$PLAN_READ|$SY|$KEY|$SU|$PLAN_READ"
+check "still pending, all abandoned: no marker" no_done
+check "still pending, all abandoned: counted in .pending" attempts_are .pending 1
+
+# (b) The second plan lists a droplet and says updates are pending: the
+# droplet is applied, the marker waits for the droplets set aside.
+fresh
+FAKE_PLAN=$PENDING_NONE
+FAKE_PLAN_AFTER=$PENDING_ONE
+run
+check "still pending, one droplet: exit 0" test "$rc" -eq 0
+check "still pending, one droplet: the droplet is installed" test "$(calls)" == "$PLAN_READ|$SY|$KEY|$SU|$PLAN_READ|hyprnux-droplet install --only camera-ipu6"
+check "still pending, one droplet: applied" test "$(applied)" == "camera-ipu6"
+check "still pending, one droplet: no marker" no_done
+check "still pending, one droplet: counted in .pending" attempts_are .pending 1
+check "still pending, one droplet: says the set-aside droplets are tried again" says "$PENDING_LINE (boot 1 of 5 with updates pending after the update): no marker written, applied in this run camera-ipu6"
+check "still pending, one droplet: no 'droplets applied' marker line" says_not "droplets applied in this run"
+rm -f "$WORK/su-done"
+run
+check "still pending, one droplet, next boot: the droplet is not applied twice" test "$(calls)" == "$PLAN_READ|$SY|$KEY|$SU|$PLAN_READ"
+check "still pending, one droplet, next boot: exit 1 (nothing to try, still pending)" test "$rc" -eq 1
+check "still pending, one droplet, next boot: counted again" attempts_are .pending 2
+
+# (b2) The droplet fails and updates are pending: exit 1, no marker, the
+# droplet's own count and the pending count both go up.
+fresh
+FAKE_PLAN=$PENDING_NONE
+FAKE_PLAN_AFTER=$PENDING_ONE
+FAKE_FAIL=camera-ipu6
+run
+check "still pending, droplet fails: exit 1" test "$rc" -eq 1
+check "still pending, droplet fails: no marker" no_done
+check "still pending, droplet fails: the droplet's own count" attempts_are camera-ipu6 1
+check "still pending, droplet fails: counted in .pending" attempts_are .pending 1
+
+# (c) The fifth boot in a row: the script gives up on the droplets set aside.
+fresh
+mkdir -p "$ROOT/$STATE/firstboot-attempts"
+echo 4 > "$ROOT/$STATE/firstboot-attempts/.pending"
+FAKE_PLAN=$PENDING_NONE
+FAKE_PLAN_AFTER=$PENDING_NONE
+run
+check "still pending, fifth boot: exit 0" test "$rc" -eq 0
+check "still pending, fifth boot: marker written" done_written
+check "still pending, fifth boot: the warning, with the way to try again" says "$GIVE_UP_LINE"
+check "still pending, fifth boot: no install" test "$(calls)" == "$PLAN_READ|$SY|$KEY|$SU|$PLAN_READ"
+check "still pending, fifth boot: the count says 5" attempts_are .pending 5
+check "still pending, fifth boot: the failure line is not said" says_not "$STILL_LINE"
+run
+check "after the fifth boot: nothing started again" test -z "$(calls)"
+check "after the fifth boot: already done" says "already done"
+
+fresh
+mkdir -p "$ROOT/$STATE/firstboot-attempts"
+echo 4 > "$ROOT/$STATE/firstboot-attempts/.pending"
+FAKE_PLAN=$PENDING_NONE
+FAKE_PLAN_AFTER=$PENDING_ONE
+run
+check "still pending, fifth boot, one droplet: exit 0" test "$rc" -eq 0
+check "still pending, fifth boot, one droplet: applied" test "$(applied)" == "camera-ipu6"
+check "still pending, fifth boot, one droplet: marker written" done_written
+check "still pending, fifth boot, one droplet: the warning" says "$GIVE_UP_LINE"
+check "still pending, fifth boot, one droplet: the set-aside line is not said" says_not "$PENDING_LINE"
+
+# The same, boot after boot from a clean state: four boots without a marker,
+# the fifth gives up.
+fresh
+FAKE_PLAN=$PENDING_NONE
+FAKE_PLAN_AFTER=$PENDING_NONE
+for i in 1 2 3 4; do
+    rm -f "$WORK/su-done"
+    run
+    check "five pending boots, boot $i: exit 1, no marker, counted $i" test "$rc" -eq 1 -a ! -e "$ROOT/$STATE/firstboot-done" -a "$(cat "$ROOT/$STATE/firstboot-attempts/.pending")" == "$i"
+done
+rm -f "$WORK/su-done"
+run
+check "five pending boots, boot 5: exit 0, marker written" test "$rc" -eq 0 -a -e "$ROOT/$STATE/firstboot-done"
+
+# (d) A later boot whose second plan no longer says updates are pending: the
+# count is removed and the marker is written as before.
+for after in "$PLAN_NONE" "$PLAN_ONE"; do
+    fresh
+    mkdir -p "$ROOT/$STATE/firstboot-attempts"
+    echo 3 > "$ROOT/$STATE/firstboot-attempts/.pending"
+    FAKE_PLAN=$PENDING_NONE
+    FAKE_PLAN_AFTER=$after
+    run
+    check "pending cleared (${after:0:20}): exit 0" test "$rc" -eq 0
+    check "pending cleared (${after:0:20}): the .pending count is removed" no_attempts .pending
+    check "pending cleared (${after:0:20}): marker written" done_written
+    check "pending cleared (${after:0:20}): no warning, no failure line" test -z "$(grep -E 'still pending|set aside' "$WORK/out")"
+done
+
+# (e) --retry clears the count with the others.
+fresh
+mkdir -p "$ROOT/$STATE/firstboot-attempts"
+echo 3 > "$ROOT/$STATE/firstboot-attempts/.pending"
+run --retry
+check "--retry: exit 0" test "$rc" -eq 0
+check "--retry: clears the .pending count" no_attempts .pending
+check "--retry: starts the unit" test "$(calls)" == "systemctl start hyprnux-droplet-firstboot.service"
+
 echo "-- offline: no repository reachable --"
 fresh
 FAKE_SY_RC=1
