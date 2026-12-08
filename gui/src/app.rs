@@ -8,6 +8,7 @@ use hyprnux_ui::icons::IconName;
 use hyprnux_ui::primitives;
 use hyprnux_ui::theme::HyprnuxTheme;
 
+use crate::settings_link::{self, Access};
 use crate::types::{AppData, DropletInfo};
 use crate::views::{dashboard, droplets, hardware, install, repositories, settings};
 
@@ -36,8 +37,8 @@ pub enum Message {
     DisableDroplet(String),
     DropletActionComplete(Result<(), String>),
 
-    // Repository actions — mutation actions are not yet implemented in the
-    // GUI (they show CLI fallback messages), so some of these
+    // Repository actions — mutation actions are not implemented in the
+    // GUI (they show where to make the change), so some of these
     // variants have no dispatch site yet.
     SyncRepositories,
     #[allow(dead_code)]
@@ -52,6 +53,9 @@ pub enum Message {
     #[allow(dead_code)]
     ToggleRepository(String),
     RepositoryActionComplete(Result<(), String>),
+
+    /// The button that opens Settings, on the page given or on its grid.
+    OpenSettings(Option<&'static str>),
 
     // Window chrome — real state/dispatch controller, shared mechanism
     // with `hyprnux-ui`'s showcase and `hyprnux-settings`.
@@ -120,6 +124,9 @@ pub struct DropletApp {
     /// The desktop portal's last-known preference; `None` until the
     /// first `SystemColorSchemeChanged`/one-shot answer arrives.
     system_scheme: Option<ColorScheme>,
+    /// The language and whether Settings is installed, read once at
+    /// startup.
+    access: Access,
 }
 
 impl DropletApp {
@@ -189,6 +196,7 @@ impl DropletApp {
                 add_repo_url: String::new(),
                 appearance,
                 system_scheme: None,
+                access: Access::detect(),
             },
             Task::batch(vec![
                 tasks,
@@ -242,7 +250,10 @@ impl DropletApp {
             }
             Message::StartInstall => {
                 self.loading = true;
-                Task::perform(install_droplets(), Message::InstallComplete)
+                Task::perform(
+                    install_droplets(self.access.install_text()),
+                    Message::InstallComplete,
+                )
             }
             Message::InstallComplete(result) => {
                 self.loading = false;
@@ -259,11 +270,17 @@ impl DropletApp {
             }
             Message::EnableDroplet(name) => {
                 self.loading = true;
-                Task::perform(enable_droplet(name), Message::DropletActionComplete)
+                Task::perform(
+                    enable_droplet(self.access.change_text(), name),
+                    Message::DropletActionComplete,
+                )
             }
             Message::DisableDroplet(name) => {
                 self.loading = true;
-                Task::perform(disable_droplet(name), Message::DropletActionComplete)
+                Task::perform(
+                    disable_droplet(self.access.change_text(), name),
+                    Message::DropletActionComplete,
+                )
             }
             Message::DropletActionComplete(result) => {
                 self.loading = false;
@@ -280,15 +297,24 @@ impl DropletApp {
             }
             Message::SyncRepositories => {
                 self.loading = true;
-                Task::perform(sync_repositories(), Message::RepositoryActionComplete)
+                Task::perform(
+                    sync_repositories(self.access.change_text()),
+                    Message::RepositoryActionComplete,
+                )
             }
             Message::AddRepository(name, url) => {
                 self.loading = true;
-                Task::perform(add_repository(name, url), Message::RepositoryActionComplete)
+                Task::perform(
+                    add_repository(self.access.change_text(), name, url),
+                    Message::RepositoryActionComplete,
+                )
             }
             Message::RemoveRepository(name) => {
                 self.loading = true;
-                Task::perform(remove_repository(name), Message::RepositoryActionComplete)
+                Task::perform(
+                    remove_repository(self.access.change_text(), name),
+                    Message::RepositoryActionComplete,
+                )
             }
             Message::RepositoryActionComplete(result) => {
                 self.loading = false;
@@ -323,7 +349,10 @@ impl DropletApp {
                     self.loading = true;
                     let name = self.add_repo_name.clone();
                     let url = self.add_repo_url.clone();
-                    Task::perform(add_repository(name, url), Message::RepositoryActionComplete)
+                    Task::perform(
+                        add_repository(self.access.change_text(), name, url),
+                        Message::RepositoryActionComplete,
+                    )
                 } else {
                     self.error_message = Some("Repository name and URL are required".to_string());
                     Task::none()
@@ -337,7 +366,16 @@ impl DropletApp {
             }
             Message::ToggleRepository(name) => {
                 self.loading = true;
-                Task::perform(toggle_repository(name), Message::RepositoryActionComplete)
+                Task::perform(
+                    toggle_repository(self.access.change_text(), name),
+                    Message::RepositoryActionComplete,
+                )
+            }
+            Message::OpenSettings(page) => {
+                if settings_link::launch(page).is_err() {
+                    self.error_message = Some(self.access.missing_text().to_string());
+                }
+                Task::none()
             }
             Message::Chrome(msg) => {
                 let task = self.controller.update(msg).map(Message::Chrome);
@@ -501,8 +539,8 @@ impl DropletApp {
                 View::Dashboard => dashboard::view(data, theme),
                 View::Hardware => hardware::view(data, theme),
                 View::Droplets => droplets::view(data, theme),
-                View::Install => install::view(data, theme),
-                View::Repositories => repositories::view(data, theme),
+                View::Install => install::view(data, self.access, theme),
+                View::Repositories => repositories::view(data, self.access, theme),
                 View::Settings => settings::view(data, theme),
             };
 
@@ -702,33 +740,32 @@ async fn load_data() -> Result<AppData, String> {
     })
 }
 
-async fn install_droplets() -> Result<(), String> {
-    Err(
-        "Installation not yet implemented in GUI - use CLI: sudo hyprnux-droplet install"
-            .to_string(),
-    )
+// The actions the window does not make itself: each one answers with
+// the text that says where to make the change.
+async fn install_droplets(notice: &'static str) -> Result<(), String> {
+    Err(notice.to_string())
 }
 
-async fn enable_droplet(_name: String) -> Result<(), String> {
-    Err("Enable not yet implemented in GUI - use CLI".to_string())
+async fn enable_droplet(notice: &'static str, _name: String) -> Result<(), String> {
+    Err(notice.to_string())
 }
 
-async fn disable_droplet(_name: String) -> Result<(), String> {
-    Err("Disable not yet implemented in GUI - use CLI".to_string())
+async fn disable_droplet(notice: &'static str, _name: String) -> Result<(), String> {
+    Err(notice.to_string())
 }
 
-async fn sync_repositories() -> Result<(), String> {
-    Err("Sync not yet implemented in GUI - use CLI: sudo hyprnux-droplet repo sync".to_string())
+async fn sync_repositories(notice: &'static str) -> Result<(), String> {
+    Err(notice.to_string())
 }
 
-async fn add_repository(_name: String, _url: String) -> Result<(), String> {
-    Err("Add repository not yet implemented in GUI - use CLI".to_string())
+async fn add_repository(notice: &'static str, _name: String, _url: String) -> Result<(), String> {
+    Err(notice.to_string())
 }
 
-async fn remove_repository(_name: String) -> Result<(), String> {
-    Err("Remove repository not yet implemented in GUI - use CLI".to_string())
+async fn remove_repository(notice: &'static str, _name: String) -> Result<(), String> {
+    Err(notice.to_string())
 }
 
-async fn toggle_repository(_name: String) -> Result<(), String> {
-    Err("Toggle repository not yet implemented in GUI - use CLI".to_string())
+async fn toggle_repository(notice: &'static str, _name: String) -> Result<(), String> {
+    Err(notice.to_string())
 }

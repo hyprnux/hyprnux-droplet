@@ -20,7 +20,7 @@ A graphical user interface for managing hardware optimization droplets in Hyprnu
 - **Droplet List**: Droplets found as `*.yaml` files in the `droplets/` folder of each enabled repository cache
 - **Status Badges**: Visual indicators for Active, Matching, or Available droplets
 - **Droplet Details**: Name, description, version, and repository information
-- **Actions**: Enable/Disable buttons (currently show CLI instructions)
+- **Actions**: Enable/Disable buttons (they say where to make the change: Settings)
 
 ### 4. Installation Plan View
 - **Installation Summary**: Count of droplets to be applied
@@ -28,15 +28,15 @@ A graphical user interface for managing hardware optimization droplets in Hyprnu
   - Packages to install
   - Patches to apply
   - Scripts to run
-- **Warning Message**: Reminds users to use CLI for actual installation
-- **Preview Button**: "Start Installation (Preview Only)" is not implemented yet: it shows an error that points to the CLI. The plan above it is always shown
+- **Warning Message**: Says that droplets are installed from Settings, with an "Open Settings" button (or, when Settings is not installed, a text that says to install it)
+- **Preview Button**: "Start Installation (Preview Only)" is not implemented yet: it shows an error that says droplets are installed from Settings. The plan above it is always shown
 
 ### 5. Repository Management View
 - **Repository List**: All configured repositories with status
-- **Sync Button**: "Sync All Repositories" is not implemented yet: it shows an error with the CLI command (`sudo hyprnux-droplet repo sync`)
+- **Sync Button**: "Sync All Repositories" is not implemented yet: it shows an error that says changes are made from Settings
 - **Repository Details**: Name, URL, branch, and enabled status
-- **Remove Buttons**: Remove repositories (shows CLI instructions)
-- **Info Section**: Guidance on using CLI for repository management
+- **Remove Buttons**: Remove repositories (they say changes are made from Settings)
+- **Info Section**: A note that sources are managed in Settings, with an "Open Settings" button (no note when Settings is not installed)
 
 ### 6. Settings View
 - **Appearance**: Button to toggle the dark and light theme
@@ -96,8 +96,8 @@ gui/src/
 - **Trade-off**: Uses horizontal space, but improves discoverability
 
 **2. Read-Only Operations**
-- **Chosen**: GUI shows data and plans, but directs to CLI for modifications
-- **Rationale**: Installation and system modifications require root privileges; safer to use CLI
+- **Chosen**: GUI shows data and plans, but directs to Settings for modifications
+- **Rationale**: Installation and system modifications require root privileges; safer to make them from Settings or as an administrator
 - **Trade-off**: Less convenient, but more secure and maintainable
 
 **3. Async Data Loading**
@@ -106,13 +106,13 @@ gui/src/
 - **Trade-off**: Initial load time, but simpler state management
 
 **4. Manual Installation Control**
-- **Chosen**: Show installation plan preview, require CLI for execution
+- **Chosen**: Show installation plan preview, apply it from Settings
 - **Rationale**: Users should review changes before applying them
 - **Trade-off**: Extra step, but prevents accidental system modifications
 
 ## Current Limitations
 
-1. **No Root Operations**: Installation, enable/disable, and repository modifications require CLI
+1. **No Root Operations**: The window makes no change itself: installation, enable/disable, and repository modifications are made from Settings, or as an administrator with the command line. Its texts are in French when `LC_ALL`, `LC_MESSAGES` or `LANG` (the first one set and non-empty) starts with `fr`, in English otherwise. The "Open Settings" button starts `/usr/bin/hyprnux-settings` when that file exists; without it the texts say to install Settings and no button is shown
 2. **Manual Refresh**: Data doesn't auto-refresh; user must click Refresh button
 3. **No Search/Filter**: Droplet list shows all droplets without filtering (future enhancement)
 4. **Droplet Source**: The droplet list reads only `*.yaml` files in the `droplets/` folder of each repository cache. It does not read the one-folder-per-droplet `droplet.yaml` layout or `/usr/share/hyprnux/droplets`, which the CLI reads
@@ -132,13 +132,13 @@ gui/src/
 The GUI complements the CLI tool:
 
 - **GUI**: Browse, explore, and preview droplets and hardware
-- **CLI**: Execute installations, manage repositories, and system modifications
+- **Settings, or the CLI as an administrator**: Execute installations, manage repositories, and system modifications
 
 Example workflow:
 1. Open GUI to browse available droplets
 2. Review hardware detection results
 3. Check installation plan
-4. Switch to terminal: `sudo hyprnux-droplet install`
+4. Apply the plan from Settings (Droplets), or as an administrator with the command line
 5. Return to GUI to verify applied droplets
 
 ## Dependencies
@@ -155,7 +155,7 @@ See `gui/Cargo.toml` for full dependency list. Key dependencies:
 - Ensure cache directory is accessible: `/var/lib/hyprnux/droplets`
 
 **No droplets shown:**
-- Run `sudo hyprnux-droplet repo sync` to fetch droplet definitions
+- Sync the repositories from Settings, or as an administrator with the command line, to fetch droplet definitions
 - Check repository configuration in Repositories view
 
 **Hardware not detected:**

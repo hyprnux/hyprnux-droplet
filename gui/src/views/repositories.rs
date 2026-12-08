@@ -8,9 +8,14 @@ use hyprnux_ui::theme::HyprnuxTheme;
 use hyprnux_ui::tokens::colors::SemanticColor;
 
 use crate::app::Message;
+use crate::settings_link::Access;
 use crate::types::AppData;
 
-pub fn view<'a>(data: &'a AppData, theme: &'a HyprnuxTheme) -> Element<'a, Message> {
+pub fn view<'a>(
+    data: &'a AppData,
+    access: Access,
+    theme: &'a HyprnuxTheme,
+) -> Element<'a, Message> {
     let sync_button = primitives::button_with_icon(
         IconName::ArrowsClockwise,
         "Sync All Repositories",
@@ -53,18 +58,24 @@ pub fn view<'a>(data: &'a AppData, theme: &'a HyprnuxTheme) -> Element<'a, Messa
         repo_list = repo_list.push(components::list_card(left, right, theme));
     }
 
-    let info = components::section(
-        "Repository Management",
-        column![
-            primitives::caption(
-                "Repositories contain droplet definitions for hardware optimization.",
-                theme
-            ),
-            primitives::mono("hyprnux-droplet repo add <name> <url>", theme),
-        ]
-        .spacing(theme.spacing().xxs),
+    let intro = primitives::caption(
+        "Repositories contain droplet definitions for hardware optimization.",
         theme,
     );
+    let mut info_lines = column![intro].spacing(theme.spacing().xxs);
+    if let Some(note) = access.sources_note() {
+        info_lines = info_lines.push(primitives::body(note, theme));
+    }
+    if let Some(label) = access.open_button() {
+        info_lines = info_lines.push(primitives::button(
+            label,
+            primitives::ButtonVariant::Secondary,
+            Message::OpenSettings(None),
+            theme,
+        ));
+    }
+
+    let info = components::section("Repository Management", info_lines, theme);
 
     components::page_with(
         "Repositories",

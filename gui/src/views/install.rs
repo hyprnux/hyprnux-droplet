@@ -7,9 +7,14 @@ use hyprnux_ui::primitives;
 use hyprnux_ui::theme::HyprnuxTheme;
 
 use crate::app::Message;
+use crate::settings_link::{Access, DROPLETS_PAGE};
 use crate::types::AppData;
 
-pub fn view<'a>(data: &'a AppData, theme: &'a HyprnuxTheme) -> Element<'a, Message> {
+pub fn view<'a>(
+    data: &'a AppData,
+    access: Access,
+    theme: &'a HyprnuxTheme,
+) -> Element<'a, Message> {
     let summary_text = format!("{} droplets will be applied", data.resolved_droplets.len());
     let summary = components::section(
         "What will be installed:",
@@ -79,11 +84,21 @@ pub fn view<'a>(data: &'a AppData, theme: &'a HyprnuxTheme) -> Element<'a, Messa
 
     let warning = components::alert(
         IconName::WarningCircle,
-        "Installation requires root privileges. Use CLI: sudo hyprnux-droplet install",
+        access.install_text(),
         components::AlertVariant::Warning,
         None,
         theme,
     );
+
+    let mut notice = column![warning].spacing(theme.spacing().sm);
+    if let Some(label) = access.open_button() {
+        notice = notice.push(primitives::button(
+            label,
+            primitives::ButtonVariant::Secondary,
+            Message::OpenSettings(Some(DROPLETS_PAGE)),
+            theme,
+        ));
+    }
 
     let install_button = primitives::button(
         "Start Installation (Preview Only)",
@@ -97,7 +112,7 @@ pub fn view<'a>(data: &'a AppData, theme: &'a HyprnuxTheme) -> Element<'a, Messa
         column![
             summary,
             components::themed_scrollable(plan_list, theme),
-            warning,
+            notice,
             install_button,
         ]
         .spacing(theme.spacing().md),

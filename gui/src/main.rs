@@ -1,4 +1,5 @@
 mod app;
+mod settings_link;
 mod types;
 mod views;
 
