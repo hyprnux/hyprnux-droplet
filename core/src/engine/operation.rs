@@ -17,13 +17,23 @@
 //! the old file or the new one, never half of one. It never grows past
 //! 4 KiB; a reader takes at most 64 KiB and follows no link.
 //!
-//! Every write is made under an exclusive lock of the folder (`flock` on its
-//! descriptor, held for the milliseconds a write takes), and every check
-//! that decides a write is made under the same lock. That is what lets an
-//! operation that does not hold the run lock write its refusal without ever
-//! replacing the file of the one that does: `OperationWriter::write_unless_live`
-//! leaves a file that says `running` for a process that is still alive, and
-//! `op finish` closes a `running` file only when its process is gone.
+//! Every write is made under an exclusive lock (`flock`) of a lock file
+//! `.lock` of the folder, held for the milliseconds a write takes, and every
+//! check that decides a write is made under the same lock. The lock file is
+//! opened from the folder's descriptor, created `0600`, and refused unless it
+//! is a regular file of the right owner, with one link and no permission bit
+//! for group or others: only root can open it, so no other account can hold
+//! the lock (the folder itself, readable by all, is never locked). The wait is
+//! bounded: past 2 seconds the write is skipped with an error, so a stuck
+//! holder can never freeze `op` or the pacman hook. Readers never open
+//! `.lock`. The folder is opened once and checked again on that descriptor;
+//! every file operation of a write then goes through the descriptor.
+//!
+//! That lock is what lets an operation that does not hold the run lock write
+//! its refusal without ever replacing the file of the one that does:
+//! `OperationWriter::write_unless_live` leaves a file that says `running` for
+//! a process that is still alive, and `op finish` closes a `running` file
+//! only when its process is gone.
 //!
 //! The compatibility report `compat.json` lives in the same folder and goes
 //! through the same checked path and the same lock: the pacman hook writes
@@ -34,17 +44,18 @@
 //! or dies the pipe closes, the child ends and the lock goes away, so no
 //! cleanup can be forgotten.
 
-use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions, TryLockError};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::core::compat::CompatReport;
-use crate::engine::atomic_write::random_name;
+use crate::engine::atomic_write::{at, random_name};
 use crate::error::DropletError;
 
 /// The schema this version writes: Settings reads no other.
@@ -62,6 +73,13 @@ pub const WRITE_MAX_BYTES: usize = 4 * 1024;
 pub const READ_MAX_BYTES: u64 = 64 * 1024;
 const FILE_MODE: u32 = 0o644;
 const DIR_MODE: u32 = 0o755;
+/// The lock file, in [`OPERATION_DIR`]: only its owner can open it.
+pub const LOCK_FILE: &str = ".lock";
+const LOCK_MODE: u32 = 0o600;
+/// The longest a write waits for the lock before it is skipped.
+const LOCK_WAIT: Duration = Duration::from_secs(2);
+/// The pause between two tries at the lock.
+const LOCK_RETRY: Duration = Duration::from_millis(20);
 /// A temporary file is this, then the random part of [`random_name`].
 const TEMP_PREFIX: &str = ".operation-";
 
@@ -235,6 +253,7 @@ impl OperationFile {
 pub struct OperationWriter {
     dir: PathBuf,
     owner_uid: u32,
+    lock_wait: Duration,
 }
 
 fn refused(path: &str, reason: impl Into<String>) -> DropletError {
@@ -261,7 +280,18 @@ impl OperationWriter {
     /// A writer for `dir`, which `owner_uid` must own. The tests give a
     /// folder of their own and their own user.
     pub fn new(dir: PathBuf, owner_uid: u32) -> Self {
-        Self { dir, owner_uid }
+        Self {
+            dir,
+            owner_uid,
+            lock_wait: LOCK_WAIT,
+        }
+    }
+
+    /// The same writer with another bound for the wait for the lock.
+    #[cfg(test)]
+    pub(crate) fn with_lock_wait(mut self, wait: Duration) -> Self {
+        self.lock_wait = wait;
+        self
     }
 
     /// The operation file.
@@ -285,15 +315,23 @@ impl OperationWriter {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(source) => return Err(failed(&shown, "checking the folder", source)),
         };
+        self.check_meta(&shown, &meta)?;
+        Ok(true)
+    }
+
+    /// What makes a folder clean, read from its properties (of the path, or
+    /// of the open descriptor): a real folder, owned by the right user, with
+    /// no write bit for the group or others.
+    fn check_meta(&self, shown: &str, meta: &Metadata) -> Result<(), DropletError> {
         if !meta.file_type().is_dir() {
             return Err(refused(
-                &shown,
+                shown,
                 "it is not a real folder (a link, or another kind of file)",
             ));
         }
         if meta.uid() != self.owner_uid {
             return Err(refused(
-                &shown,
+                shown,
                 format!(
                     "it belongs to user {}, not to user {}",
                     meta.uid(),
@@ -303,14 +341,14 @@ impl OperationWriter {
         }
         if meta.mode() & 0o022 != 0 {
             return Err(refused(
-                &shown,
+                shown,
                 format!(
                     "its group or others can write in it (mode {:04o})",
                     meta.mode() & 0o7777
                 ),
             ));
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Makes the folder `0755`, whatever the umask: a mode the readers
@@ -330,12 +368,15 @@ impl OperationWriter {
             .map_err(|source| failed(shown, "setting the folder's mode", source))
     }
 
-    /// The folder, checked and locked exclusively (`flock`, which waits for
-    /// the holder: a lock is held for milliseconds). The descriptor is opened
-    /// `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, after the checks of
-    /// [`Self::check_dir`], and the lock lasts as long as the returned guard.
-    /// `None` when the folder is missing and `create` is not set. Every path
-    /// that writes takes its lock here, so that none can skip it.
+    /// The folder, checked and opened once (`O_DIRECTORY | O_NOFOLLOW |
+    /// O_CLOEXEC`, after the checks of [`Self::check_dir`], which are made
+    /// again on the descriptor), with the lock file of that folder locked
+    /// exclusively. The lock file is the object only the owner can open: the
+    /// folder is never locked. The lock lasts as long as the returned guard,
+    /// and the guard carries the folder's descriptor, through which every file
+    /// operation of the write goes. `None` when the folder is missing and
+    /// `create` is not set. Every path that writes takes its lock here, so
+    /// that none can skip it.
     fn lock_folder(&self, create: bool) -> Result<Option<FolderLock>, DropletError> {
         if !self.check_dir(create)? {
             return Ok(None);
@@ -346,8 +387,94 @@ impl OperationWriter {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&self.dir)
             .map_err(|source| failed(&shown, "opening the folder", source))?;
-        lock_exclusive(&dir).map_err(|source| failed(&shown, "locking the folder", source))?;
-        Ok(Some(FolderLock { dir }))
+        let meta = dir
+            .metadata()
+            .map_err(|source| failed(&shown, "checking the folder", source))?;
+        self.check_meta(&shown, &meta)?;
+        let lock = self.open_lock_file(&dir)?;
+        self.wait_for_lock(&lock)?;
+        Ok(Some(FolderLock { dir, lock }))
+    }
+
+    /// The lock file of the folder `dir`, opened from its descriptor with
+    /// read and write, created `0600` whatever the umask, no link followed.
+    /// Refused unless it is a regular file of the right owner, with one link
+    /// and no permission bit for group or others.
+    fn open_lock_file(&self, dir: &File) -> Result<File, DropletError> {
+        let shown = self.dir.join(LOCK_FILE).display().to_string();
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(LOCK_MODE)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(at(dir, LOCK_FILE))
+            .map_err(|source| match source.raw_os_error() {
+                Some(libc::ELOOP) => refused(&shown, "it is a link, not a file of its own"),
+                _ => failed(&shown, "opening the lock file", source),
+            })?;
+        let meta = lock
+            .metadata()
+            .map_err(|source| failed(&shown, "checking the lock file", source))?;
+        if !meta.file_type().is_file() {
+            return Err(refused(&shown, "it is not a regular file"));
+        }
+        if meta.uid() != self.owner_uid {
+            return Err(refused(
+                &shown,
+                format!(
+                    "it belongs to user {}, not to user {}",
+                    meta.uid(),
+                    self.owner_uid
+                ),
+            ));
+        }
+        if meta.mode() & 0o7077 != 0 {
+            return Err(refused(
+                &shown,
+                format!(
+                    "its mode is {:04o}: group and others must have no access",
+                    meta.mode() & 0o7777
+                ),
+            ));
+        }
+        if meta.nlink() != 1 {
+            let reason = format!("it has {} links, not 1", meta.nlink());
+            return Err(refused(&shown, reason));
+        }
+        if meta.mode() & 0o777 != LOCK_MODE {
+            if let Err(source) = lock.set_permissions(Permissions::from_mode(LOCK_MODE)) {
+                return Err(failed(&shown, "setting the lock file's mode", source));
+            }
+        }
+        Ok(lock)
+    }
+
+    /// Takes `flock(LOCK_EX | LOCK_NB)` on `lock`, again after a short pause
+    /// when the lock is held or a signal cuts the try, for at most the bound
+    /// of this writer: past it the write is skipped, so a holder that never
+    /// lets go cannot freeze the caller.
+    fn wait_for_lock(&self, lock: &File) -> Result<(), DropletError> {
+        let shown = self.dir.join(LOCK_FILE).display().to_string();
+        let started = Instant::now();
+        loop {
+            match lock.try_lock() {
+                Ok(()) => return Ok(()),
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(e)) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(TryLockError::Error(source)) => {
+                    return Err(failed(&shown, "locking the lock file", source));
+                }
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= self.lock_wait {
+                return Err(refused(
+                    &shown,
+                    "the lock is held by another process: the write is skipped",
+                ));
+            }
+            std::thread::sleep(LOCK_RETRY.min(self.lock_wait - elapsed));
+        }
     }
 
     /// [`Self::lock_folder`] for a write, which makes the folder when it is
@@ -379,20 +506,20 @@ impl OperationWriter {
 
     /// Puts `bytes` in place as the file `file_name` of the folder (see the
     /// module): a new name in the folder, opened with `create_new` and no link
-    /// followed, mode `0644` whatever the umask, synced, renamed over the old
-    /// one, the folder synced. This is the one place that replaces a file of
-    /// the folder, and it asks for the folder's guard, so that nothing replaces
+    /// followed, mode `0644` whatever the umask, synced, moved over the old
+    /// one, the folder synced. Every step goes through the folder's descriptor
+    /// held by the guard. This is the one place that replaces a file of the
+    /// folder, and it asks for the folder's guard, so that nothing replaces
     /// one without the lock.
     fn store(&self, guard: &FolderLock, file_name: &str, bytes: &[u8]) -> Result<(), DropletError> {
-        let target = self.dir.join(file_name);
-        let shown = target.display().to_string();
+        let shown = self.dir.join(file_name).display().to_string();
         let temp_name = random_name(TEMP_PREFIX)
             .map_err(|source| failed(&shown, "naming the temporary file", source))?;
-        let temp = self.dir.join(temp_name);
+        let temp = at(&guard.dir, &temp_name);
         let renamed = write_new(&temp, bytes)
             .map_err(|source| failed(&shown, "writing the temporary file", source))
             .and_then(|()| {
-                fs::rename(&temp, &target)
+                fs::rename(&temp, at(&guard.dir, file_name))
                     .map_err(|source| failed(&shown, "renaming the file", source))
             });
         if let Err(error) = renamed {
@@ -428,7 +555,10 @@ impl OperationWriter {
     pub fn write_unless_live(&self, file: &OperationFile) -> Result<bool, DropletError> {
         let bytes = self.encode(file)?;
         let guard = self.lock_for_write()?;
-        let current = self.read_file().ok().flatten();
+        let current = self
+            .read_file(&at(&guard.dir, OPERATION_FILE))
+            .ok()
+            .flatten();
         if current.is_some_and(|current| runs_live(&current)) {
             return Ok(false);
         }
@@ -468,17 +598,19 @@ impl OperationWriter {
         if !self.check_dir(false)? {
             return Ok(None);
         }
-        self.read_file()
+        self.read_file(&self.path())
     }
 
-    /// The file of [`Self::read`], from a folder that was just checked.
-    fn read_file(&self) -> Result<Option<OperationFile>, DropletError> {
+    /// The file of [`Self::read`], from a folder that was just checked, read
+    /// at `from`: its path, or its name under the descriptor of the folder
+    /// when the lock is held.
+    fn read_file(&self, from: &Path) -> Result<Option<OperationFile>, DropletError> {
         let shown = self.path().display().to_string();
         // Never blocks on a pipe someone put there.
         let opened = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(self.path());
+            .open(from);
         let file = match opened {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -519,7 +651,7 @@ impl OperationWriter {
         let Some(guard) = self.lock_folder(false)? else {
             return Ok(false);
         };
-        match self.read_file()? {
+        match self.read_file(&at(&guard.dir, OPERATION_FILE))? {
             Some(mut file) if file.state == RunState::Running && !pid_alive(file.pid) => {
                 file.finish(Verdict::Interrupted);
                 self.store(&guard, OPERATION_FILE, &self.encode(&file)?)?;
@@ -531,26 +663,19 @@ impl OperationWriter {
 }
 
 /// The exclusive lock of the operation folder, held while this value lives
-/// and released when it drops. Made by [`OperationWriter::lock_folder`] only.
+/// and released when it drops: the lock is on the lock file, which only the
+/// owner can open. It also carries the descriptor of the folder, through which
+/// every file operation of a write goes. Made by
+/// [`OperationWriter::lock_folder`] only.
 #[derive(Debug)]
 struct FolderLock {
     dir: File,
+    lock: File,
 }
 
 impl Drop for FolderLock {
     fn drop(&mut self) {
-        let _ = self.dir.unlock();
-    }
-}
-
-/// `flock(LOCK_EX)` on `dir`, which waits for the holder and starts again
-/// when a signal cuts the wait.
-fn lock_exclusive(dir: &File) -> io::Result<()> {
-    loop {
-        match dir.lock() {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            other => return other,
-        }
+        let _ = self.lock.unlock();
     }
 }
 
@@ -577,14 +702,15 @@ fn runs_live(file: &OperationFile) -> bool {
     file.state == RunState::Running && pid_alive(file.pid)
 }
 
-/// Writes `bytes` to a new file `path`: `create_new`, no link followed,
-/// mode `0644` set on the descriptor so the umask does not matter, synced.
+/// Writes `bytes` to a new file `path`: `create_new`, no link followed, not
+/// inherited by a child, mode `0644` set on the descriptor so the umask does
+/// not matter, synced.
 fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(FILE_MODE)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)?;
     file.set_permissions(Permissions::from_mode(FILE_MODE))?;
     file.write_all(bytes)?;
@@ -730,7 +856,7 @@ mod tests {
     use crate::core::types::DropletName;
     use crate::engine::atomic_write::is_random_name;
     use crate::test_dirs::scratch;
-    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::symlink;
     use tempfile::TempDir;
 
     fn bench() -> (TempDir, u32) {
@@ -784,6 +910,25 @@ mod tests {
         file.pid = std::process::id();
         file.finish(Verdict::Busy);
         file
+    }
+
+    /// The four ways of writing, by name.
+    const WAYS: [&str; 4] = [
+        "write",
+        "write_unless_live",
+        "write_compat",
+        "close_if_running",
+    ];
+
+    /// One try at the way `name` of writing, with a closed file (a report of
+    /// one droplet for the hook): `Ok` when it wrote or had nothing to do.
+    fn way(writer: &OperationWriter, name: &str) -> Result<(), DropletError> {
+        match name {
+            "write" => writer.write(&refusal()),
+            "write_unless_live" => writer.write_unless_live(&refusal()).map(|_| ()),
+            "write_compat" => writer.write_compat(&compat_sample(1)),
+            _ => writer.close_if_running().map(|_| ()),
+        }
     }
 
     fn names_in(dir: &Path) -> Vec<String> {
@@ -956,7 +1101,7 @@ mod tests {
     }
 
     // The folder is made `0755` when missing, the file is `0644` and readable
-    // back, and no temporary file is left in the folder.
+    // back, and no temporary file is left in the folder: only the lock file.
     #[test]
     fn test_write_makes_the_folder_and_a_0644_file() {
         let (dir, uid) = bench();
@@ -972,7 +1117,7 @@ mod tests {
         let meta = fs::metadata(writer.path()).unwrap();
         assert_eq!(meta.mode() & 0o7777, 0o644);
         assert_eq!(meta.uid(), uid);
-        assert_eq!(names_in(&folder), ["operation.json"]);
+        assert_eq!(names_in(&folder), [".lock", "operation.json"]);
         let text = fs::read_to_string(writer.path()).unwrap();
         assert!(text.ends_with('\n') && text.len() <= WRITE_MAX_BYTES);
         assert_eq!(writer.read().unwrap(), Some(sample()));
@@ -991,7 +1136,7 @@ mod tests {
         assert_eq!(writer.read().unwrap(), Some(next));
         assert_eq!(
             names_in(&dir.path().join("hyprnux-droplet")),
-            ["operation.json"]
+            [".lock", "operation.json"]
         );
     }
 
@@ -1085,7 +1230,10 @@ mod tests {
         let meta = fs::metadata(&path).unwrap();
         assert_eq!(meta.mode() & 0o7777, 0o644);
         assert_eq!(meta.uid(), uid);
-        assert_eq!(names_in(&folder), ["compat.json", "operation.json"]);
+        assert_eq!(
+            names_in(&folder),
+            [".lock", "compat.json", "operation.json"]
+        );
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.ends_with('\n') && text.len() <= WRITE_MAX_BYTES);
         assert_eq!(serde_json::from_str::<CompatReport>(&text).unwrap(), report);
@@ -1095,7 +1243,10 @@ mod tests {
         writer.write_compat(&next).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert_eq!(serde_json::from_str::<CompatReport>(&text).unwrap(), next);
-        assert_eq!(names_in(&folder), ["compat.json", "operation.json"]);
+        assert_eq!(
+            names_in(&folder),
+            [".lock", "compat.json", "operation.json"]
+        );
     }
 
     // A folder that is not clean gets no report either: a link, another
@@ -1261,7 +1412,7 @@ mod tests {
         assert_eq!(writer.read().unwrap(), Some(live));
         assert_eq!(
             names_in(&dir.path().join("hyprnux-droplet")),
-            ["operation.json"]
+            [".lock", "operation.json"]
         );
     }
 
@@ -1291,7 +1442,7 @@ mod tests {
         assert_eq!(writer.read().unwrap(), Some(ended));
         assert_eq!(
             names_in(&dir.path().join("hyprnux-droplet")),
-            ["operation.json"]
+            [".lock", "operation.json"]
         );
     }
 
@@ -1330,24 +1481,20 @@ mod tests {
         assert!(!pid_alive(u32::MAX));
     }
 
-    // The folder lock is exclusive: while a guard is held, another
-    // descriptor of the folder cannot lock it; once it drops, it can.
+    // The lock is exclusive: while a guard is held, another descriptor of the
+    // lock file cannot lock it; once it drops, it can. The lock file is the
+    // only name made in the folder.
     #[test]
     fn test_folder_lock_is_exclusive() {
         let (dir, uid) = bench();
         let writer = writer_in(&dir, uid);
         let folder = dir.path().join("hyprnux-droplet");
         let guard = writer.lock_folder(true).unwrap().unwrap();
-        let other = File::open(&folder).unwrap();
-        let busy = unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        let busy_error = io::Error::last_os_error().raw_os_error();
-        assert_eq!(busy, -1);
-        assert_eq!(busy_error, Some(libc::EWOULDBLOCK));
+        let other = File::open(folder.join(LOCK_FILE)).unwrap();
+        assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)));
         drop(guard);
-        let free = unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        assert_eq!(free, 0);
-        // No lock file is made: the descriptor of the folder holds it.
-        assert!(names_in(&folder).is_empty());
+        assert!(other.try_lock().is_ok());
+        assert_eq!(names_in(&folder), [".lock"]);
         // A missing folder is made for a write, and only then.
         let absent = OperationWriter::new(dir.path().join("absent"), uid);
         assert!(absent.lock_folder(false).unwrap().is_none());
@@ -1355,36 +1502,192 @@ mod tests {
         assert!(absent.lock_folder(true).unwrap().is_some());
     }
 
-    // The folder is never left locked by a write: after each way of writing,
-    // another descriptor takes the lock at once.
+    // The lock file is a regular file of the owner, mode `0600` with one
+    // link, and a write works with it; a lock file left with another mode
+    // for its owner alone is set back to `0600`.
+    #[test]
+    fn test_lock_file_is_0600_owned_and_regular() {
+        let (dir, uid) = bench();
+        let writer = writer_in(&dir, uid);
+        let folder = dir.path().join("hyprnux-droplet");
+        let lock = folder.join(LOCK_FILE);
+        assert_eq!(LOCK_FILE, ".lock");
+        writer.write(&sample()).unwrap();
+        let meta = fs::symlink_metadata(&lock).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.mode() & 0o7777, 0o600);
+        assert_eq!(meta.uid(), uid);
+        assert_eq!(meta.nlink(), 1);
+        assert_eq!(writer.read().unwrap(), Some(sample()));
+        fs::set_permissions(&lock, Permissions::from_mode(0o700)).unwrap();
+        writer.write(&refusal()).unwrap();
+        assert_eq!(fs::metadata(&lock).unwrap().mode() & 0o7777, 0o600);
+        assert_eq!(writer.read().unwrap(), Some(refusal()));
+    }
+
+    // A descriptor of the folder locked by an outsider blocks nothing: the
+    // lock is on the lock file, so every way of writing goes on at once.
+    #[test]
+    fn test_a_lock_on_the_folder_does_not_block_a_write() {
+        let (dir, uid) = bench();
+        let writer = writer_in(&dir, uid);
+        let folder = dir.path().join("hyprnux-droplet");
+        writer.write(&running_for(dead_pid())).unwrap();
+        let outsider = File::open(&folder).unwrap();
+        outsider.lock().unwrap();
+        let started = Instant::now();
+        writer.write(&refusal()).unwrap();
+        assert!(writer.write_unless_live(&refusal()).unwrap());
+        writer.write_compat(&compat_sample(1)).unwrap();
+        writer.write(&running_for(dead_pid())).unwrap();
+        assert!(writer.close_if_running().unwrap());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            writer.read().unwrap().unwrap().result,
+            Some(Verdict::Interrupted)
+        );
+    }
+
+    // A lock file that is a link (dangling or not), that has a permission
+    // bit for group or others, or that has another link is refused with its
+    // reason, and nothing is written, by each way of writing.
+    #[test]
+    fn test_a_bad_lock_file_refuses_the_write() {
+        let (dir, uid) = bench();
+        let writer = writer_in(&dir, uid);
+        let folder = dir.path().join("hyprnux-droplet");
+        let lock = folder.join(LOCK_FILE);
+        let elsewhere = dir.path().join("elsewhere");
+        writer.write(&sample()).unwrap();
+        let before = fs::read(writer.path()).unwrap();
+        let expect = |why: &str| {
+            for name in WAYS {
+                match way(&writer, name) {
+                    Err(DropletError::WriteRefused { reason, .. }) => {
+                        assert!(reason.contains(why), "{name}, {why}: {reason}")
+                    }
+                    other => panic!("{name}: expected a refusal ({why}), got {other:?}"),
+                }
+            }
+            assert_eq!(fs::read(writer.path()).unwrap(), before);
+            let mut names = names_in(&folder);
+            names.retain(|name| name != LOCK_FILE);
+            assert_eq!(names, ["operation.json"], "{why}");
+        };
+
+        for mode in [0o640, 0o604, 0o644, 0o660, 0o666, 0o4600] {
+            fs::set_permissions(&lock, Permissions::from_mode(mode)).unwrap();
+            expect("group and others must have no access");
+        }
+        fs::remove_file(&lock).unwrap();
+
+        symlink(&elsewhere, &lock).unwrap();
+        expect("it is a link");
+        fs::write(&elsewhere, b"").unwrap();
+        fs::set_permissions(&elsewhere, Permissions::from_mode(0o600)).unwrap();
+        expect("it is a link");
+        fs::remove_file(&lock).unwrap();
+
+        fs::hard_link(&elsewhere, &lock).unwrap();
+        expect("2 links, not 1");
+        fs::remove_file(&lock).unwrap();
+
+        fs::create_dir(&lock).unwrap();
+        let folder_refused = writer.write(&refusal());
+        assert!(folder_refused.is_err());
+        assert_eq!(fs::read(writer.path()).unwrap(), before);
+        fs::remove_dir(&lock).unwrap();
+
+        writer.write(&refusal()).unwrap();
+    }
+
+    // While another descriptor holds the lock file's lock, a write fails
+    // with a plain error once its bound has passed, in well under a second
+    // for a bound of 100 ms, and writes nothing, by each way of writing.
+    #[test]
+    fn test_a_held_lock_file_skips_the_write_after_the_bound() {
+        let (dir, uid) = bench();
+        let bound = Duration::from_millis(100);
+        let writer = writer_in(&dir, uid).with_lock_wait(bound);
+        let folder = dir.path().join("hyprnux-droplet");
+        writer.write(&running_for(dead_pid())).unwrap();
+        let before = fs::read(writer.path()).unwrap();
+        let holder = File::open(folder.join(LOCK_FILE)).unwrap();
+        holder.lock().unwrap();
+
+        for name in WAYS {
+            let started = Instant::now();
+            let result = way(&writer, name);
+            let waited = started.elapsed();
+            match result {
+                Err(DropletError::WriteRefused { path, reason }) => {
+                    assert!(path.ends_with(LOCK_FILE), "{name}: {path}");
+                    assert!(reason.contains("the write is skipped"), "{name}: {reason}");
+                }
+                other => panic!("{name}: expected a refusal, got {other:?}"),
+            }
+            assert!(waited >= bound, "{name}: {waited:?}");
+            assert!(waited < Duration::from_secs(1), "{name}: {waited:?}");
+        }
+        assert_eq!(fs::read(writer.path()).unwrap(), before);
+        assert_eq!(names_in(&folder), [".lock", "operation.json"]);
+
+        drop(holder);
+        assert!(writer.close_if_running().unwrap());
+        assert_eq!(
+            writer.read().unwrap().unwrap().result,
+            Some(Verdict::Interrupted)
+        );
+    }
+
+    // The default bound is two seconds, tried again every 20 ms.
+    #[test]
+    fn test_the_default_bound_is_two_seconds() {
+        assert_eq!(LOCK_WAIT, Duration::from_secs(2));
+        assert_eq!(LOCK_RETRY, Duration::from_millis(20));
+        let writer = OperationWriter::system();
+        assert_eq!(writer.lock_wait, LOCK_WAIT);
+    }
+
+    // The lock file is never left locked by a write: after each way of
+    // writing, and after one that was skipped, another descriptor takes the
+    // lock at once.
     #[test]
     fn test_writes_release_the_folder_lock() {
         let (dir, uid) = bench();
         let writer = writer_in(&dir, uid);
-        let folder = dir.path().join("hyprnux-droplet");
-        let free = |folder: &Path| {
-            let other = File::open(folder).unwrap();
-            unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
-        };
+        let lock = dir.path().join("hyprnux-droplet").join(LOCK_FILE);
+        let free = |lock: &Path| File::open(lock).unwrap().try_lock().is_ok();
         writer.write(&running_for(dead_pid())).unwrap();
-        assert!(free(&folder));
+        assert!(free(&lock));
         assert!(writer.write_unless_live(&refusal()).unwrap());
-        assert!(free(&folder));
+        assert!(free(&lock));
         writer.write(&running_for(dead_pid())).unwrap();
         assert!(writer.close_if_running().unwrap());
-        assert!(free(&folder));
+        assert!(free(&lock));
         assert!(!writer.close_if_running().unwrap());
-        assert!(free(&folder));
+        assert!(free(&lock));
+        writer.write_compat(&compat_sample(1)).unwrap();
+        assert!(free(&lock));
+        let slow = writer.clone().with_lock_wait(Duration::ZERO);
+        let holder = File::open(&lock).unwrap();
+        holder.lock().unwrap();
+        assert!(slow.write(&refusal()).is_err());
+        drop(holder);
+        assert!(free(&lock));
     }
 
-    // No write skips the lock: the one call that replaces a file is in the
-    // function that asks for the folder's guard, and the four ways of writing
-    // each take the lock before they call it.
+    // No write skips the lock, and the file is replaced in one place only:
+    // the one call that moves a file is in the function that asks for the
+    // folder's guard, no other call moves a file or writes one in a single
+    // call, and the four ways of writing each take the lock before they store.
     #[test]
     fn test_the_file_is_replaced_only_under_the_folder_lock() {
         let source = include_str!("operation.rs");
         let code = source.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
         assert_eq!(code.matches("fs::rename(").count(), 1);
+        assert_eq!(code.matches("rename(").count(), 1);
+        assert_eq!(code.matches("fs::write(").count(), 0);
         let at = code.find("fs::rename(").unwrap();
         let start = code[..at].rfind("\n    fn ").unwrap();
         let signature = &code[start..start + code[start..].find('{').unwrap()];

@@ -372,8 +372,13 @@ The file is written like this, so that a reader never sees half of it:
 - the file is written to a new name in that folder, synced, then renamed over
   `operation.json`, and the folder is synced. Mode 0644, at most 4 KiB.
 - every write, and every check that decides one, is made under an exclusive
-  lock of the folder (`flock` on its descriptor, held for the milliseconds a
-  write takes), so two processes never replace the file at the same time;
+  lock of a lock file `.lock` of the folder, held for the milliseconds a
+  write takes, so two processes never replace the file at the same time. The
+  lock file is one only root can open (mode 0600, one link, never a link
+  itself); the folder is never locked, since every account can open it. The
+  wait for the lock is at most 2 seconds: past it the write is skipped and
+  `op` says so on its standard error, so a holder that never lets go cannot
+  stop an operation. Readers never open `.lock` and ignore it;
 - `op` checks the name, then takes the run lock, and only then writes the file
   (`state: running`, `step: queued`). It is rewritten at each change: the run
   is planned, a droplet ends, the operation ends. The final write happens
@@ -387,7 +392,8 @@ The file is written like this, so that a reader never sees half of it:
   whose process is gone, a closed file and a missing file are replaced.
 
 A reader accepts a regular file only, owned by root, of at most 64 KiB, and
-reads it without following links. Settings reads nothing else of the engine:
+reads it without following links. Settings reads nothing else of the engine
+than the operation file, the inventory and the compatibility file (section 5):
 `last_run` and `droplets[].state` in the inventory give the long-term picture,
 the file gives the operation in progress. Texts of the engine's own messages
 never go in the file; they go to the journal of the unit.
@@ -464,9 +470,11 @@ command writes the file, even when no droplet has a problem, so that a page
 that watches the folder hears that a problem went away. It never fails the
 transaction and always exits 0, and it takes no run lock: it only reads the
 state, the droplet sources and the kernels. It writes the file under the same
-exclusive folder lock as the operation file, with the same checks of the
-folder and the same way of replacing the file (a new name, synced, renamed
-over the old one). Owner root, mode 0644, at most 4 KiB: a report that would be
+exclusive lock as the operation file (the lock file `.lock` of the folder,
+waited for at most 2 seconds; past it the write is skipped and said on its
+standard error, and the hook goes on), with the same checks of the folder and
+the same way of replacing the file (a new name, synced, renamed over the old
+one). Owner root, mode 0644, at most 4 KiB: a report that would be
 larger keeps its first droplets.
 
 The file is a single JSON object, the keys always in this order:
