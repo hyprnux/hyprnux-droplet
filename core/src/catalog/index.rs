@@ -14,7 +14,7 @@
 
 use hyprnux_settings_attest::ids::DAY_SECONDS;
 use hyprnux_settings_attest::{parse_canonical, CanonicalError, Digest, Timestamp};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
@@ -89,7 +89,7 @@ fn rule(why: impl Into<String>) -> IndexError {
 }
 
 /// Why a version was withdrawn: the closed list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WithdrawalReason {
     Malicious,

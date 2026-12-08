@@ -98,14 +98,18 @@ pub enum Commands {
     },
 }
 
-/// `catalog`: the publisher's side. Both verbs only read what they are given
-/// and write into the folder named, never the machine: no root.
+/// `catalog`: `build` and `check` are the publisher's side: they only read
+/// what they are given and write into the folder named, never the machine, so
+/// they need no root. `admit` is the machine's: it fills the store of the
+/// catalogue, as root.
 #[derive(Subcommand)]
 pub enum CatalogCommands {
     #[command(about = "Write the unsigned index and the objects of a new series")]
     Build(catalog::BuildArgs),
     #[command(about = "Check a publication folder the way a machine will")]
     Check(catalog::CheckArgs),
+    #[command(about = "Take what the fetch left into the store of the catalogue (root)")]
+    Admit,
 }
 
 /// `op`: one change for the Settings app. The one that holds the run lock
@@ -168,7 +172,8 @@ pub enum LocalCommands {
 
 /// `install --dry-run` only reads: it needs no root. Every other mutation
 /// command does, dry run or not. `inventory` only reads too: Settings runs it
-/// as the user. `op` and `resume` change the machine and need root. The match
+/// as the user. `op` and `resume` change the machine and need root. So does
+/// `catalog admit`, the one verb of `catalog` that writes the machine. The match
 /// names every command, with no catch-all, so that a command added later
 /// cannot slip through without a root check: it does not compile until it is
 /// placed here.
@@ -180,8 +185,8 @@ pub fn requires_root(command: &Commands, dry_run: bool) -> bool {
         | Commands::Plan { .. }
         | Commands::Validate { .. }
         | Commands::Inventory { .. }
-        | Commands::CheckCompat { .. }
-        | Commands::Catalog { .. } => false,
+        | Commands::CheckCompat { .. } => false,
+        Commands::Catalog { action } => matches!(action, CatalogCommands::Admit),
         Commands::Repo { .. }
         | Commands::Enable { .. }
         | Commands::Disable { .. }
@@ -212,6 +217,22 @@ impl std::fmt::Display for KernelSeriesNotCovered {
 
 impl std::error::Error for KernelSeriesNotCovered {}
 
+/// Exit code of `catalog admit` when another admission holds the lock of the
+/// store: nothing was changed, and the unit may try again later.
+pub const EXIT_CATALOG_BUSY: i32 = 21;
+
+/// The failure that exits with [`EXIT_CATALOG_BUSY`].
+#[derive(Debug)]
+pub struct CatalogBusy;
+
+impl std::fmt::Display for CatalogBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("busy: another catalogue admission is running")
+    }
+}
+
+impl std::error::Error for CatalogBusy {}
+
 /// The failure of a run that stopped on a signal noted while pacman ran. The
 /// exit code stays 1; `op` reads the type to write the result `interrupted`.
 #[derive(Debug)]
@@ -227,6 +248,9 @@ impl std::error::Error for RunInterrupted {}
 
 /// The exit code a failure asks for, when it is not the default 1.
 pub fn special_exit_code(error: &anyhow::Error) -> Option<i32> {
+    if error.downcast_ref::<CatalogBusy>().is_some() {
+        return Some(EXIT_CATALOG_BUSY);
+    }
     error
         .downcast_ref::<KernelSeriesNotCovered>()
         .map(|_| EXIT_KERNEL_SERIES_NOT_COVERED)
@@ -284,7 +308,7 @@ pub fn execute(command: Commands, dry_run: bool, json: bool) -> anyhow::Result<(
         Commands::Op { action } => op::cmd_op(action),
         Commands::Resume => op::cmd_resume(),
         Commands::Catalog { .. } if dry_run => {
-            anyhow::bail!("catalog writes only the folder it is given: it takes no --dry-run")
+            anyhow::bail!("catalog takes no --dry-run")
         }
         Commands::Catalog { action } => catalog::cmd_catalog(action),
     }
@@ -359,6 +383,45 @@ mod tests {
             Commands::Resume => 14,
             Commands::Catalog { .. } => 15,
         }
+    }
+
+    // Of the `catalog` verbs, only `admit` writes the machine: it needs root,
+    // dry run or not, and the two publishing verbs still need none.
+    #[test]
+    fn test_catalog_admit_needs_root_and_the_publishing_verbs_do_not() {
+        let admit = Commands::Catalog {
+            action: CatalogCommands::Admit,
+        };
+        assert!(requires_root(&admit, false));
+        assert!(requires_root(&admit, true));
+        let parsed = parse(&["catalog", "admit"]);
+        assert!(matches!(
+            parsed,
+            Ok(Commands::Catalog {
+                action: CatalogCommands::Admit
+            })
+        ));
+        let check = parse(&["catalog", "check", "--dir", "/d"]).ok().unwrap();
+        assert!(!requires_root(&check, false));
+        // The verb takes no argument and is not in the help.
+        assert!(parse(&["catalog", "admit", "--dir", "/d"]).is_err());
+        assert!(parse(&["catalog", "admit", "extra"]).is_err());
+    }
+
+    // A second admission exits with its own code, and only that failure does.
+    #[test]
+    fn test_a_busy_admission_has_its_own_exit_code() {
+        assert_eq!(EXIT_CATALOG_BUSY, 21);
+        assert_ne!(EXIT_CATALOG_BUSY, EXIT_KERNEL_SERIES_NOT_COVERED);
+        let busy = anyhow::Error::new(CatalogBusy);
+        assert_eq!(special_exit_code(&busy), Some(EXIT_CATALOG_BUSY));
+        let other = anyhow::anyhow!("the store could not be read");
+        assert_eq!(special_exit_code(&other), None);
+        let not_covered = anyhow::Error::new(KernelSeriesNotCovered("x".to_string()));
+        assert_eq!(
+            special_exit_code(&not_covered),
+            Some(EXIT_KERNEL_SERIES_NOT_COVERED)
+        );
     }
 
     // Every command answers the root question, each as its own rule says:

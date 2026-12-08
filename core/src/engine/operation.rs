@@ -37,7 +37,9 @@
 //!
 //! The compatibility report `compat.json` lives in the same folder and goes
 //! through the same checked path and the same lock: the pacman hook writes
-//! it, which wakes the readers that watch the folder.
+//! it, which wakes the readers that watch the folder. So does the copy of the
+//! catalogue status, `catalog.json`, which the admission writes after each
+//! pass.
 //!
 //! The inhibitor keeps the machine from shutting down during the run. `op`
 //! holds it itself, as a child process connected by a pipe: when `op` ends
@@ -54,6 +56,7 @@ use std::time::{Duration, Instant};
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::catalog::store::CatalogStatus;
 use crate::core::compat::CompatReport;
 use crate::engine::atomic_write::{at, random_name};
 use crate::error::DropletError;
@@ -67,6 +70,9 @@ pub const OPERATION_FILE: &str = "operation.json";
 /// The compatibility report, in [`OPERATION_DIR`]: written by the same
 /// writer, so a change of it wakes the readers that watch the folder.
 pub const COMPAT_FILE: &str = "compat.json";
+/// The copy of the catalogue status, in [`OPERATION_DIR`]: written by the
+/// same writer, so a change of it wakes the readers that watch the folder.
+pub const CATALOG_FILE: &str = "catalog.json";
 /// The largest file written.
 pub const WRITE_MAX_BYTES: usize = 4 * 1024;
 /// The most a reader takes of the file.
@@ -591,6 +597,24 @@ impl OperationWriter {
         self.store(&guard, COMPAT_FILE, &bytes)
     }
 
+    /// Writes `status`, the outcome of the last admission of the catalogue, as
+    /// `catalog.json` through the same checked path and the same lock as
+    /// [`Self::write`]. The status is a few closed words and numbers, far
+    /// under 4 KiB; one that is not is refused whole.
+    pub fn write_catalog_status(&self, status: &CatalogStatus) -> Result<(), DropletError> {
+        let mut bytes = serde_json::to_vec(status)?;
+        bytes.push(b'\n');
+        if bytes.len() > WRITE_MAX_BYTES {
+            let shown = self.dir.join(CATALOG_FILE).display().to_string();
+            return Err(refused(
+                &shown,
+                format!("the file would be {} bytes, over 4 KiB", bytes.len()),
+            ));
+        }
+        let guard = self.lock_for_write()?;
+        self.store(&guard, CATALOG_FILE, &bytes)
+    }
+
     /// The operation file, if there is one: from a clean folder, a regular
     /// file of the right owner that no link led to, at most 64 KiB. `None`
     /// when there is no folder or no file.
@@ -852,6 +876,7 @@ impl Drop for Inhibitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::store::Outcome;
     use crate::core::compat::{CompatCode, CompatEntry};
     use crate::core::types::DropletName;
     use crate::engine::atomic_write::is_random_name;
@@ -912,13 +937,26 @@ mod tests {
         file
     }
 
-    /// The four ways of writing, by name.
-    const WAYS: [&str; 4] = [
+    /// The five ways of writing, by name.
+    const WAYS: [&str; 5] = [
         "write",
         "write_unless_live",
         "write_compat",
+        "write_catalog_status",
         "close_if_running",
     ];
+
+    /// The status of an admission that took in the series 1790000100.
+    fn catalog_sample() -> CatalogStatus {
+        CatalogStatus {
+            schema: 1,
+            last_check: "2026-12-07T11:00:00Z".to_string(),
+            outcome: Outcome::Admitted,
+            reason: None,
+            anchor: Some("hyprnux".to_string()),
+            serial: Some(1_790_000_100),
+        }
+    }
 
     /// One try at the way `name` of writing, with a closed file (a report of
     /// one droplet for the hook): `Ok` when it wrote or had nothing to do.
@@ -927,6 +965,7 @@ mod tests {
             "write" => writer.write(&refusal()),
             "write_unless_live" => writer.write_unless_live(&refusal()).map(|_| ()),
             "write_compat" => writer.write_compat(&compat_sample(1)),
+            "write_catalog_status" => writer.write_catalog_status(&catalog_sample()),
             _ => writer.close_if_running().map(|_| ()),
         }
     }
@@ -1247,6 +1286,43 @@ mod tests {
             names_in(&folder),
             [".lock", "compat.json", "operation.json"]
         );
+    }
+
+    // The status of the catalogue is written like the report: `0644`, one
+    // line, the closed words of the contract, no temporary file left, and
+    // the other files of the folder untouched.
+    #[test]
+    fn test_write_catalog_status_makes_a_0644_file_with_closed_words() {
+        let (dir, uid) = bench();
+        let writer = writer_in(&dir, uid);
+        let folder = dir.path().join("hyprnux-droplet");
+        writer.write(&sample()).unwrap();
+        writer.write_compat(&compat_sample(1)).unwrap();
+        writer.write_catalog_status(&catalog_sample()).unwrap();
+        let path = folder.join(CATALOG_FILE);
+        assert_eq!(CATALOG_FILE, "catalog.json");
+        let meta = fs::metadata(&path).unwrap();
+        assert_eq!(meta.mode() & 0o7777, 0o644);
+        assert_eq!(meta.uid(), uid);
+        assert_eq!(
+            names_in(&folder),
+            [".lock", "catalog.json", "compat.json", "operation.json"]
+        );
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text,
+            concat!(
+                r#"{"schema":1,"last_check":"2026-12-07T11:00:00Z","outcome":"admitted","#,
+                r#""anchor":"hyprnux","serial":1790000100}"#,
+                "\n"
+            )
+        );
+        let mut next = catalog_sample();
+        next.outcome = Outcome::StoreFull;
+        writer.write_catalog_status(&next).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(serde_json::from_str::<CatalogStatus>(&text).unwrap(), next);
+        assert_eq!(writer.read().unwrap(), Some(sample()));
     }
 
     // A folder that is not clean gets no report either: a link, another
@@ -1692,12 +1768,13 @@ mod tests {
         let start = code[..at].rfind("\n    fn ").unwrap();
         let signature = &code[start..start + code[start..].find('{').unwrap()];
         assert!(signature.contains("&FolderLock"), "{signature}");
-        assert_eq!(code.matches(".store(").count(), 4);
+        assert_eq!(code.matches(".store(").count(), 5);
         assert_eq!(code.matches("lock_folder(").count(), 3);
         for name in [
             "write",
             "write_unless_live",
             "write_compat",
+            "write_catalog_status",
             "close_if_running",
         ] {
             let start = code.find(&format!("pub fn {name}(")).unwrap();

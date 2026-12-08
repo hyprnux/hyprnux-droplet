@@ -1,30 +1,38 @@
-//! `catalog`: the publisher's side of the droplet catalogue. Hidden from the
-//! help, because only the publishing tool calls it; it needs no root and
-//! asks nothing.
+//! `catalog`: the droplet catalogue, publisher's side and machine's side.
+//! Hidden from the help, because only the publishing tool and the units of
+//! the machine call it; nothing here asks anything.
 //!
 //! - `catalog build` writes the unsigned index and the objects of a new
 //!   series into an empty folder laid out like the catalogue branch, from a
 //!   droplets folder and, when there is one, the previous publication;
 //! - `catalog check` reads a publication folder the way a machine will:
-//!   signature, then every digest.
+//!   signature, then every digest;
+//! - `catalog admit` (root) takes what the unprivileged fetch left behind
+//!   into the store: it checks everything again, writes the series and the
+//!   status, and prints the outcome as one word. A second run while one is
+//!   going exits with code 21 and changes nothing.
 //!
 //! A refusal is one line on the error stream and exit code 1, naming what
 //! was refused; nothing is half written. The work is in the core library:
 //! this file reads the flags, the clock, and prints the result. The only
-//! program `check` can start is the toolkit's `gpgv`.
+//! program `check` and `admit` can start is the toolkit's `gpgv`.
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::anyhow;
 use clap::Args;
+use hyprnux_droplet_core::catalog::admit::{self, AdmitError, AdmitReport, AdmitRequest, FetchDir};
 use hyprnux_droplet_core::catalog::build::{
     self, BuildRequest, Promotion, UnixTime, WITHDRAWN_FILE_NAME,
 };
 use hyprnux_droplet_core::catalog::check::{self, AnchorSource, CheckRequest, SystemGpgv};
+use hyprnux_droplet_core::catalog::store::{Outcome, Store};
 use hyprnux_droplet_core::core::discovery::Trust;
+use hyprnux_droplet_core::core::edition::Edition;
+use hyprnux_droplet_core::engine::operation::OperationWriter;
 
-use super::CatalogCommands;
+use super::{CatalogBusy, CatalogCommands};
 
 /// `catalog build`.
 #[derive(Args)]
@@ -72,6 +80,7 @@ pub fn cmd_catalog(action: CatalogCommands) -> anyhow::Result<()> {
     match action {
         CatalogCommands::Build(args) => cmd_build(&args),
         CatalogCommands::Check(args) => cmd_check(&args),
+        CatalogCommands::Admit => cmd_admit(),
     }
 }
 
@@ -140,6 +149,59 @@ fn cmd_check(args: &CheckArgs) -> anyhow::Result<()> {
         report.serial, report.signer, report.versions, report.objects
     );
     Ok(())
+}
+
+/// `catalog admit`: one admission of what the fetch left, as root. The
+/// anchors are read now, the edition from the machine, and the copy of the
+/// status goes to the folder Settings watches.
+fn cmd_admit() -> anyhow::Result<()> {
+    let store = Store::system();
+    let fetch = FetchDir::system();
+    let anchors = check::load_anchors(&AnchorSource::System);
+    let edition = Edition::for_real_install()?;
+    let writer = OperationWriter::system();
+    let report = admit::admit(&AdmitRequest {
+        store: &store,
+        fetch: &fetch,
+        runner: &SystemGpgv,
+        anchors: &anchors,
+        edition,
+        now: now()?,
+        pinned: &[],
+        status_copy: Some(&writer),
+        // Only the verb that chooses a developer's catalogue as the source
+        // will say true; a plain admission never takes such an index.
+        accept_local: false,
+    });
+    let report = match report {
+        Ok(report) => report,
+        Err(AdmitError::Busy) => return Err(anyhow::Error::new(CatalogBusy)),
+        Err(other) => return Err(other.into()),
+    };
+    println!("{}", admit_line(&report));
+    for note in &report.notes {
+        eprintln!("warning: {note}");
+    }
+    if report.outcome == Outcome::StoreError {
+        return Err(anyhow!(
+            "the store could not be read or written: {}",
+            report.detail.as_deref().unwrap_or("no detail")
+        ));
+    }
+    Ok(())
+}
+
+/// The one line an admission prints: the outcome word, then the reason of an
+/// invalid index and the series now current, when there are any.
+fn admit_line(report: &AdmitReport) -> String {
+    let mut line = report.outcome.as_str().to_string();
+    if let Some(reason) = &report.reason {
+        line.push_str(&format!(" ({reason})"));
+    }
+    if let (Some(anchor), Some(serial)) = (&report.anchor, report.serial) {
+        line.push_str(&format!(": series {serial} signed by {anchor}"));
+    }
+    line
 }
 
 #[cfg(test)]
@@ -277,6 +339,35 @@ mod tests {
         };
         let error = cmd_check(&args).unwrap_err().to_string();
         assert!(error.contains("v1/latest"), "{error}");
+    }
+
+    // The line of an admission is the outcome word, then what a person needs
+    // to tell a refusal from a success: the reason, the series and its signer.
+    #[test]
+    fn test_admit_line_says_the_outcome_the_reason_and_the_series() {
+        let report = |outcome, reason: Option<&str>, anchor: Option<&str>, serial| AdmitReport {
+            outcome,
+            reason: reason.map(str::to_string),
+            detail: None,
+            anchor: anchor.map(str::to_string),
+            serial,
+            cleaned: Default::default(),
+            notes: Vec::new(),
+        };
+        let admitted = report(
+            Outcome::Admitted,
+            None,
+            Some("hyprnux"),
+            Some(1_790_000_100),
+        );
+        assert_eq!(
+            admit_line(&admitted),
+            "admitted: series 1790000100 signed by hyprnux"
+        );
+        let invalid = report(Outcome::Invalid, Some("malformed"), None, None);
+        assert_eq!(admit_line(&invalid), "invalid (malformed)");
+        let off = report(Outcome::Off, None, None, None);
+        assert_eq!(admit_line(&off), "off");
     }
 
     // The command is for the publishing tool: nothing here starts a process

@@ -1,5 +1,6 @@
-//! The signed catalogue of droplets: the verification library, and the
-//! engine side of the publication tool.
+//! The signed catalogue of droplets: the verification library, the store
+//! that keeps the admitted copy, and the engine side of the publication
+//! tool.
 //!
 //! A catalogue is one signed index that names every droplet and version
 //! offered, with the digest of each version's manifest, the editions it is
@@ -10,6 +11,11 @@
 //! ask, never start a process but `gpgv` (to check), never touch the
 //! network and need no root.
 //!
+//! The store modules are the root side of the machine: [`admit`] reads what
+//! an unprivileged fetch left behind and, after checking every byte again,
+//! gives it to [`store`]; [`reader`] is what every command that reads the
+//! catalogue does with the store. Nothing there reads the network.
+//!
 //! - [`index`]: the typed index and the manifest of a version, with every
 //!   rule of their format;
 //! - [`anchors`]: the trust anchors read from root-owned folders;
@@ -18,12 +24,20 @@
 //! - [`select`]: which version of a droplet a machine takes;
 //! - [`layout`]: where the files of a publication live;
 //! - [`build`]: the unsigned index and the objects of a new publication;
-//! - [`check`]: a publication folder checked the way a machine will.
+//! - [`check`]: a publication folder checked the way a machine will;
+//! - [`store`]: the admitted copy, written by a dedicated writer and
+//!   published by one rename;
+//! - [`admit`]: the admission of a fetch into the store;
+//! - [`reader`]: the store read and verified again, with the withdrawals it
+//!   keeps.
 
+pub mod admit;
 pub mod anchors;
 pub mod build;
 pub mod check;
 pub mod index;
 pub mod layout;
+pub mod reader;
 pub mod select;
+pub mod store;
 pub mod verify;

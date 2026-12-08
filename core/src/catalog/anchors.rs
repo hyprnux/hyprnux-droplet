@@ -77,6 +77,20 @@ impl fmt::Display for Signer {
     }
 }
 
+impl Signer {
+    /// The signer a word names, the inverse of [`fmt::Display`]: `hyprnux`,
+    /// or `local:NAME` with a name of the local grammar. The store keeps
+    /// signers as words in its pointer, so it needs this to read them back
+    /// without trusting what the file says.
+    pub fn parse(word: &str) -> Option<Self> {
+        if word == OFFICIAL_LABEL {
+            return Some(Self::Hyprnux);
+        }
+        let name = word.strip_prefix("local:")?;
+        LocalAnchorName::parse(name).ok().map(Self::Local)
+    }
+}
+
 /// One anchor, read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Anchor {
@@ -825,5 +839,25 @@ mod tests {
         assert_eq!(Signer::Hyprnux.to_string(), "hyprnux");
         let name = LocalAnchorName::parse("dev-1").unwrap();
         assert_eq!(Signer::Local(name).to_string(), "local:dev-1");
+    }
+
+    #[test]
+    fn test_signer_words_read_back() {
+        for word in ["hyprnux", "local:dev", "local:dev-1", "local:0"] {
+            assert_eq!(Signer::parse(word).unwrap().to_string(), word);
+        }
+        for bad in [
+            "",
+            "Hyprnux",
+            "local:",
+            "local:Dev",
+            "local:-x",
+            "local:a b",
+            "local",
+            "other:dev",
+            "hyprnux ",
+        ] {
+            assert_eq!(Signer::parse(bad), None, "{bad:?}");
+        }
     }
 }

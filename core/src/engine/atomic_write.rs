@@ -961,7 +961,7 @@ fn open_dir(path: &Path) -> io::Result<File> {
 /// `rename` that fails with `AlreadyExists` instead of replacing:
 /// `renameat2(RENAME_NOREPLACE)`, or `link` then `unlink` on a filesystem
 /// without it. Neither deletes anything on failure.
-fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     let mut path = tempfile::TempPath::from_path(from);
     path.disable_cleanup(true);
     path.persist_noclobber(to).map_err(|e| e.error)
