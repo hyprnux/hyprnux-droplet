@@ -1477,7 +1477,7 @@ checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
 [[package]]
 name = "hyprnux-appearance"
 version = "0.1.0"
-source = "git+https://github.com/hyprnux/hyprnux-toolkit?tag=v1.0.0#e4cd7a3e89abecde457bd8f1990d3c2a17bef80e"
+source = "git+https://github.com/hyprnux/hyprnux-toolkit?tag=v1.0.0#166e09c13b5d86c7048e504dd5f183e314623dc6"
 dependencies = [
  "inotify",
  "libc",
@@ -1488,7 +1488,7 @@ dependencies = [
 [[package]]
 name = "hyprnux-desktop-sync"
 version = "0.1.0"
-source = "git+https://github.com/hyprnux/hyprnux-toolkit?tag=v1.0.0#e4cd7a3e89abecde457bd8f1990d3c2a17bef80e"
+source = "git+https://github.com/hyprnux/hyprnux-toolkit?tag=v1.0.0#166e09c13b5d86c7048e504dd5f183e314623dc6"
 dependencies = [
  "hyprnux-appearance",
  "serde",
@@ -1542,7 +1542,7 @@ dependencies = [
 [[package]]
 name = "hyprnux-ui"
 version = "0.1.0"
-source = "git+https://github.com/hyprnux/hyprnux-toolkit?tag=v1.0.0#e4cd7a3e89abecde457bd8f1990d3c2a17bef80e"
+source = "git+https://github.com/hyprnux/hyprnux-toolkit?tag=v1.0.0#166e09c13b5d86c7048e504dd5f183e314623dc6"
 dependencies = [
  "bytemuck",
  "hyprnux-appearance",
@@ -1731,7 +1731,7 @@ dependencies = [
 [[package]]
 name = "iced_wgpu"
 version = "0.14.0"
-source = "git+https://github.com/hyprnux/hyprnux-toolkit?tag=v1.0.0#e4cd7a3e89abecde457bd8f1990d3c2a17bef80e"
+source = "git+https://github.com/hyprnux/hyprnux-toolkit?tag=v1.0.0#166e09c13b5d86c7048e504dd5f183e314623dc6"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
