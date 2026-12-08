@@ -19,6 +19,13 @@ sha2.workspace = true
 hex.workspace = true
 chrono.workspace = true
 libc.workspace = true
+# The catalogue verifier: the signature check of the signed index
+# (`verify_detached`, the `gpgv` seam) and the canonical JSON parser, taken
+# from the public toolkit at its signed tag. The policy crate is built with
+# its `attestation` feature only; never `test-trust` nor `test-data`, in
+# dependencies or in dev-dependencies.
+hyprnux-policy = { git = "https://github.com/hyprnux/hyprnux-toolkit", tag = "v1.0.0", features = ["attestation"] }
+hyprnux-settings-attest = { git = "https://github.com/hyprnux/hyprnux-toolkit", tag = "v1.0.0" }
 
 [lib]
 name = "hyprnux_droplet_core"

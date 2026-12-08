@@ -11,6 +11,12 @@ use super::types::{
 };
 use crate::error::DropletError;
 
+/// The format of `droplet.yaml` this engine reads. It goes up by one each
+/// time a field is added to the file, so that a catalogue can say which
+/// engine a version needs: an engine skips a version of a higher format
+/// instead of failing to parse it.
+pub const DROPLET_FORMAT: u32 = 1;
+
 /// Most patches per droplet: its one `40-droplet-<name>.lua`.
 pub const MAX_PATCHES: usize = 1;
 /// Most `files:` entries per droplet.
