@@ -9,7 +9,7 @@
 
 use std::collections::HashSet;
 
-use crate::core::compat::{dkms_compat, CompatCode};
+use crate::core::compat::repair_packages;
 use crate::core::discovery::{DiscoveredDroplet, Discovery};
 use crate::core::droplet::Droplet;
 use crate::core::edition::Edition;
@@ -44,8 +44,9 @@ pub struct FileStep {
 /// a whole record of another version than the copy shipped is an upgrade or
 /// a downgrade, whichever way the versions go (the shipped copy is the one
 /// that counts). A whole record of the same version has no step, unless its
-/// DKMS module is not built for a bootable kernel of its series: that is a
-/// repair, which installs the DKMS package again.
+/// DKMS module is not built for a bootable kernel of its series and one of its
+/// `*-dkms` packages is installed: that is a repair which installs those
+/// packages again and touches nothing else (no patch, file or record).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropletAction {
     Install,
@@ -119,7 +120,8 @@ pub struct Plan {
     /// Droplets `install` applies, in order.
     pub steps: Vec<DropletStep>,
     /// Selected droplets whose record in the state is whole and of the
-    /// shipped version, with their DKMS modules built: `install` skips them.
+    /// shipped version, with their DKMS modules built, or not built but not
+    /// repairable here: `install` skips them.
     pub already_applied: Vec<String>,
     /// False when the pacman database could not be read: every package is
     /// then listed as to add, and the real install refuses every droplet
@@ -153,22 +155,36 @@ pub fn plan(
             })?;
         // A droplet in the state is looked at again, by its status
         // and its version; only a whole record of the shipped version is
-        // left alone, and not even that when the DKMS module it needs is
-        // not built for a kernel of its series: reinstalling its DKMS
-        // package repairs that. Any other compatibility code (a series no
-        // kernel has, say) is no step: the machine cannot repair it.
+        // left alone, and not even that when its DKMS module is not built and
+        // the droplet has an installed `-dkms` package: that is a repair by
+        // reinstall alone. Any other compatibility code (a series no kernel
+        // has, say) is no step: the machine cannot repair it.
         let recorded = state.get_droplet(name);
-        let planned =
-            DropletAction::for_record(recorded, found.droplet.version.as_u32()).or_else(|| {
-                recorded
-                    .filter(|_| module_not_built(&found.droplet, system))
-                    .map(|record| (DropletAction::Repair, Some(record.version)))
-            });
+        let shipped = found.droplet.version.as_u32();
+        let (planned, reinstall) = match DropletAction::for_record(recorded, shipped) {
+            Some(planned) => (Some(planned), None),
+            None => match recorded.zip(repair_packages(&found.droplet, system)) {
+                Some((record, again)) => (
+                    Some((DropletAction::Repair, Some(record.version))),
+                    Some(again),
+                ),
+                None => (None, None),
+            },
+        };
         let Some((action, from_version)) = planned else {
             already_applied.push(name.to_string());
             continue;
         };
-        steps.push(step(found, system, action, from_version)?);
+        let mut built = step(found, system, action, from_version)?;
+        if let Some(again) = reinstall {
+            // Only the DKMS packages are installed again: no patch, file or
+            // package added, and the step shows exactly that.
+            built.patches.clear();
+            built.files.clear();
+            built.packages_to_add.clear();
+            built.packages_present = names(&again);
+        }
+        steps.push(built);
     }
 
     Ok(Plan {
@@ -178,16 +194,6 @@ pub fn plan(
         already_applied,
         packages_known: system.packages.is_ok(),
     })
-}
-
-/// True when `droplet` has a `kernel.dkms_built` that the kernels show not
-/// built: a bootable kernel of its series with no DKMS copy of a module.
-fn module_not_built(droplet: &Droplet, system: &SystemFacts) -> bool {
-    droplet
-        .kernel
-        .as_ref()
-        .and_then(|k| k.dkms_built.as_ref())
-        .is_some_and(|spec| dkms_compat(spec, system) == Some(CompatCode::ModuleNotBuilt))
 }
 
 /// `install --only <name>`: `plan` narrowed to the step of
@@ -891,19 +897,53 @@ mod tests {
         }
     }
 
-    /// The plan for the droplet `cam` the state records applied whole at
-    /// the shipped version, on a machine with `system`.
+    /// The plan for `dkms_droplet` the state records applied whole at the
+    /// shipped version, on a machine with `system`.
     fn plan_for_applied(system: &SystemFacts) -> Plan {
+        plan_for(dkms_droplet(), system)
+    }
+
+    /// The plan for `droplet`, `cam`, the state records applied whole at
+    /// the shipped version, on a machine with `system`.
+    fn plan_for(droplet: Droplet, system: &SystemFacts) -> Plan {
         let mut state = State::new();
         state.add_droplet(applied("cam"));
         plan(
-            &found(dkms_droplet()),
+            &found(droplet),
             &no_hardware(),
             system,
             &state,
             Edition::Community,
         )
         .unwrap()
+    }
+
+    /// The patch and the file a whole droplet lays down.
+    const PAYLOADS: &str = "patches:\n  /etc/hyprnux/hyprland.d/40-droplet-cam.lua:\n    \
+                            mode: append\n    file: patches/p.lua\n\
+                            files:\n  - source: files/x.yaml\n    \
+                            target: /etc/libcamera/ipa/simple/x.yaml\n";
+
+    /// A droplet with a patch, a file and `packages` as its install list,
+    /// which asks `hm1092` built for series 7.3.
+    fn stacked_droplet(packages: &str) -> Droplet {
+        Droplet::from_yaml_str(
+            &format!(
+                "name: cam\nversion: 1\ndescription: \"test\"\n\
+                 selectors:\n  - type: pci\n    vendor: \"ffff\"\n    not: true\n\
+                 {PAYLOADS}packages:\n  install: [{packages}]\n\
+                 kernel:\n  dkms_built:\n    series: \"7.3\"\n    modules: [hm1092]\n"
+            ),
+            Path::new("droplet.yaml"),
+        )
+        .unwrap()
+    }
+
+    /// `kernel_facts` with `names` as the installed packages.
+    fn facts_with(release: &str, dep: &str, names: &[&str]) -> SystemFacts {
+        let mut facts = kernel_facts(release, dep);
+        facts.packages = Ok(names.iter().map(|n| n.to_string()).collect());
+        facts
     }
 
     // An applied droplet whose module is not built for a kernel of its
@@ -921,6 +961,54 @@ mod tests {
         // The package is there already, so the step adds none of it.
         assert_eq!(step.packages_present, ["t-camera-dkms"]);
         assert!(step.packages_to_add.is_empty());
+    }
+
+    // The repair step is a reinstall of the `-dkms` packages alone: no
+    // package to add, no patch, no file, whatever the droplet lays down.
+    #[test]
+    fn test_plan_repair_step_touches_only_the_dkms_packages() {
+        let droplet = stacked_droplet("t-stack, t-camera-dkms");
+        let system = facts_with("7.3.6-arch1-2", "", &["t-stack", "t-camera-dkms"]);
+        let planned = plan_for(droplet, &system);
+        assert!(planned.already_applied.is_empty());
+        assert_eq!(planned.steps.len(), 1);
+        let step = &planned.steps[0];
+        assert_eq!(step.action, DropletAction::Repair);
+        assert_eq!(step.from_version, Some(1));
+        assert!(step.packages_to_add.is_empty());
+        assert_eq!(step.packages_present, ["t-camera-dkms"]);
+        assert!(step.patches.is_empty());
+        assert!(step.files.is_empty());
+    }
+
+    // No step, and the droplet stays listed as applied, when there is no
+    // `-dkms` package to install again, one is not installed, or the
+    // installed packages cannot be read.
+    #[test]
+    fn test_plan_has_no_step_when_the_dkms_package_cannot_be_reinstalled() {
+        let release = "7.3.6-arch1-2";
+        let mut unread = facts_with(release, "", &[]);
+        unread.packages = Err("database gone".to_string());
+        let cases = [
+            (
+                stacked_droplet("t-stack, t-driver"),
+                facts_with(release, "", &["t-stack", "t-driver"]),
+            ),
+            (
+                stacked_droplet("t-stack, t-camera-dkms"),
+                facts_with(release, "", &["t-stack"]),
+            ),
+            (
+                stacked_droplet("t-camera-dkms, t-more-dkms"),
+                facts_with(release, "", &["t-camera-dkms"]),
+            ),
+            (stacked_droplet("t-camera-dkms"), unread),
+        ];
+        for (droplet, system) in cases {
+            let planned = plan_for(droplet, &system);
+            assert!(planned.steps.is_empty(), "{:?}", planned.steps);
+            assert_eq!(planned.already_applied, ["cam"]);
+        }
     }
 
     // No step when the module is built, and none when no kernel is of the

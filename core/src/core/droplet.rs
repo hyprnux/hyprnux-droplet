@@ -101,8 +101,9 @@ pub struct KernelSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modules_not_external: Vec<ModuleName>,
     /// Checked by the install once the packages are in. The plan only reads
-    /// it to repair a droplet the state records whose module is not built:
-    /// see [`DkmsBuilt`].
+    /// it to repair a droplet the state records whole whose module is not
+    /// built, by installing again its `*-dkms` packages of `packages.install`
+    /// (none, or one not installed: no repair): see [`DkmsBuilt`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dkms_built: Option<DkmsBuilt>,
 }
@@ -125,6 +126,9 @@ impl KernelSpec {
 /// without: it is then applied with them left out and the check is not run.
 /// That is for a first laying down only: a droplet the state records
 /// (upgrade, downgrade, repair) keeps its old version whole.
+/// A droplet the state records whole at the shipped version whose modules are
+/// not built is repaired by installing again its `*-dkms` packages alone;
+/// `skip_when_uncovered` is not read for that.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DkmsBuilt {

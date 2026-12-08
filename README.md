@@ -112,7 +112,8 @@ hyprnux-droplet plan
 
 # Install droplets based on hardware detection; a droplet already applied at
 # another version is upgraded or downgraded to the shipped one, a partial one
-# is repaired (see "Upgrade, downgrade, repair" below)
+# is repaired (a whole one whose DKMS module is not built has its DKMS
+# packages installed again), see "Upgrade, downgrade, repair" below
 sudo hyprnux-droplet install
 
 # Validate droplet configurations
@@ -296,7 +297,7 @@ reads each droplet's record in the state and decides:
 | Record | Action |
 |---|---|
 | none | install |
-| whole, same version as the shipped copy | nothing: listed under "Already applied" |
+| whole, same version as the shipped copy | nothing: listed under "Already applied" (a repair by reinstall alone when its DKMS module is not built, see below) |
 | whole, another version | upgrade, or downgrade when the shipped copy is older: the shipped copy always wins |
 | `partial` (a cut, a failed install, a disable that kept something) | repair |
 
@@ -304,12 +305,12 @@ The plan names it: `install --dry-run` prints `v6 (upgrade from v2)`,
 `v2 (downgrade from v6)` or `v2 (repair, recorded at v2)`, and its JSON has
 `action` and `from_version` (null for an install) on each step.
 
-All three go the same way. The old version is taken out the way `disable`
-does it: each patch file and each file only while it is still what the
-install wrote, then the packages only the old version added and the new one
-does not list. The new version is then laid down by the ordinary journaled
-install. The packages both versions list stay installed and stay the
-droplet's own: a later `disable` removes them. A droplet with
+Upgrade, downgrade and the repair of a `partial` record go the same way.
+The old version is taken out the way `disable` does it: each patch file and
+each file only while it is still what the install wrote, then the packages
+only the old version added and the new one does not list. The new version is
+then laid down by the ordinary journaled install. The packages both versions
+list stay installed and stay the droplet's own: a later `disable` removes them. A droplet with
 `kernel.dkms_built` and no bootable kernel of that series fails first, with
 the old version untouched (exit 20, "not applicable"; exit 1 when the
 record is `partial`, a repair being still to finish), even when
@@ -318,10 +319,17 @@ laying down only.
 
 A droplet the state records whole, at the shipped version, is a repair as
 well when a bootable kernel of its `kernel.dkms_built` series has no built
-copy of a module (a kernel update came after the build): the same route
-installs the droplet's DKMS packages again, without `--needed`, which makes
-DKMS build for every kernel, and the check runs once more. A series no
-kernel has gets no step, since only a new package can follow it.
+copy of a module (a kernel update came after the build). That repair is not a
+replacement: nothing is taken out or laid down, and no patch, file or record
+is touched. Only the droplet's DKMS packages, the names in `packages.install`
+that end in `-dkms`, are installed again, without `--needed`, which makes DKMS
+build for every kernel with headers, and the check runs once more. The plan
+gives it a step only when the droplet lists at least one `-dkms` package and
+every one is installed; otherwise the droplet stays listed as already
+applied. If pacman fails or the module is still not built, the run reports
+the failure for that droplet (exit 1), the record stays applied whole and
+nothing else is changed. A series no kernel has gets no step, since only a new
+package can follow it.
 
 If the take-out finds a file or a patch file edited by hand (or a patch
 recorded without a creation proof), nothing of the new version is laid down:

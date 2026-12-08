@@ -953,12 +953,12 @@ mod tests {
         drop(lock);
     }
 
-    // The package was there before and nothing is built: the install asks
-    // pacman nothing, since it is there, but its hook never ran for this
-    // kernel, so it is installed again, once and without `--needed`. Still
-    // nothing is built: nothing is removed, the droplet is not recorded.
+    // The package was there before, is not named `*-dkms` and nothing is
+    // built: pacman is asked nothing, since it is there and no reinstall
+    // rebuilds a module for it. Nothing is removed, the droplet is not
+    // recorded.
     #[test]
-    fn test_present_package_not_built_not_recorded() {
+    fn test_present_package_that_is_not_dkms_is_not_reinstalled() {
         let _serial = serial();
         let fake = Fake::new("pacman-present-pa-", 0, 0, "");
         fake.add_installed("t-new");
@@ -976,10 +976,7 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("it added no package"), "{error}");
-        assert_eq!(
-            fake.calls("arg"),
-            [args(&["-S", "--noconfirm", "--", "t-new"])]
-        );
+        assert!(fake.calls("arg").is_empty());
         assert!(fake.installed().contains("t-new"));
         let saved = State::load_under(&fake.root(), &[fake.uid]).unwrap();
         assert!(saved.applied_droplets.is_empty());
@@ -1105,9 +1102,25 @@ mod tests {
         state
     }
 
+    /// What a repair by reinstall leaves of the record of `t`: it is the
+    /// one it was (applied whole, `t-dkms` added), nothing is written to
+    /// the root and no journal is there.
+    fn assert_record_untouched(fake: &Fake, state: &State) {
+        let kept = state.get_droplet(&droplet_t()).unwrap();
+        assert_eq!(kept.status, DropletStatus::Applied);
+        assert_eq!(kept.version, 1);
+        assert_eq!(kept.packages_added, vec![package("t-dkms")]);
+        let saved = State::load_under(&fake.root(), &[fake.uid]).unwrap();
+        assert!(saved.applied_droplets.is_empty());
+        assert!(!fake
+            .root()
+            .join(JOURNAL_FILE.trim_start_matches('/'))
+            .exists());
+    }
+
     // A repair of an applied droplet whose module is not built for the
-    // kernel: its DKMS package, carried over from the record and so not
-    // added by this run, is installed again, and the droplet stays applied.
+    // kernel: its DKMS package is installed again, nothing else, and the
+    // droplet stays applied as it was: nothing is written.
     #[test]
     fn test_repair_reinstalls_the_carried_dkms_package() {
         let _serial = serial();
@@ -1127,22 +1140,21 @@ mod tests {
             &command,
         );
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert_eq!(outcome.applied.len(), 1);
         assert_eq!(
             fake.calls("arg"),
             [args(&["-S", "--noconfirm", "--", "t-dkms"])]
         );
-        let saved = State::load_under(&fake.root(), &[fake.uid]).unwrap();
-        let kept = saved.get_droplet(&droplet_t()).unwrap();
-        assert_eq!(kept.status, DropletStatus::Applied);
-        assert_eq!(kept.packages_added, vec![package("t-dkms")]);
+        assert_record_untouched(&fake, &state);
         drop(lock);
     }
 
     // The same repair when the reinstall does not build the module: the
-    // droplet is recorded partial with its package, which stays installed,
-    // and the error says the module is not built.
+    // record stays applied whole (the module still works on the kernels that
+    // have it), the package stays installed, and the error says the module
+    // is not built and that nothing was touched.
     #[test]
-    fn test_repair_that_builds_nothing_is_recorded_partial() {
+    fn test_repair_that_builds_nothing_leaves_the_record_applied() {
         let _serial = serial();
         let fake = Fake::new("pacman-repair-par-", 0, 0, "");
         fake.add_installed("t-dkms");
@@ -1161,16 +1173,103 @@ mod tests {
         );
         let (name, error) = outcome.failed.first().unwrap();
         assert_eq!(name, &droplet_t());
-        assert!(error.to_string().contains("hm1092 not built"), "{error}");
+        let text = error.to_string();
+        assert!(text.contains("hm1092 not built"), "{text}");
+        assert!(text.contains("stays applied at version 1"), "{text}");
         assert_eq!(
             fake.calls("arg"),
             [args(&["-S", "--noconfirm", "--", "t-dkms"])]
         );
         assert!(fake.installed().contains("t-dkms"));
-        let saved = State::load_under(&fake.root(), &[fake.uid]).unwrap();
-        let kept = saved.get_droplet(&droplet_t()).unwrap();
-        assert_eq!(kept.status, DropletStatus::Partial);
-        assert_eq!(kept.packages_added, vec![package("t-dkms")]);
+        assert_record_untouched(&fake, &state);
+        drop(lock);
+    }
+
+    // A repair of a droplet that lists other packages installs again the
+    // `-dkms` one only.
+    #[test]
+    fn test_repair_with_other_packages_reinstalls_only_the_dkms_one() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-repair-oth-", 0, 0, BUILDS_ON_REINSTALL);
+        fake.add_installed("t-dkms");
+        fake.add_installed("t-stack");
+        boot_kernel(&fake, "7.3.6-arch1-2", "");
+        let w = fake.writer();
+        let lock = w.lock().unwrap();
+        let mut state = recorded_with_dkms();
+        let command = "a".repeat(32);
+        let outcome = apply(
+            &w,
+            &lock,
+            &mut state,
+            &[writes_built(&["t-stack", "t-dkms"])],
+            &fake.pacman(),
+            &command,
+        );
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert_eq!(
+            fake.calls("arg"),
+            [args(&["-S", "--noconfirm", "--", "t-dkms"])]
+        );
+        assert_record_untouched(&fake, &state);
+        drop(lock);
+    }
+
+    // A pacman that fails leaves the record applied; the error names the
+    // package and how pacman ended.
+    #[test]
+    fn test_repair_failed_pacman_leaves_the_record_applied() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-repair-fai-", 1, 0, "");
+        fake.add_installed("t-dkms");
+        boot_kernel(&fake, "7.3.6-arch1-2", "");
+        let w = fake.writer();
+        let lock = w.lock().unwrap();
+        let mut state = recorded_with_dkms();
+        let command = "a".repeat(32);
+        let outcome = apply(
+            &w,
+            &lock,
+            &mut state,
+            &[writes_built(&["t-dkms"])],
+            &fake.pacman(),
+            &command,
+        );
+        assert!(outcome.applied.is_empty());
+        let (name, error) = outcome.failed.first().unwrap();
+        assert_eq!(name, &droplet_t());
+        let text = error.to_string();
+        assert!(text.contains("installing t-dkms again failed"), "{text}");
+        assert!(text.contains("exit 1"), "{text}");
+        assert_record_untouched(&fake, &state);
+        drop(lock);
+    }
+
+    // A DKMS package that is not installed never starts pacman: a repair
+    // installs nothing new.
+    #[test]
+    fn test_repair_of_a_dkms_package_not_installed_never_starts_pacman() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-repair-not-", 0, 0, BUILDS_ON_REINSTALL);
+        boot_kernel(&fake, "7.3.6-arch1-2", "");
+        let w = fake.writer();
+        let lock = w.lock().unwrap();
+        let mut state = recorded_with_dkms();
+        let command = "a".repeat(32);
+        let outcome = apply(
+            &w,
+            &lock,
+            &mut state,
+            &[writes_built(&["t-dkms"])],
+            &fake.pacman(),
+            &command,
+        );
+        let (_, error) = outcome.failed.first().unwrap();
+        let text = error.to_string();
+        assert!(text.contains("t-dkms not installed"), "{text}");
+        assert!(fake.calls("arg").is_empty());
+        assert!(!fake.installed().contains("t-dkms"));
+        assert_record_untouched(&fake, &state);
         drop(lock);
     }
 

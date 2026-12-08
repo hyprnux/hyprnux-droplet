@@ -261,14 +261,17 @@ fn install_failure(
 /// records it so (a repair is still to finish, which the error's
 /// text says). A replacement that could not take the old version out
 /// first: nothing was rolled back, and the error's own text names the
-/// droplet, what was not done and the way out. Anything else was rolled
-/// back.
+/// droplet, what was not done and the way out. A repair of a droplet
+/// applied whole whose module is still not built (the error comes bare,
+/// never wrapped in a rollback): nothing was touched, which its text says.
+/// Anything else was rolled back.
 fn failure_line(name: &DropletName, error: &DropletError) -> String {
     match error {
         _ if error.is_kernel_series_not_covered() => {
             format!("droplet '{name}' not applied: {error}")
         }
         DropletError::ReplaceBlocked { .. } => error.to_string(),
+        DropletError::ModuleNotBuilt { .. } => format!("droplet '{name}' not repaired: {error}"),
         DropletError::RolledBack {
             cause,
             partial: true,
@@ -740,6 +743,22 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("failed and was rolled back"), "{text}");
+
+        // A repair of a droplet applied whole whose module is still not
+        // built: its error comes bare, nothing was touched, so the line
+        // never says it was rolled back; exit 1.
+        let not_repaired = DropletError::ModuleNotBuilt {
+            modules: "hm1092".to_string(),
+            series: "7.3".to_string(),
+            detail: "no copy on 7.3.6-arch1-2".to_string(),
+            removal: "nothing was taken out, laid down or removed".to_string(),
+        };
+        let failure = install_failure(&[(name("r"), not_repaired)], &[], 0);
+        assert_eq!(super::super::special_exit_code(&failure), None);
+        let text = failure.to_string();
+        let line = text.lines().nth(1).unwrap();
+        assert!(line.starts_with("droplet 'r' not repaired: "), "{text}");
+        assert!(!text.contains("rolled back"), "{text}");
 
         // Nothing failed and a droplet was not tried: still an error, exit 1.
         let failure = install_failure(&[], &dependant(), 3);

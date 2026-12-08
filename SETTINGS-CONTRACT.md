@@ -281,9 +281,12 @@ it can boot:
 | `module_masked`, `module_missing`, `external_module` | A module the droplet needs resolves outside the kernel tree, is missing, or has a copy outside the kernel tree. | No |
 
 Only `module_not_built` is repairable. Retry means `op install <name>` with
-the name of the droplet, as for a `partial` droplet: no new command. The
-engine then reinstalls the DKMS packages of the droplet, which builds the
-modules again for every kernel, and checks again. A reader that meets a code
+the name of the droplet, as for a `partial` droplet: no new command. For a
+droplet applied whole, the engine then only installs again its packages
+whose name ends in `-dkms` (each must be installed already), which builds
+the modules again for every kernel, and checks again; nothing else of the
+droplet is touched, and when the module is still not built the droplet stays
+applied as it was and the result is `failed`. A reader that meets a code
 it does not know treats it as not repairable and shows a generic text (the
 texts of the known codes: see section 2). The suggested display: a droplet
 whose codes are all repairable goes in the group to repair with Retry; with

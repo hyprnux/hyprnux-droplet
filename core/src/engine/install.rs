@@ -18,7 +18,10 @@
 //! 3. [`apply`]: each droplet journaled by [`journal::apply_droplet_in`],
 //!    in order, under one command id. A droplet the state already records
 //!    (an upgrade, a downgrade or a repair) is taken out first by
-//!    [`replace`], then laid down the same way. A failure is rolled back and
+//!    [`replace`], then laid down the same way; except a whole record at the
+//!    shipped version (a DKMS module not built), which only has its `*-dkms`
+//!    packages installed again (`journal::reinstall_repair`): nothing is
+//!    taken out, laid down or recorded. A failure is rolled back and
 //!    the install goes on: the droplets that do not depend on the
 //!    failed one are still tried, and the ones that do, directly or through
 //!    another, are skipped and named with the droplet they wait for. Only a
@@ -355,7 +358,9 @@ fn why_skipped(droplet: &DropletWrites, outcome: &InstallOutcome, state: &State)
 /// failure, the droplet's journal rolled back.
 ///
 /// A droplet the state records is replaced, whatever the plan
-/// called it (upgrade, downgrade or repair): after the series check, which
+/// called it (upgrade, downgrade or repair), except a whole record at the
+/// shipped version, which only has its DKMS packages installed again (see
+/// below): after the series check, which
 /// leaves the recorded version whole when it fails, the old version is
 /// taken out ([`replace::take_out_old`]) and the new one is laid down by the
 /// ordinary journaled install. If that fails, the droplet is recorded
@@ -366,6 +371,11 @@ fn why_skipped(droplet: &DropletWrites, outcome: &InstallOutcome, state: &State)
 /// stays as it is, but the error is then made partial
 /// ([`DropletError::into_partial`]): a repair is still to finish, so it is
 /// no "not applicable" (exit 1).
+///
+/// A whole record at the shipped version is in the plan for one reason, a
+/// DKMS module not built: [`journal::reinstall_repair`] installs its `*-dkms`
+/// packages again and nothing else, so the record is returned as it is (no
+/// history entry, no write). Its failure leaves everything as it was.
 ///
 /// `skip_when_uncovered` is for a first laying down only: a droplet the
 /// state records keeps its old version whole when no bootable kernel is of
@@ -379,10 +389,7 @@ fn apply_one(
     packages: &dyn PackageStep,
     command: &str,
 ) -> Result<(AppliedDroplet, Vec<String>), DropletError> {
-    let Some((from, status)) = state
-        .get_droplet(&droplet.name)
-        .map(|d| (d.version, d.status))
-    else {
+    let Some(record) = state.get_droplet(&droplet.name).cloned() else {
         // A first laying down: the packages the droplet can do without
         // are dropped when no bootable kernel is of its series.
         let adapted = journal::without_uncovered_packages(writer, droplet);
@@ -393,6 +400,25 @@ fn apply_one(
         let done = journal::apply_droplet_in(writer, lock, state, now, packages, Some(command))?;
         return Ok((done, note.into_iter().collect()));
     };
+
+    let (from, status) = (record.version, record.status);
+
+    // A whole record at the shipped version is in the plan for one reason, a DKMS module not
+    // built: only its DKMS packages are installed again, nothing is taken out or laid down.
+    let whole_at_shipped = status == DropletStatus::Applied && from == droplet.version;
+    if let Some(spec) = droplet.dkms_built.as_ref().filter(|_| whole_at_shipped) {
+        let again = journal::reinstall_repair(writer, lock, spec, droplet, packages)?;
+        let notes = if again.is_empty() {
+            Vec::new()
+        } else {
+            vec![format!(
+                "droplet {}: its DKMS packages installed again, the module is built: {}",
+                droplet.name,
+                crate::error::package_list(&again)
+            )]
+        };
+        return Ok((record, notes));
+    }
 
     // A replacement: the series check runs on the droplet as shipped. A
     // record that is partial has a repair to finish: no "not applicable".
@@ -735,6 +761,9 @@ mod tests {
         /// The `modules.dep` that gets the line of a built module when a
         /// reinstall runs: the DKMS hook of the package.
         builds_on_reinstall: RefCell<Option<PathBuf>>,
+        /// Any reinstall fails (pacman -S refuses), after it is noted and
+        /// before the DKMS hook builds anything.
+        fail_reinstall: bool,
     }
 
     impl PackageStep for FakePacman {
@@ -762,6 +791,13 @@ mod tests {
         fn reinstall(&self, names: &[PackageName]) -> Result<(), DropletError> {
             let names_text: Vec<String> = names.iter().map(|n| n.to_string()).collect();
             self.reinstalled.borrow_mut().push(names_text);
+            if self.fail_reinstall {
+                return Err(DropletError::PacmanFailed {
+                    action: "-S",
+                    status: "exit status: 1".to_string(),
+                    outcome: "nothing was added, so nothing is rolled back".to_string(),
+                });
+            }
             if let Some(dep) = &*self.builds_on_reinstall.borrow() {
                 fs::write(dep, BUILT_DEP).unwrap();
             }
@@ -2634,37 +2670,208 @@ mod tests {
         assert!(seen.0 > 0 && seen.1 > 0 && seen.2 > 0, "{seen:?}");
     }
 
+    /// `cam` applied whole at version 1 (packages `t-keep` and `own`, the
+    /// module checked for series 7.3), then a kernel update that leaves its
+    /// module unbuilt. Returns the `modules.dep` of the new kernel and the
+    /// facts read after the update, with the packages the fake holds.
+    fn unbuilt_module(
+        b: &Bench,
+        w: &Writer,
+        run: &mut Run,
+        pacman: &FakePacman,
+        own: &str,
+    ) -> (PathBuf, SystemFacts) {
+        put_kernel(b, "7.3.6-arch1-2", BUILT_DEP);
+        ship_cam(b, 1, own, NEEDS_7_3);
+        plan_install(b, w, run, pacman);
+        assert!(pacman.reinstalled.borrow().is_empty());
+        assert_eq!(state_names(b), ["cam"]);
+        let update = put_kernel(b, "7.3.7-arch1-1", "");
+        (update, facts_after(b, pacman))
+    }
+
+    /// The facts of the bench root, with the packages the fake holds.
+    fn facts_after(b: &Bench, pacman: &FakePacman) -> SystemFacts {
+        let mut system = SystemFacts::read(b.dir.path());
+        system.packages = Ok(pacman.installed.borrow().clone());
+        system
+    }
+
+    /// The plan on `system`, installed as `install` does.
+    fn install_on(
+        b: &Bench,
+        w: &Writer,
+        run: &mut Run,
+        pacman: &FakePacman,
+        system: &SystemFacts,
+    ) -> (Plan, InstallOutcome) {
+        let discovery = b.discover(false);
+        let planned = plan(
+            &discovery,
+            &hardware(),
+            system,
+            &run.state,
+            Edition::Community,
+        )
+        .unwrap();
+        let outcome = install(
+            w,
+            &run.lock,
+            &mut run.state,
+            &planned,
+            &discovery,
+            system,
+            pacman,
+        )
+        .unwrap();
+        (planned, outcome)
+    }
+
+    /// The state file, the patch and the file of `cam`, as bytes.
+    fn cam_bytes(b: &Bench) -> [Vec<u8>; 3] {
+        [STATE_FILE, CAM_PATCH, CAM_FILE]
+            .map(|path| fs::read(b.dir.path().join(path.trim_start_matches('/'))).unwrap())
+    }
+
+    /// The plan on `system` and the state of `run`.
+    fn plan_on(b: &Bench, run: &Run, system: &SystemFacts) -> Plan {
+        plan(
+            &b.discover(false),
+            &hardware(),
+            system,
+            &run.state,
+            Edition::Community,
+        )
+        .unwrap()
+    }
+
     // A kernel update leaves the module of an applied droplet unbuilt: the
     // plan proposes a repair from the recorded version, the install installs
-    // the DKMS package again (the fake builds the module then), the droplet
-    // stays applied at its version, and the next plan has nothing to do.
+    // the DKMS package again and only it (the fake builds the module then),
+    // nothing else is touched (state, patch and file byte for byte), the
+    // droplet stays applied at its version, and the next plan has nothing
+    // to do.
     #[test]
     fn test_plan_repairs_an_unbuilt_module_and_install_reinstalls_the_package() {
         let b = Bench::new();
         let w = b.writer();
         let mut run = start(&b, &w);
         let pacman = FakePacman::default();
-        put_kernel(&b, "7.3.6-arch1-2", BUILT_DEP);
-        ship_cam(&b, 1, "t-cam-dkms", NEEDS_7_3);
-        plan_install(&b, &w, &mut run, &pacman);
-        assert!(pacman.reinstalled.borrow().is_empty());
-        assert_eq!(state_names(&b), ["cam"]);
-
-        let update = put_kernel(&b, "7.3.7-arch1-1", "");
+        let (update, system) = unbuilt_module(&b, &w, &mut run, &pacman, "t-cam-dkms");
         *pacman.builds_on_reinstall.borrow_mut() = Some(update);
-        let mut system = SystemFacts::read(b.dir.path());
-        system.packages = Ok(BTreeSet::new());
-        let discovery = b.discover(false);
-        let planned = plan(
-            &discovery,
-            &hardware(),
-            &system,
-            &run.state,
-            Edition::Community,
-        )
-        .unwrap();
+        let planned = plan_on(&b, &run, &system);
         assert_eq!(actions(&planned), [("cam", DropletAction::Repair, Some(1))]);
         assert!(planned.already_applied.is_empty());
+        let before = cam_bytes(&b);
+        let record = run.state.get_droplet(&cam()).unwrap().clone();
+        let (installs, removals) = (pacman.calls.borrow().len(), pacman.removed.borrow().len());
+
+        let (_, outcome) = install_on(&b, &w, &mut run, &pacman, &system);
+
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert_eq!(applied_names(&outcome), ["cam"]);
+        assert_eq!(outcome.notes.len(), 1, "{:?}", outcome.notes);
+        assert_eq!(*pacman.reinstalled.borrow(), [vec!["t-cam-dkms"]]);
+        assert_eq!(pacman.calls.borrow().len(), installs);
+        assert_eq!(pacman.removed.borrow().len(), removals);
+        assert_eq!(cam_bytes(&b), before);
+        let now = run.state.get_droplet(&cam()).unwrap();
+        assert_eq!((now.version, now.status), (1, DropletStatus::Applied));
+        assert_eq!(now.run, record.run);
+        assert!(!b.journal_exists());
+        assert!(b.staging_names().is_empty());
+
+        let system = facts_after(&b, &pacman);
+        let planned = plan_on(&b, &run, &system);
+        assert!(planned.steps.is_empty(), "{:?}", planned.steps);
+        assert_eq!(planned.already_applied, ["cam"]);
+    }
+
+    // The reinstall fails and the module stays unbuilt: the failure is
+    // that of the droplet, whole record and files as they were, and the next
+    // plan proposes the repair again.
+    #[test]
+    fn test_reinstall_repair_failed_pacman_leaves_everything() {
+        let b = Bench::new();
+        let w = b.writer();
+        let mut run = start(&b, &w);
+        let pacman = FakePacman {
+            fail_reinstall: true,
+            ..FakePacman::default()
+        };
+        let (_, system) = unbuilt_module(&b, &w, &mut run, &pacman, "t-cam-dkms");
+        let before = cam_bytes(&b);
+        let (installs, removals) = (pacman.calls.borrow().len(), pacman.removed.borrow().len());
+
+        let (_, outcome) = install_on(&b, &w, &mut run, &pacman, &system);
+
+        assert!(outcome.applied.is_empty());
+        assert_eq!(outcome.failed.len(), 1);
+        assert_eq!(outcome.failed[0].0, cam());
+        let error = &outcome.failed[0].1;
+        let text = error.to_string();
+        assert!(
+            text.contains("installing t-cam-dkms again failed"),
+            "{text}"
+        );
+        assert!(text.contains("stays applied at version 1"), "{text}");
+        assert!(!error.is_kernel_series_not_covered(), "{text}");
+        assert_eq!(*pacman.reinstalled.borrow(), [vec!["t-cam-dkms"]]);
+        assert_eq!(pacman.calls.borrow().len(), installs);
+        assert_eq!(pacman.removed.borrow().len(), removals);
+        assert_eq!(cam_bytes(&b), before);
+        let now = run.state.get_droplet(&cam()).unwrap();
+        assert_eq!((now.version, now.status), (1, DropletStatus::Applied));
+        assert!(!b.journal_exists());
+        assert!(b.staging_names().is_empty());
+
+        let planned = plan_on(&b, &run, &system);
+        assert_eq!(actions(&planned), [("cam", DropletAction::Repair, Some(1))]);
+    }
+
+    // The reinstall goes through but the hook builds nothing: the same
+    // failure, said as a module not built, and nothing touched.
+    #[test]
+    fn test_reinstall_repair_module_still_not_built() {
+        let b = Bench::new();
+        let w = b.writer();
+        let mut run = start(&b, &w);
+        let pacman = FakePacman::default();
+        let (_, system) = unbuilt_module(&b, &w, &mut run, &pacman, "t-cam-dkms");
+        let before = cam_bytes(&b);
+
+        let (_, outcome) = install_on(&b, &w, &mut run, &pacman, &system);
+
+        assert!(outcome.applied.is_empty());
+        assert_eq!(outcome.failed.len(), 1);
+        let text = outcome.failed[0].1.to_string();
+        assert!(text.contains("hm1092 not built"), "{text}");
+        assert!(
+            text.contains("nothing was taken out, laid down or removed"),
+            "{text}"
+        );
+        assert_eq!(pacman.reinstalled.borrow().len(), 1);
+        assert_eq!(cam_bytes(&b), before);
+        let now = run.state.get_droplet(&cam()).unwrap();
+        assert_eq!((now.version, now.status), (1, DropletStatus::Applied));
+        assert!(!b.journal_exists());
+    }
+
+    // The module got built between the plan and the install (a hook that
+    // ran in the meantime): nothing is installed again, the droplet is
+    // reported applied, no note, nothing written.
+    #[test]
+    fn test_reinstall_repair_when_the_module_is_built_meanwhile() {
+        let b = Bench::new();
+        let w = b.writer();
+        let mut run = start(&b, &w);
+        let pacman = FakePacman::default();
+        let (update, system) = unbuilt_module(&b, &w, &mut run, &pacman, "t-cam-dkms");
+        let discovery = b.discover(false);
+        let planned = plan_on(&b, &run, &system);
+        assert_eq!(actions(&planned), [("cam", DropletAction::Repair, Some(1))]);
+        let before = cam_bytes(&b);
+        fs::write(update, BUILT_DEP).unwrap();
 
         let outcome = install(
             &w,
@@ -2676,22 +2883,26 @@ mod tests {
             &pacman,
         )
         .unwrap();
-        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
-        assert_eq!(*pacman.reinstalled.borrow(), [vec!["t-cam-dkms"]]);
-        let now = b.state().get_droplet(&cam()).unwrap().clone();
-        assert_eq!((now.version, now.status), (1, DropletStatus::Applied));
-        assert!(!b.journal_exists());
 
-        let mut system = SystemFacts::read(b.dir.path());
-        system.packages = Ok(BTreeSet::new());
-        let planned = plan(
-            &discovery,
-            &hardware(),
-            &system,
-            &run.state,
-            Edition::Community,
-        )
-        .unwrap();
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert_eq!(applied_names(&outcome), ["cam"]);
+        assert!(outcome.notes.is_empty(), "{:?}", outcome.notes);
+        assert!(pacman.reinstalled.borrow().is_empty());
+        assert_eq!(cam_bytes(&b), before);
+    }
+
+    // No `-dkms` package in the droplet: the module not built has no repair
+    // step, and the droplet stays listed as applied.
+    #[test]
+    fn test_no_repair_step_without_an_installed_dkms_package() {
+        let b = Bench::new();
+        let w = b.writer();
+        let mut run = start(&b, &w);
+        let pacman = FakePacman::default();
+        let (_, system) = unbuilt_module(&b, &w, &mut run, &pacman, "t-own");
+
+        let planned = plan_on(&b, &run, &system);
+
         assert!(planned.steps.is_empty(), "{:?}", planned.steps);
         assert_eq!(planned.already_applied, ["cam"]);
     }

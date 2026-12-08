@@ -159,6 +159,43 @@ mod tests {
         assert!(!code.contains("env::var"));
     }
 
+    /// The source of `name` in `code`, from the start of `fn name(` to the
+    /// closing brace at the start of a line.
+    fn function<'a>(code: &'a str, name: &str) -> &'a str {
+        let start = code.find(&format!("fn {name}(")).unwrap();
+        let rest = &code[start..];
+        &rest[..rest.find("\n}\n").unwrap()]
+    }
+
+    // The repair by reinstall alone writes nothing: its code applies no
+    // patch or file, records no droplet, takes nothing out and starts no
+    // journal; and the install reaches it from `apply_one`.
+    #[test]
+    fn test_reinstall_repair_writes_nothing() {
+        let code = engine_code();
+        let source = |file: &str| {
+            code.iter()
+                .find(|(path, _)| path.ends_with(file))
+                .map(|(_, text)| text.as_str())
+                .unwrap()
+        };
+        let repair = function(source("/journal.rs"), "reinstall_repair");
+        for forbidden in [
+            "apply_patch",
+            "apply_file",
+            "add_droplet",
+            "save_with",
+            "record_run",
+            "Run::begin",
+            "take_out_old",
+            "writer.replace",
+        ] {
+            assert!(!repair.contains(forbidden), "{forbidden}");
+        }
+        assert!(repair.contains("packages.reinstall("));
+        assert!(function(source("/install.rs"), "apply_one").contains("reinstall_repair"));
+    }
+
     /// The CLI's source files, test modules left out.
     fn cli_code() -> Vec<String> {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../cli/src/cli");

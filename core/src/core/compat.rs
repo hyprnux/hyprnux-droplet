@@ -9,7 +9,10 @@
 //!   [`check_dkms_built`](crate::core::system::check_dkms_built), which the
 //!   install keeps for its own texts;
 //! - [`droplet_compat`]: every code of one applied droplet;
-//! - [`rebuild_packages`]: what to reinstall so that DKMS builds again.
+//! - [`rebuild_packages`]: what to reinstall so that DKMS builds again, the
+//!   `*-dkms` packages only;
+//! - [`repair_packages`]: whether the engine can repair a droplet whose module
+//!   is not built, by reinstalling those packages and nothing else.
 //!
 //! [`CompatReport`] is the document `compat.json`, which the pacman hook
 //! writes next to the operation file so that Settings looks again.
@@ -33,7 +36,9 @@ pub const COMPAT_SCHEMA: u32 = 1;
 #[serde(rename_all = "snake_case")]
 pub enum CompatCode {
     /// A bootable kernel of the series has no DKMS copy of a module: the
-    /// build failed or has not run. Reinstalling the DKMS package repairs it.
+    /// build failed or has not run. Reinstalling its installed `*-dkms`
+    /// packages repairs it (whether the plan has a step for a droplet is
+    /// [`repair_packages`]).
     ModuleNotBuilt,
     /// No bootable kernel is of the series the DKMS package builds for. Only
     /// a new version of that package can help.
@@ -71,7 +76,7 @@ impl CompatCode {
     }
 
     /// True when the engine can repair it on this machine: only a module
-    /// that was not built, by reinstalling its DKMS package. Every other
+    /// that was not built, by reinstalling its installed `*-dkms` packages. Every other
     /// code needs a new package, another kernel or a root step outside the
     /// engine.
     pub fn is_repairable(self) -> bool {
@@ -149,21 +154,32 @@ pub fn droplet_compat(droplet: &Droplet, facts: &SystemFacts) -> Vec<CompatCode>
     codes
 }
 
-/// The packages of `packages` whose reinstall rebuilds the DKMS modules of
-/// `spec`, in their order: those named `*-dkms` (the Arch naming rule for a
-/// DKMS package) and those `spec.skip_when_uncovered` names. When none
-/// matches, every package: a repair must try something rather than nothing.
-pub fn rebuild_packages(packages: &[PackageName], spec: &DkmsBuilt) -> Vec<PackageName> {
-    let dkms: Vec<PackageName> = packages
+/// The packages of `packages` whose reinstall rebuilds DKMS modules, in their
+/// order: those named `*-dkms` (the Arch naming rule for a DKMS package). None
+/// named so: none.
+pub fn rebuild_packages(packages: &[PackageName]) -> Vec<PackageName> {
+    packages
         .iter()
-        .filter(|p| p.as_str().ends_with("-dkms") || spec.skip_when_uncovered.contains(p))
+        .filter(|p| p.as_str().ends_with("-dkms"))
         .cloned()
-        .collect();
-    if dkms.is_empty() {
-        packages.to_vec()
-    } else {
-        dkms
+        .collect()
+}
+
+/// The decision of the reinstall-only repair, taken before anything is touched:
+/// the `*-dkms` packages of `droplet.packages.install` to install again, when the
+/// droplet asks `kernel.dkms_built`, a bootable kernel of its series shows a module
+/// not built ([`CompatCode::ModuleNotBuilt`]), the installed packages could be
+/// read, there is at least one such package and every one is installed. `None`:
+/// no repair step.
+pub fn repair_packages(droplet: &Droplet, facts: &SystemFacts) -> Option<Vec<PackageName>> {
+    let spec = droplet.kernel.as_ref()?.dkms_built.as_ref()?;
+    if dkms_compat(spec, facts) != Some(CompatCode::ModuleNotBuilt) {
+        return None;
     }
+    let installed = facts.packages.as_ref().ok()?;
+    let again = rebuild_packages(&droplet.packages.install);
+    let ready = !again.is_empty() && again.iter().all(|p| installed.contains(p.as_str()));
+    ready.then_some(again)
 }
 
 /// One droplet of the report and why it may not work.
@@ -475,8 +491,8 @@ mod tests {
         assert!(serde_json::from_str::<CompatCode>("\"package_present\"").is_err());
     }
 
-    // The packages that rebuild: `*-dkms` names, then those the spec
-    // names for the uncovered case, in the order given; none of them: all.
+    // The packages that rebuild: `*-dkms` names only, in the order given;
+    // none named so: none, never a fallback to every package.
     #[test]
     fn test_rebuild_packages() {
         let packages = [
@@ -486,31 +502,74 @@ mod tests {
             package("t-more-dkms"),
         ];
         assert_eq!(
-            rebuild_packages(&packages, &spec()),
+            rebuild_packages(&packages),
             [package("t-camera-dkms"), package("t-more-dkms")]
         );
+        let plain = [package("t-stack"), package("t-driver")];
+        assert!(rebuild_packages(&plain).is_empty());
+        // `skip_when_uncovered` is not a selector any more.
         let skipping = droplet(
-            "packages:\n  install: [t-stack, t-driver]\nkernel:\n  dkms_built:\n    \
+            "packages:\n  install: [t-driver, t-stack, t-camera-dkms]\nkernel:\n  dkms_built:\n    \
              series: \"7.3\"\n    modules: [hm1092]\n    skip_when_uncovered: [t-driver]\n",
         );
-        let skipping = skipping.kernel.unwrap().dkms_built.unwrap();
-        let plain = [package("t-stack"), package("t-driver")];
-        assert_eq!(rebuild_packages(&plain, &skipping), [package("t-driver")]);
-        let mixed = [
-            package("t-driver"),
-            package("t-stack"),
-            package("t-camera-dkms"),
-        ];
         assert_eq!(
-            rebuild_packages(&mixed, &skipping),
-            [package("t-driver"), package("t-camera-dkms")]
+            rebuild_packages(&skipping.packages.install),
+            [package("t-camera-dkms")]
         );
-        // Nothing matches: a repair tries every package.
+        assert!(rebuild_packages(&[]).is_empty());
+    }
+
+    /// A droplet that installs `install` and asks the DKMS module.
+    fn stacked(install: &str) -> Droplet {
+        droplet(&format!("packages:\n  install: [{install}]\n{BUILT}"))
+    }
+
+    fn with_packages(mut facts: SystemFacts, names: &[&str]) -> SystemFacts {
+        facts.packages = Ok(names.iter().map(|n| n.to_string()).collect());
+        facts
+    }
+
+    // The repair by reinstall: the `*-dkms` packages to install again, only
+    // when the module is not built, there is one and all are installed.
+    #[test]
+    fn test_repair_packages() {
+        let missing = || facts(vec![kernel("7.3.6-arch1-2", Some(""))]);
+        let installed = |names: &[&str]| with_packages(missing(), names);
+        let cam = stacked("t-stack, t-camera-dkms");
         assert_eq!(
-            rebuild_packages(&plain, &spec()),
-            [package("t-stack"), package("t-driver")]
+            repair_packages(&cam, &installed(&["t-stack", "t-camera-dkms"])),
+            Some(vec![package("t-camera-dkms")])
         );
-        assert!(rebuild_packages(&[], &spec()).is_empty());
+        // The package is not installed.
+        assert_eq!(repair_packages(&cam, &installed(&["t-stack"])), None);
+        // Two `-dkms` packages, one not installed.
+        let two = stacked("t-camera-dkms, t-more-dkms");
+        assert_eq!(repair_packages(&two, &installed(&["t-camera-dkms"])), None);
+        assert_eq!(
+            repair_packages(&two, &installed(&["t-camera-dkms", "t-more-dkms"])),
+            Some(vec![package("t-camera-dkms"), package("t-more-dkms")])
+        );
+        // No `-dkms` package.
+        let plain = stacked("t-stack, t-driver");
+        assert_eq!(
+            repair_packages(&plain, &installed(&["t-stack", "t-driver"])),
+            None
+        );
+        // The installed packages could not be read.
+        let mut unread = missing();
+        unread.packages = Err("database gone".to_string());
+        assert_eq!(repair_packages(&cam, &unread), None);
+        // The module is built, the series is not covered, no module asked.
+        let both = ["t-stack", "t-camera-dkms"];
+        let built = facts(vec![kernel("7.3.6-arch1-2", Some(DKMS))]);
+        assert_eq!(repair_packages(&cam, &with_packages(built, &both)), None);
+        let other = facts(vec![kernel("7.4.1-arch1-1", Some(""))]);
+        assert_eq!(repair_packages(&cam, &with_packages(other, &both)), None);
+        let asks_nothing = droplet("packages:\n  install: [t-camera-dkms]\n");
+        assert_eq!(
+            repair_packages(&asks_nothing, &installed(&["t-camera-dkms"])),
+            None
+        );
     }
 
     // The report has the keys of the document in their order, a time in
