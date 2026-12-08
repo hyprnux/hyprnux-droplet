@@ -79,6 +79,14 @@ impl PayloadAccess {
     /// Reads `droplet.yaml` again from the same folder and checks it is
     /// still the one planned: changed, missing or refused → error.
     pub fn check_yaml(&self) -> Result<(), DropletError> {
+        self.yaml_bytes().map(drop)
+    }
+
+    /// Reads `droplet.yaml` again from the same folder and hands its bytes
+    /// on, once they are checked to be the ones planned: changed, missing
+    /// or refused → error. The publication tool takes the bytes of its
+    /// manifest from here, so that what it hashes is what discovery read.
+    pub fn yaml_bytes(&self) -> Result<Vec<u8>, DropletError> {
         let refuse = |reason: String| DropletError::PayloadRefused {
             path: format!("droplet.yaml of droplet '{}'", self.droplet),
             reason,
@@ -90,7 +98,7 @@ impl PayloadAccess {
                 "it changed since the plan: nothing is installed".to_string(),
             ));
         }
-        Ok(())
+        Ok(bytes)
     }
 
     /// Reads the payload `rel` of the droplet, by the rules of this module.

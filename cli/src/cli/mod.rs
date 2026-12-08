@@ -1,6 +1,7 @@
 use clap::Subcommand;
 
 pub mod actions;
+pub mod catalog;
 pub mod compat;
 pub mod dry_run;
 pub mod info;
@@ -87,6 +88,24 @@ pub enum Commands {
         hide = true
     )]
     Resume,
+    #[command(
+        about = "Build and check a publication of the droplet catalogue (publishing tool)",
+        hide = true
+    )]
+    Catalog {
+        #[command(subcommand)]
+        action: CatalogCommands,
+    },
+}
+
+/// `catalog`: the publisher's side. Both verbs only read what they are given
+/// and write into the folder named, never the machine: no root.
+#[derive(Subcommand)]
+pub enum CatalogCommands {
+    #[command(about = "Write the unsigned index and the objects of a new series")]
+    Build(catalog::BuildArgs),
+    #[command(about = "Check a publication folder the way a machine will")]
+    Check(catalog::CheckArgs),
 }
 
 /// `op`: one change for the Settings app. The one that holds the run lock
@@ -161,7 +180,8 @@ pub fn requires_root(command: &Commands, dry_run: bool) -> bool {
         | Commands::Plan { .. }
         | Commands::Validate { .. }
         | Commands::Inventory { .. }
-        | Commands::CheckCompat { .. } => false,
+        | Commands::CheckCompat { .. }
+        | Commands::Catalog { .. } => false,
         Commands::Repo { .. }
         | Commands::Enable { .. }
         | Commands::Disable { .. }
@@ -263,6 +283,10 @@ pub fn execute(command: Commands, dry_run: bool, json: bool) -> anyhow::Result<(
         }
         Commands::Op { action } => op::cmd_op(action),
         Commands::Resume => op::cmd_resume(),
+        Commands::Catalog { .. } if dry_run => {
+            anyhow::bail!("catalog writes only the folder it is given: it takes no --dry-run")
+        }
+        Commands::Catalog { action } => catalog::cmd_catalog(action),
     }
 }
 
@@ -333,6 +357,7 @@ mod tests {
             Commands::CheckCompat { .. } => 12,
             Commands::Op { .. } => 13,
             Commands::Resume => 14,
+            Commands::Catalog { .. } => 15,
         }
     }
 
@@ -393,6 +418,17 @@ mod tests {
                 true,
             ),
             (Commands::Resume, true, true),
+            (
+                Commands::Catalog {
+                    action: CatalogCommands::Check(catalog::CheckArgs {
+                        dir: PathBuf::from("/d"),
+                        anchors: None,
+                        series: None,
+                    }),
+                },
+                false,
+                false,
+            ),
         ];
         let mut numbers: Vec<usize> = cases.iter().map(|(c, _, _)| number(c)).collect();
         numbers.sort_unstable();
@@ -527,6 +563,169 @@ mod tests {
             },
         ] {
             let error = refuse_read_flags(&read).unwrap_err().to_string();
+            assert!(error.contains("--dry-run"), "{error}");
+        }
+    }
+
+    // The command lines of the publishing tool. `build` needs its output
+    // folder and either the droplets or a refresh; `check` its folder; a
+    // promotion is `NAME@VERSION=EDITION`, and community is not one.
+    #[test]
+    fn test_catalog_command_lines() {
+        let build = parse(&[
+            "catalog",
+            "build",
+            "--droplets",
+            "/d",
+            "--previous",
+            "/p",
+            "--out",
+            "/o",
+            "--promote",
+            "camera@2=pro",
+            "--promote",
+            "camera@2=enterprise",
+        ]);
+        match build {
+            Ok(Commands::Catalog {
+                action: CatalogCommands::Build(args),
+            }) => {
+                assert_eq!(args.droplets, Some(PathBuf::from("/d")));
+                assert_eq!(args.previous, Some(PathBuf::from("/p")));
+                assert_eq!(args.out, PathBuf::from("/o"));
+                assert_eq!(args.promote.len(), 2);
+                assert!(!args.refresh);
+            }
+            _ => panic!("build not parsed"),
+        }
+        let refresh = parse(&[
+            "catalog",
+            "build",
+            "--refresh",
+            "--previous",
+            "/p",
+            "--out",
+            "/o",
+        ]);
+        assert!(matches!(
+            refresh,
+            Ok(Commands::Catalog {
+                action: CatalogCommands::Build(catalog::BuildArgs { refresh: true, .. })
+            })
+        ));
+        let check = parse(&[
+            "catalog",
+            "check",
+            "--dir",
+            "/d",
+            "--anchors",
+            "/a",
+            "--series",
+            "1790000000",
+        ]);
+        match check {
+            Ok(Commands::Catalog {
+                action: CatalogCommands::Check(args),
+            }) => {
+                assert_eq!(args.dir, PathBuf::from("/d"));
+                assert_eq!(args.anchors, Some(PathBuf::from("/a")));
+                assert_eq!(args.series, Some(1_790_000_000));
+            }
+            _ => panic!("check not parsed"),
+        }
+        for bad in [
+            &["catalog"][..],
+            &["catalog", "build", "--out", "/o"],
+            &["catalog", "build", "--droplets", "/d"],
+            &["catalog", "build", "--refresh", "--out", "/o"],
+            &[
+                "catalog",
+                "build",
+                "--refresh",
+                "--previous",
+                "/p",
+                "--droplets",
+                "/d",
+                "--out",
+                "/o",
+            ],
+            &[
+                "catalog",
+                "build",
+                "--refresh",
+                "--previous",
+                "/p",
+                "--out",
+                "/o",
+                "--promote",
+                "a@1=pro",
+            ],
+            &[
+                "catalog",
+                "build",
+                "--droplets",
+                "/d",
+                "--out",
+                "/o",
+                "--promote",
+                "a@1=community",
+            ],
+            &[
+                "catalog",
+                "build",
+                "--droplets",
+                "/d",
+                "--out",
+                "/o",
+                "--promote",
+                "a=pro",
+            ],
+            &[
+                "catalog",
+                "build",
+                "--droplets",
+                "/d",
+                "--out",
+                "/o",
+                "--promote",
+                "A@1=pro",
+            ],
+            &["catalog", "check"],
+            &["catalog", "check", "--dir", "/d", "--series", "x"],
+            &["catalog", "sign"],
+        ] {
+            match parse(bad) {
+                Err(error) => assert_eq!(error.exit_code(), 2, "{bad:?}"),
+                Ok(_) => panic!("{bad:?} accepted"),
+            }
+        }
+    }
+
+    // `catalog` is for the publishing tool, not for a person.
+    #[test]
+    fn test_catalog_is_hidden() {
+        use clap::CommandFactory;
+        let command = Wrap::command();
+        assert!(command.find_subcommand("catalog").unwrap().is_hide_set());
+    }
+
+    // `--dry-run` never turns `catalog` into a real run by being ignored:
+    // it is refused before anything is read.
+    #[test]
+    fn test_catalog_refuses_dry_run() {
+        for args in [
+            &["catalog", "check", "--dir", "/nowhere"][..],
+            &[
+                "catalog",
+                "build",
+                "--droplets",
+                "/nowhere",
+                "--out",
+                "/nowhere/out",
+            ],
+        ] {
+            let command = parse(args).unwrap_or_else(|_| panic!("{args:?} not parsed"));
+            let error = execute(command, true, false).unwrap_err().to_string();
             assert!(error.contains("--dry-run"), "{error}");
         }
     }

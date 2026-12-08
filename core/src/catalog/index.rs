@@ -171,7 +171,7 @@ pub struct VersionEntry {
 }
 
 /// The position of an edition in the closed list the index sorts by.
-const fn edition_rank(edition: Edition) -> usize {
+pub(crate) const fn edition_rank(edition: Edition) -> usize {
     match edition {
         Edition::Community => 0,
         Edition::Pro => 1,
