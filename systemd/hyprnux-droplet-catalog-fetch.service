@@ -1,0 +1,99 @@
+# hyprnux-droplet-catalog-fetch.service: asks the catalogue server for the
+# signed index of droplets and the files it names, with no privilege.
+#
+# The first half of the two-step intake of the catalogue. This unit is the
+# only one that talks to the network, and it is the least trusted code of the
+# machine: it runs as a user that owns nothing (hyprnux-droplet-fetch, made
+# by sysusers.d), writes only into its own runtime folder, and nothing it
+# writes counts. The second half, hyprnux-droplet-catalog-admit.service,
+# reads that folder as root with no network, checks every byte again and
+# only then writes the store.
+#
+# Started on demand, never at boot and never by a timer: by the pacman hook
+# after a system update (hooks/hyprnux-droplet-catalog.hook), by the
+# first-boot script before it reads the plan, and by `hyprnux-droplet op
+# sync` (Settings' "Check now") and `hyprnux-droplet catalog refresh`. It
+# has no [Install] section on purpose. When the automatic search is off in
+# /etc/hyprnux/droplets/catalog.toml the process ends at once with the word
+# `off`.
+#
+# Always ends with success once it has written its word (`ok`, `unchanged`,
+# `unreachable`, `http-error`, `too-large`, `bad-signature`, `off`): a day
+# without network is a result, not a failure, so the machine is never marked
+# degraded for it. Whatever the end, the admission unit is started next
+# (OnSuccess= and OnFailure=): when the fetch could not leave its word, the
+# admission records `fetch-failed` instead of leaving the last status in
+# place.
+#
+# When it runs: once the first-boot assistant is done (the same marker as the
+# first-boot unit) and never in the live ISO (/run/archiso). It waits for the
+# network and for the clock (time-sync.target): the signature and the dates
+# of an index are only worth checking with a clock that is set. It does not
+# carry the first-boot unit's own marker: a machine whose droplets are all
+# applied still looks for the catalogue.
+#
+# RuntimeDirectory= is the folder the admission reads (FETCH_DIR in
+# core/src/catalog/admit.rs, /run/hyprnux-droplet-catalog): a tmpfs folder of
+# this user, mode 0700. RuntimeDirectoryPreserve=yes keeps it after the unit
+# ends, since the admission unit starts when this one ends and would find it
+# gone otherwise; the process empties it at the start of every pass, and a
+# restart clears it.
+#
+# Hardening. The unit starts two programs (curl and gpgv, through the engine,
+# with a fixed argument list and a cleared environment) and needs read access
+# to /etc/hyprnux/droplets/catalog.toml, the anchors and the store, which the
+# strict file system leaves readable. LimitFSIZE= is the size of the largest
+# file the process writes: the index, at most 1 MiB (MAX_INDEX_BYTES); every
+# other object is smaller (a droplet file at most 256 KiB, a payload at most
+# 64 KiB, a manifest at most 16 KiB), so 2M is a bound above the largest cap.
+# MemoryMax= has to cover the pages of the runtime folder too, which are
+# charged to the unit: a publication is at most 64 MiB (MAX_TOTAL_BYTES), and
+# curl and gpgv take a few more. TimeoutStartSec= is above what the bounded
+# transfers need (each one has its own connect and total time, in curl.rs)
+# and ends a pass that never ends.
+
+[Unit]
+Description=Fetch the signed catalogue of droplets (no privilege)
+ConditionPathExists=/etc/hyprnux/.first-boot-done
+ConditionPathExists=!/run/archiso
+Wants=network-online.target
+After=network-online.target time-sync.target
+OnSuccess=hyprnux-droplet-catalog-admit.service
+OnFailure=hyprnux-droplet-catalog-admit.service
+
+[Service]
+Type=oneshot
+User=hyprnux-droplet-fetch
+Group=hyprnux-droplet-fetch
+ExecStart=/usr/bin/hyprnux-droplet catalog fetch
+Environment=PATH=/usr/bin LC_ALL=C
+RuntimeDirectory=hyprnux-droplet-catalog
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+UMask=0077
+LimitFSIZE=2M
+MemoryMax=256M
+TimeoutStartSec=15min
+SyslogLevelPrefix=yes

@@ -104,7 +104,9 @@ pub enum Commands {
 /// so they are for the user who publishes. The machine's side is `fetch`,
 /// which runs as an unprivileged user and fills the fetch folder; `admit`,
 /// which takes that folder into the store as root; `auto` and `source`, which
-/// write `catalog.toml` as root; and `status`, which only reads.
+/// write `catalog.toml` as root; `refresh`, which runs the fetch unit and then
+/// the admission unit as root and shows the status; and `status`, which only
+/// reads.
 #[derive(Subcommand)]
 pub enum CatalogCommands {
     #[command(about = "Write the unsigned index and the objects of a new series")]
@@ -122,6 +124,8 @@ pub enum CatalogCommands {
     },
     #[command(about = "Choose the source of the catalogue (root)")]
     Source(catalog::SourceArgs),
+    #[command(about = "Fetch and admit the catalogue now, then show the result (root)")]
+    Refresh,
     #[command(about = "Show the catalogue: its configuration, series and last check")]
     Status,
 }
@@ -139,6 +143,8 @@ pub enum OpCommands {
     Remove { name: String },
     #[command(about = "Undo the last install")]
     Undo,
+    #[command(about = "Fetch and admit the droplet catalogue now")]
+    Sync,
     #[command(about = "Close an operation file still running for a gone process (ExecStopPost)")]
     Finish,
 }
@@ -187,7 +193,8 @@ pub enum LocalCommands {
 /// `install --dry-run` only reads: it needs no root. Every other mutation
 /// command does, dry run or not. `inventory` only reads too: Settings runs it
 /// as the user. `op` and `resume` change the machine and need root. So do the
-/// verbs of `catalog` that write the machine: `admit`, `auto` and `source`.
+/// verbs of `catalog` that write the machine: `admit`, `auto`, `source` and
+/// `refresh`, which starts the two units.
 /// `catalog fetch` never asks for root: it runs as the user of its unit. The match
 /// names every command, with no catch-all, so that a command added later
 /// cannot slip through without a root check: it does not compile until it is
@@ -202,9 +209,10 @@ pub fn requires_root(command: &Commands, dry_run: bool) -> bool {
         | Commands::Inventory { .. }
         | Commands::CheckCompat { .. } => false,
         Commands::Catalog { action } => match action {
-            CatalogCommands::Admit | CatalogCommands::Auto { .. } | CatalogCommands::Source(_) => {
-                true
-            }
+            CatalogCommands::Admit
+            | CatalogCommands::Auto { .. }
+            | CatalogCommands::Source(_)
+            | CatalogCommands::Refresh => true,
             CatalogCommands::Build(_)
             | CatalogCommands::Check(_)
             | CatalogCommands::Fetch(_)
@@ -431,9 +439,9 @@ mod tests {
         assert!(parse(&["catalog", "admit", "extra"]).is_err());
     }
 
-    // `auto` and `source` write `catalog.toml`: they need root, dry run or
-    // not. `fetch` runs as the user of its unit and `status` only reads: they
-    // never ask for root.
+    // `auto` and `source` write `catalog.toml`, and `refresh` starts the two
+    // units: they need root, dry run or not. `fetch` runs as the user of its
+    // unit and `status` only reads: they never ask for root.
     #[test]
     fn test_catalog_config_verbs_need_root_and_fetch_and_status_do_not() {
         for line in [
@@ -446,6 +454,7 @@ mod tests {
                 "https://example.test/c/",
                 "--developer",
             ],
+            &["catalog", "refresh"],
         ] {
             let command = parse(line).ok().unwrap();
             assert!(requires_root(&command, false), "{line:?}");
@@ -512,6 +521,14 @@ mod tests {
                 action: CatalogCommands::Status
             })
         ));
+        assert!(matches!(
+            parse(&["catalog", "refresh"]),
+            Ok(Commands::Catalog {
+                action: CatalogCommands::Refresh
+            })
+        ));
+        assert!(parse(&["catalog", "refresh", "extra"]).is_err());
+        assert!(parse(&["catalog", "refresh", "--force"]).is_err());
         for bad in [
             &["catalog", "auto"][..],
             &["catalog", "auto", "maybe"],
@@ -677,6 +694,12 @@ mod tests {
                 action: OpCommands::Finish
             })
         ));
+        assert!(matches!(
+            parse(&["op", "sync"]),
+            Ok(Commands::Op {
+                action: OpCommands::Sync
+            })
+        ));
         assert!(matches!(parse(&["resume"]), Ok(Commands::Resume)));
         assert!(matches!(
             parse(&["op", "install", "../X y"]),
@@ -688,7 +711,7 @@ mod tests {
             &["op"][..],
             &["op", "install"],
             &["op", "remove"],
-            &["op", "sync"],
+            &["op", "sync", "x"],
             &["op", "bogus"],
             &["op", "undo", "x"],
             &["op", "finish", "x"],

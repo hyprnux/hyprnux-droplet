@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Static checks of the first-boot unit of hyprnux-droplet, of the
-# PKGBUILD lines that install it and of the paths its script shares with the
-# unit and the engine. It only reads files: bash and grep, no systemd, no
+# Static checks of the first-boot unit of hyprnux-droplet, of the units, the
+# user and the hook of the catalogue fetch, of the PKGBUILD lines that
+# install them and of the paths the scripts share with the units and the
+# engine. It only reads files: bash and grep, no systemd, no
 # docker, safe to run anywhere. One FAIL line per problem, one ok line per
 # group of checks, a non-zero exit when anything failed.
 #
@@ -223,6 +224,213 @@ grep -qF 'install -Dm644 tmpfiles.d/hyprnux-droplet.conf "$pkgdir/usr/lib/tmpfil
     || bad "the PKGBUILD does not install the tmpfiles.d rule in usr/lib/tmpfiles.d"
 fi
 group "tmpfiles.d makes the folder of the operation file, the one the engine writes in"
+
+# --- the catalogue fetch: no privilege, the narrowest unit there is ---
+FETCH=$SD/hyprnux-droplet-catalog-fetch.service
+ADMIT=$SD/hyprnux-droplet-catalog-admit.service
+for line in \
+    'Type=oneshot' \
+    'User=hyprnux-droplet-fetch' \
+    'Group=hyprnux-droplet-fetch' \
+    'ExecStart=/usr/bin/hyprnux-droplet catalog fetch' \
+    'Environment=PATH=/usr/bin LC_ALL=C' \
+    'RuntimeDirectory=hyprnux-droplet-catalog' \
+    'RuntimeDirectoryMode=0700' \
+    'RuntimeDirectoryPreserve=yes' \
+    'ConditionPathExists=/etc/hyprnux/.first-boot-done' \
+    'ConditionPathExists=!/run/archiso' \
+    'Wants=network-online.target' \
+    'After=network-online.target time-sync.target' \
+    'OnSuccess=hyprnux-droplet-catalog-admit.service' \
+    'OnFailure=hyprnux-droplet-catalog-admit.service' \
+    'ProtectSystem=strict' \
+    'ProtectHome=yes' \
+    'PrivateTmp=yes' \
+    'PrivateDevices=yes' \
+    'NoNewPrivileges=yes' \
+    'CapabilityBoundingSet=' \
+    'RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX' \
+    'RestrictNamespaces=yes' \
+    'SystemCallArchitectures=native' \
+    'SystemCallFilter=@system-service' \
+    'ProtectKernelTunables=yes' \
+    'ProtectKernelModules=yes' \
+    'ProtectKernelLogs=yes' \
+    'ProtectClock=yes' \
+    'ProtectControlGroups=yes' \
+    'ProtectHostname=yes' \
+    'ProtectProc=invisible' \
+    'ProcSubset=pid' \
+    'LockPersonality=yes' \
+    'MemoryDenyWriteExecute=yes' \
+    'RestrictRealtime=yes' \
+    'RestrictSUIDSGID=yes' \
+    'UMask=0077'; do
+    need "$FETCH" "$line"
+done
+group "the fetch unit runs as its own user, one-shot, with the first-boot unit's conditions and the whole hardening"
+
+# The bounds: a file size above the largest cap of the fetch (the index), a
+# memory limit that holds a whole publication in the runtime folder, and a
+# start time limit that is not infinity.
+fsize=$(active "$FETCH" | sed -n 's/^LimitFSIZE=//p')
+case $fsize in
+    [0-9]*M) (( ${fsize%M} >= 2 )) || bad "LimitFSIZE=$fsize is not above the index cap of 1 MiB" ;;
+    *) bad "LimitFSIZE is not set in MiB (got '${fsize:-nothing}')" ;;
+esac
+grep -qF 'pub const MAX_INDEX_BYTES: usize = 1 << 20;' "$PKG/core/src/catalog/index.rs" \
+    || bad "the index cap the fetch unit's LimitFSIZE was sized for is no longer 1 MiB"
+grep -qF 'pub const MAX_STORE_BYTES: u64 = 64 << 20;' "$PKG/core/src/catalog/store.rs" \
+    || bad "the publication cap the fetch unit's MemoryMax was sized for is no longer 64 MiB"
+memory=$(active "$FETCH" | sed -n 's/^MemoryMax=//p')
+case $memory in
+    [0-9]*M) (( ${memory%M} >= 128 )) || bad "MemoryMax=$memory cannot hold a publication of 64 MiB and the programs" ;;
+    [0-9]*G) ;;
+    *) bad "MemoryMax is not bounded in M or G (got '${memory:-nothing}')" ;;
+esac
+timeout_start=$(active "$FETCH" | sed -n 's/^TimeoutStartSec=//p')
+[[ $timeout_start =~ ^[0-9]+(s|min)$ ]] || bad "TimeoutStartSec of the fetch unit is not a bound (got '${timeout_start:-nothing}')"
+group "the fetch unit's size, memory and start-time bounds are set and fit the caps of the fetch"
+
+# The runtime folder is the one the admission reads, and the user is the one
+# sysusers.d makes.
+fetch_dir=$(sed -n 's/^pub const FETCH_DIR: &str = "\(.*\)";$/\1/p' "$PKG/core/src/catalog/admit.rs")
+runtime=$(active "$FETCH" | sed -n 's/^RuntimeDirectory=//p')
+if [[ -z $fetch_dir || $fetch_dir != "/run/$runtime" ]]; then
+    bad "the fetch unit's RuntimeDirectory (/run/${runtime:-nothing}) is not the engine's FETCH_DIR (${fetch_dir:-nothing})"
+fi
+SYSUSERS=$PKG/sysusers.d/hyprnux-droplet.conf
+fetch_user=$(active "$FETCH" | sed -n 's/^User=//p')
+if [[ $(active "$SYSUSERS") != 'u hyprnux-droplet-fetch - "Hyprnux droplet catalogue fetch" /var/empty /usr/bin/nologin' ]]; then
+    bad "hyprnux-droplet.conf (sysusers.d) must hold exactly the line that makes the fetch user, with no shell and /var/empty as its home"
+fi
+[[ $(active "$SYSUSERS" | awk '{print $2}') == "$fetch_user" ]] \
+    || bad "the sysusers.d user is not the fetch unit's User="
+group "the fetch unit's runtime folder is the engine's FETCH_DIR, and its user is made by sysusers.d with no shell"
+
+# Started on demand and not installed: nothing starts it by itself, and the
+# unit never restarts or stays active.
+for unit_file in "$FETCH" "$ADMIT"; do
+    if active "$unit_file" | grep -qE '^\[Install\]|^(Restart|RemainAfterExit)='; then
+        bad "$(basename "$unit_file") is installed, restarts itself or stays active"
+    fi
+done
+if compgen -G "$SD/*.timer" > /dev/null; then
+    bad "a timer starts a unit: the catalogue is looked for after an update, never by a timer"
+fi
+group "the catalogue units have no [Install], no restart and no timer"
+
+# --- the catalogue admission: root, but with no network and one capability ---
+for line in \
+    'Type=oneshot' \
+    'ExecStart=/usr/bin/hyprnux-droplet catalog admit' \
+    'Environment=PATH=/usr/bin LC_ALL=C' \
+    'ConditionPathExists=/etc/hyprnux/.first-boot-done' \
+    'ConditionPathExists=!/run/archiso' \
+    'CapabilityBoundingSet=CAP_DAC_READ_SEARCH' \
+    'PrivateNetwork=yes' \
+    'RestrictAddressFamilies=AF_UNIX' \
+    'ProtectSystem=strict' \
+    'ProtectHome=yes' \
+    'PrivateTmp=yes' \
+    'PrivateDevices=yes' \
+    'NoNewPrivileges=yes' \
+    'RestrictNamespaces=yes' \
+    'SystemCallArchitectures=native' \
+    'SystemCallFilter=@system-service' \
+    'ProtectKernelTunables=yes' \
+    'ProtectKernelModules=yes' \
+    'ProtectKernelLogs=yes' \
+    'ProtectClock=yes' \
+    'ProtectControlGroups=yes' \
+    'ProtectHostname=yes' \
+    'ProtectProc=invisible' \
+    'ProcSubset=pid' \
+    'LockPersonality=yes' \
+    'MemoryDenyWriteExecute=yes' \
+    'RestrictRealtime=yes' \
+    'RestrictSUIDSGID=yes' \
+    'UMask=0077'; do
+    need "$ADMIT" "$line"
+done
+if active "$ADMIT" | grep -qE '^(User|Group|DynamicUser)='; then
+    bad "the admission unit runs as someone other than root"
+fi
+if active "$ADMIT" | grep -E '^(AmbientCapabilities|CapabilityBoundingSet)=' | grep -vxF 'CapabilityBoundingSet=CAP_DAC_READ_SEARCH' | grep -q .; then
+    bad "the admission unit asks for a capability other than CAP_DAC_READ_SEARCH"
+fi
+grep -qF 'confirmed by a real run' "$ADMIT" || bad "the admission unit does not say that its capability is yet to be confirmed by a real run"
+timeout_admit=$(active "$ADMIT" | sed -n 's/^TimeoutStartSec=//p')
+[[ $timeout_admit =~ ^[0-9]+(s|min)$ ]] || bad "TimeoutStartSec of the admission unit is not a bound (got '${timeout_admit:-nothing}')"
+group "the admission unit is root with one capability, no network and the same hardening"
+
+# The folders the admission names are the engine's: the store it writes, the
+# folder of the operation file and the fetch folder (read only).
+store_dir=$(sed -n 's/^pub const STORE_DIR: &str = "\(.*\)";$/\1/p' "$PKG/core/src/catalog/store.rs")
+state_dir=$(active "$ADMIT" | sed -n 's/^StateDirectory=//p')
+if [[ -z $store_dir || $store_dir != "/var/lib/$state_dir" ]]; then
+    bad "the admission unit's StateDirectory (/var/lib/${state_dir:-nothing}) is not the engine's STORE_DIR (${store_dir:-nothing})"
+fi
+need "$ADMIT" 'ReadWritePaths=-/run/hyprnux-droplet'
+need "$ADMIT" "ReadOnlyPaths=-$fetch_dir"
+group "the admission unit writes the store and the folder of the operation file, and only reads the fetch folder"
+
+# --- the hook that looks for the catalogue after a system update ---
+HOOK=$PKG/hooks/hyprnux-droplet-catalog.hook
+for line in \
+    '[Trigger]' \
+    'Operation = Upgrade' \
+    'Type = Package' \
+    'Target = *' \
+    '[Action]' \
+    'When = PostTransaction' \
+    'Exec = /usr/bin/systemctl start --no-block hyprnux-droplet-catalog-fetch.service'; do
+    need "$HOOK" "$line"
+done
+if active "$HOOK" | grep -qE '^Operation = (Install|Remove)$'; then
+    bad "the catalogue hook runs for an install or a removal: it looks for the catalogue after an update only"
+fi
+active "$HOOK" | grep -qE '^Description = .' || bad "the catalogue hook has no description"
+group "the hook starts the fetch, without waiting, at the end of a system update only"
+
+# --- the first-boot script asks for the catalogue before each plan read ---
+grep -qxF 'CATALOG_UNITS=(hyprnux-droplet-catalog-fetch.service hyprnux-droplet-catalog-admit.service)' "$SCRIPT" \
+    || bad "the script does not name the fetch unit and then the admission unit"
+for unit_file in "$FETCH" "$ADMIT"; do
+    grep -qF "$(basename "$unit_file")" <<< "$(grep -F 'CATALOG_UNITS=(' "$SCRIPT")" \
+        || bad "the script does not start $(basename "$unit_file")"
+done
+grep -qF 'timeout --kill-after=5 "$CATALOG_WAIT" systemctl start "$unit" > /dev/null 2>&1 || code=$?' "$SCRIPT" \
+    || bad "the script does not start each catalogue unit under a time limit, with its failure kept from stopping it"
+if [[ $(grep -c '^fetch_catalog$' "$SCRIPT") != 2 ]] || [[ $(grep -A1 '^fetch_catalog$' "$SCRIPT" | grep -c '^read_plan$') != 2 ]]; then
+    bad "the script does not ask for the catalogue right before each of its two plan reads"
+fi
+if grep -vE '^[[:space:]]*#' "$SCRIPT" | grep -E 'fetch_catalog|catalog' | grep -E '\b(run_failed|bump|exit [1-9])' | grep -q .; then
+    bad "a failed catalogue unit stops or counts against the script"
+fi
+group "the script starts the fetch and the admission, each under a time limit, before each plan read, and goes on when one fails"
+
+# --- the package installs the catalogue units, the user and the hook ---
+if (( have_recipe )); then
+for unit_name in hyprnux-droplet-catalog-fetch.service hyprnux-droplet-catalog-admit.service; do
+    grep -qF "systemd/$unit_name" "$PKGBUILD" \
+        || bad "the PKGBUILD does not install $unit_name"
+    grep -qF "\"\$pkgdir/usr/lib/systemd/system/$unit_name\"" "$PKGBUILD" \
+        || bad "the PKGBUILD installs $unit_name elsewhere than usr/lib/systemd/system"
+    if grep -qE "wants/$unit_name" "$PKGBUILD"; then
+        bad "the PKGBUILD enables $unit_name: it is started on demand, never by a link"
+    fi
+done
+grep -qF 'sysusers.d/hyprnux-droplet.conf' "$PKGBUILD" \
+    || bad "the PKGBUILD does not install sysusers.d/hyprnux-droplet.conf"
+grep -qF '"$pkgdir/usr/lib/sysusers.d/hyprnux-droplet.conf"' "$PKGBUILD" \
+    || bad "the PKGBUILD installs the sysusers.d file elsewhere than usr/lib/sysusers.d"
+grep -qF 'hooks/hyprnux-droplet-catalog.hook' "$PKGBUILD" \
+    || bad "the PKGBUILD does not install the catalogue hook"
+grep -qF '"$pkgdir/usr/share/libalpm/hooks/hyprnux-droplet-catalog.hook"' "$PKGBUILD" \
+    || bad "the PKGBUILD installs the catalogue hook elsewhere than usr/share/libalpm/hooks"
+group "the package installs the catalogue units, their user and the hook, and enables nothing"
+fi
 
 (( have_recipe )) || echo "skipped: hyprnux-packages/hyprnux-droplet/PKGBUILD is only in the Hyprnux meta repository" >&2
 exit $(( fail > 0 ))

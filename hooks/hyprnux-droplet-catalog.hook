@@ -1,0 +1,14 @@
+# Looks for the signed catalogue of droplets after a system update, so that a
+# machine learns of a new or a withdrawn droplet when its owner updates it,
+# and never by a timer. `--no-block`: the transaction does not wait for the
+# network. The fetch ends at once when the automatic search is off
+# (catalog.toml), so the hook needs no condition of its own.
+[Trigger]
+Operation = Upgrade
+Type = Package
+Target = *
+
+[Action]
+Description = Looking for the droplet catalogue...
+When = PostTransaction
+Exec = /usr/bin/systemctl start --no-block hyprnux-droplet-catalog-fetch.service

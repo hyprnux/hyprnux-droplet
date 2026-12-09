@@ -53,9 +53,10 @@ All words in closed lists are written in snake_case.
 | Operation file `step` | `queued`, `planning`, `applying`, `removing`, `fetching`, `finishing`, `null` | No text |
 | Operation file `result` | `ok`, `partial`, `busy`, `not_applicable`, `refused`, `failed`, `interrupted`, `null` | As `failed` |
 
-The `catalog.state` row, the `sync` verb, the `fetching` step and the reserved
-values of `blocked[]` name what later versions of the engine may add without a
-new schema; the engine does not produce them yet. Of the `compat[]` codes only
+The `catalog.state` row and the reserved values of `blocked[]` name what later
+versions of the engine may add without a new schema; the engine does not
+produce them yet. The `sync` verb and the `fetching` step are produced since
+`op sync` exists (section 4). Of the `compat[]` codes only
 `module_not_built` can be repaired by installing the droplet again; every other
 code, and any code a reader does not know, is not repairable and gets a
 generic text. The texts shown for the codes belong to the Settings page the
@@ -365,10 +366,10 @@ a single JSON object, the keys always in this order:
 |-----|------|---------|
 | `schema` | integer | `1`. |
 | `id` | string | 32 lower-case hex digits, new for each operation. |
-| `verb` | string | `install`, `remove`, `undo` (`sync` is reserved). |
-| `name` | string or `null` | The droplet asked for, as typed (cut to 64 characters); `null` for `undo`. |
+| `verb` | string | `install`, `remove`, `undo` or `sync`. |
+| `name` | string or `null` | The droplet asked for, as typed (cut to 64 characters); `null` for `undo` and `sync`. |
 | `state` | string | `running`, `done` or `failed`. |
-| `step` | string or `null` | `queued`, `planning`, `applying`, `removing`, `finishing` (`fetching` is reserved); `null` once the operation has ended. |
+| `step` | string or `null` | `queued`, `planning`, `applying`, `removing`, `fetching` (the step of `sync`), `finishing`; `null` once the operation has ended. |
 | `progress` | object or `null` | `{"done": n, "total": m}`: the droplets of the run handled so far, out of all of them. `null` until the run is planned. There is no percentage: a package build has no known length. |
 | `droplets` | array of strings | The droplets the run handles, in order; empty until the run is planned. For `install` they include the required droplets, which come first. |
 | `pid` | integer | The process id of `op`, the main process of its unit. |
@@ -436,6 +437,7 @@ All of them need root and none of them takes an option.
 | `/usr/bin/hyprnux-droplet op install <name>` | Installs `<name>` and the droplets it requires, and writes the file from the first moment to the last. Also the way to retry a `partial` droplet. |
 | `/usr/bin/hyprnux-droplet op remove <name>` | Disables `<name>`. Refused (`refused`) when it is not applied or when an applied or partial droplet requires it. |
 | `/usr/bin/hyprnux-droplet op undo` | Reverts the last install, as `undo` does (the `last_run` of the inventory says what that is). |
+| `/usr/bin/hyprnux-droplet op sync` | Looks for the signed catalogue of droplets now: starts the fetch unit and then the admission unit, waits for each, and closes the file with a result taken from the admission's status (see "`op sync`" below). It takes no name and changes no droplet. This is what the Settings page's "Check now" runs, and the only thing it has to run. |
 | `/usr/bin/hyprnux-droplet op finish` | For `ExecStopPost`, which runs once `op` has ended. Does nothing when the file is already closed, or when it says `running` for a process that is still alive (a run that goes on). When it says `running` for a process that is gone, closes it as `failed` with `result: interrupted` and `finished_at`. Never touches the journal and always exits 0. |
 | `/usr/bin/hyprnux-droplet resume` | For `hyprnux-droplet-resume.service`: replays the journal a cut left, if there is one, otherwise says so and does nothing. |
 
@@ -467,6 +469,12 @@ Rules for `op`:
   progress end, then goes back as it does for any failed run, and the result
   is `interrupted`. The unit must send it to `op` alone (`KillMode=mixed`,
   `KillSignal=SIGINT`), never to pacman or its hooks.
+- `op sync` takes no name, so there is no name check: the order is the run
+  lock, then the file (`running`, step `fetching`), as for the others, and
+  `busy` when the lock is held. It holds no shutdown inhibitor and reads no
+  state: a fetch changes no droplet, the store is published by one rename,
+  and a cut sync only has to be made again. It ends with `droplets` empty
+  and `progress` `null`.
 - Exit codes: `0` for `ok` and `not_applicable`, `1` for every other
   result, `2` for a command line the parser does not accept (no file is
   written). Settings reads the file, not the code; `--collect` of the unit
@@ -474,8 +482,58 @@ Rules for `op`:
 - `resume` exits `0` when there was nothing to do or the replay worked, `1`
   otherwise.
 
+### `op sync`
+
+The two units it starts are described under "Units" below. When both have
+ended, `op sync` reads the admission's status (`catalog.json`, next section)
+and closes the file with the result the status word gives:
+
+| Word of the status | `result` |
+|--------------------|----------|
+| `admitted` (a newer series was taken), `unchanged` (nothing newer), `off` (the automatic search is off, so there was nothing to do) | `ok` |
+| `unreachable`, `http-error`, `too-large`, `bad-signature`, `fetch-failed`, `invalid`, `no-anchor`, `stale`, `clock`, `local-not-chosen`, `below-floor`, `bad-files`, `store-full`, `store-error` | `failed` |
+
+The closed result list has no word that says more than `failed`, and the
+reason is in the word, which Settings reads in `catalog.json`. A unit that ended
+with a failure, a status that is missing or cannot be read, and a program that
+could not be started are `failed` too, whatever an older status said. `op
+sync` also prints the word on its standard output. It is `busy` when the run
+lock is held (a change in progress), and `interrupted` when the unit that runs
+it is stopped, as for the others.
+
+### The status of the catalogue
+
+`/run/hyprnux-droplet/catalog.json` is the copy of the store's `status.json`
+that the admission writes as root, under the same folder lock and by the same
+rename as the other files of that folder, after every pass, so that a page
+that watches the folder wakes up. It is one JSON object, at most 4 KiB, with
+these keys:
+
+| Key | Type | Meaning |
+|-----|------|---------|
+| `schema` | integer | `1`. |
+| `last_check` | string | RFC 3339, UTC, whole seconds: when the admission looked. |
+| `outcome` | string | `admitted`, `unchanged`, `unreachable`, `http-error`, `too-large`, `bad-signature`, `off`, `fetch-failed`, `invalid`, `no-anchor`, `stale`, `clock`, `local-not-chosen`, `below-floor`, `bad-files`, `store-full`, `store-error`. A reader that meets another word shows a generic text, as for the other closed lists. |
+| `reason` | string | Only with `invalid`: why the index was refused, from the closed list of the verification. Absent otherwise. |
+| `anchor` | string | The signer of the series now current. Absent when there is none. |
+| `serial` | integer | The series now current. Absent when there is none. |
+
+The file is not an inventory and not the source of truth: after it changes,
+Settings reads `inventory --json` again. It does not exist before the first
+pass of a boot (the folder is made again at every boot), and its absence reads
+as "not checked yet".
+
 ### Units
 
+- `hyprnux-droplet-catalog-fetch.service` and
+  `hyprnux-droplet-catalog-admit.service` (not enabled, no timer): the fetch
+  runs as the user `hyprnux-droplet-fetch`, with no capability, and writes
+  only its own runtime folder; the admission runs as root with no network,
+  checks everything again and writes the store and `catalog.json`. The fetch
+  unit starts the admission when it ends, whatever its end. They are started
+  by a pacman hook after a system update, by the first-boot script, and by
+  `op sync` (or `hyprnux-droplet catalog refresh`, which does the same without
+  a file).
 - `hyprnux-droplet-resume.service` (enabled by the package): runs
   `hyprnux-droplet resume` at boot when `/etc/hyprnux/droplets/journal.yaml`
   exists, after the local filesystems and before the first-boot unit. The

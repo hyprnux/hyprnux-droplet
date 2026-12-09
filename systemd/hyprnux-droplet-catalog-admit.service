@@ -1,0 +1,89 @@
+# hyprnux-droplet-catalog-admit.service: takes what the unprivileged fetch
+# left behind into the store of the catalogue, as root, with no network.
+#
+# The second half of the two-step intake (see
+# hyprnux-droplet-catalog-fetch.service). Nothing the fetch did counts: this
+# unit reads its folder again, checks the signature of the index against the
+# anchors and every digest on the bytes it reads, writes the series with
+# names it builds itself, replaces the pointer by one rename, and writes the
+# status (status.json in the store, and its copy catalog.json in
+# /run/hyprnux-droplet, which wakes the Settings page that watches that
+# folder). gpgv, the only parser of bytes that came from the network that
+# runs as root, therefore runs with no network, no write outside the store
+# and no capability but the one below.
+#
+# Started by the end of the fetch unit (OnSuccess= and OnFailure= there),
+# and by `hyprnux-droplet op sync`, `hyprnux-droplet catalog refresh` and
+# the first-boot script, which start it themselves after the fetch. A start
+# that finds the admission already queued joins it; one that comes after it
+# ended runs it again on the same folder, which finds the same series and
+# says `unchanged`. It has no [Install] section on purpose. A second
+# admission that finds the store locked by the first ends with the exit code
+# 21 (busy) and changes nothing.
+#
+# Same conditions as the fetch unit: never before the first-boot assistant is
+# done, never in the live ISO.
+#
+# CapabilityBoundingSet=CAP_DAC_READ_SEARCH: the fetch folder is the
+# fetch user's, mode 0700, and root without this capability could not open
+# it. The store, the folder of the operation file and the files of the
+# admission belong to root, so no other capability is asked for. This is the
+# design's value and has not been confirmed by a real run yet: if the first
+# run on a machine ends with a permission error on the fetch folder or on a
+# file the admission creates, the set is what to look at first.
+#
+# The folders. ProtectSystem=strict makes the whole tree read-only, so what
+# the admission writes is named: StateDirectory= makes the store
+# (/var/lib/hyprnux/droplet-catalog, mode 0755 as the store expects) when it
+# is missing, which a path in ReadWritePaths= could not, since a path that is
+# not there makes the unit fail before it starts. The folder of the
+# operation file is made at every boot by tmpfiles.d, and the fetch folder
+# is the fetch unit's runtime folder: both are named with a leading "-", so
+# that a missing one is skipped instead of failing the unit (the admission
+# then says `fetch-failed`, or notes that the copy of the status was not
+# written). The fetch folder is read-only here: this unit never changes it.
+#
+# PrivateNetwork=yes and RestrictAddressFamilies=AF_UNIX: no network of any
+# kind. The rest of the hardening is the fetch unit's, except what only fits
+# a unit that talks to the network. UMask=0077 does not affect the store: its
+# modes (0755 for folders, 0644 for files) are set on the descriptors.
+
+[Unit]
+Description=Admit the fetched catalogue of droplets into the store (root, no network)
+ConditionPathExists=/etc/hyprnux/.first-boot-done
+ConditionPathExists=!/run/archiso
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/hyprnux-droplet catalog admit
+Environment=PATH=/usr/bin LC_ALL=C
+StateDirectory=hyprnux/droplet-catalog
+ReadWritePaths=-/run/hyprnux-droplet
+ReadOnlyPaths=-/run/hyprnux-droplet-catalog
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+UMask=0077
+MemoryMax=512M
+TimeoutStartSec=5min
+SyslogLevelPrefix=yes

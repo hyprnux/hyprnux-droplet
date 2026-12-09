@@ -641,6 +641,10 @@ perf report
 
 The package installs a pacman hook that runs `hyprnux-droplet check-compat --quiet` after packages are installed, upgraded or removed. The `check-compat` command checks each applied droplet against the kernels the machine can boot, prints one line for each droplet that may no longer work (for example a DKMS module not built for a new kernel), writes `/run/hyprnux-droplet/compat.json` as root so that Settings looks again, and always exits 0 so that it never fails the transaction.
 
+## The signed catalogue
+
+Besides the droplets that ship in the package, a machine can learn of new droplets, and of withdrawn ones, from a signed catalogue. It looks for it at the first boot, after a system update, and when Settings asks to check now, never on a timer. The part that talks to the network has no privilege and decides nothing; a second step, as root and without network, checks the signature and every digest before anything counts. The automatic search can be switched off, and a day without network is a result, not an error.
+
 ## Install the packages
 
 The packages built from this code install with pacman from the Hyprnux repository, once it is added (next section).

@@ -1,8 +1,8 @@
 //! `op` and `resume`: the hidden commands behind the Settings app and the
 //! boot unit.
 //!
-//! `op install <name>`, `op remove <name>` and `op undo` make one change and
-//! keep the operation file (`/run/hyprnux-droplet/operation.json`, described
+//! `op install <name>`, `op remove <name>`, `op undo` and `op sync` make one
+//! change and keep the operation file (`/run/hyprnux-droplet/operation.json`, described
 //! in `SETTINGS-CONTRACT.md`) up to date from the first moment to the last,
 //! so that Settings, which only reads that file, can show what is going on
 //! even after its window was closed. Each one is the same run as the command
@@ -23,6 +23,16 @@
 //! file. Once the file is written, the shutdown inhibitor is started, then
 //! the state is read and a run a cut left is resumed, as `install` does.
 //!
+//! `op sync` is the one verb that changes no droplet: it asks the machine
+//! for the signed catalogue (the fetch unit, then the admission unit, through
+//! the core's one launcher) and closes the file with a result taken from the
+//! status the admission wrote. It takes the run lock and writes the file in
+//! the same order as the others, with no name to check. It holds no shutdown
+//! inhibitor and reads no state: a fetch writes nothing a cut would leave half
+//! done (the admission publishes a series by one rename), so a shutdown in the
+//! middle of it costs one check that is made again, and there is no journal
+//! to resume.
+//!
 //! `op finish` closes a file that still says `running` for a process that is
 //! gone (the process was killed or stopped past its time) and touches
 //! nothing else. `resume` replays the journal a cut left, which the boot unit
@@ -34,6 +44,8 @@
 use std::path::Path;
 
 use colored::Colorize;
+use hyprnux_droplet_core::catalog::store::{Outcome, Store};
+use hyprnux_droplet_core::catalog::units::{self, Refreshed, Systemctl};
 use hyprnux_droplet_core::core::discovery::{discover, install_sources_for, Discovery};
 use hyprnux_droplet_core::core::types::DropletName;
 use hyprnux_droplet_core::engine::atomic_write::Writer;
@@ -61,6 +73,7 @@ enum Request {
     Install(String),
     Remove(String),
     Undo,
+    Sync,
 }
 
 impl Request {
@@ -69,16 +82,18 @@ impl Request {
             Request::Install(_) => Verb::Install,
             Request::Remove(_) => Verb::Remove,
             Request::Undo => Verb::Undo,
+            Request::Sync => Verb::Sync,
         }
     }
 
-    /// The name as typed, cut to what the file shows; `None` for `undo`.
+    /// The name as typed, cut to what the file shows; `None` for `undo` and
+    /// `sync`.
     fn name(&self) -> Option<String> {
         match self {
             Request::Install(name) | Request::Remove(name) => {
                 Some(name.chars().take(NAME_SHOWN_MAX).collect())
             }
-            Request::Undo => None,
+            Request::Undo | Request::Sync => None,
         }
     }
 }
@@ -88,15 +103,18 @@ enum Job {
     Install(DropletName),
     Remove(DropletName),
     Undo,
+    Sync,
 }
 
 impl Job {
-    /// Refused when the name is not a droplet name.
+    /// Refused when the name is not a droplet name. `undo` and `sync` take
+    /// none.
     fn check(request: &Request) -> Result<Self, DropletError> {
         Ok(match request {
             Request::Install(name) => Job::Install(DropletName::new(name.clone())?),
             Request::Remove(name) => Job::Remove(DropletName::new(name.clone())?),
             Request::Undo => Job::Undo,
+            Request::Sync => Job::Sync,
         })
     }
 }
@@ -165,6 +183,7 @@ pub fn cmd_op(action: OpCommands) -> anyhow::Result<()> {
         OpCommands::Install { name } => run(&Request::Install(name)),
         OpCommands::Remove { name } => run(&Request::Remove(name)),
         OpCommands::Undo => run(&Request::Undo),
+        OpCommands::Sync => run(&Request::Sync),
         OpCommands::Finish => finish(),
     }
 }
@@ -228,8 +247,12 @@ fn refuse(
 /// The work of a checked job, the run lock held by the caller, under the
 /// shutdown inhibitor. The state is read and a run a cut left is resumed
 /// first. The inhibitor is held until this returns, after the file is
-/// closed, and the lock after it.
+/// closed, and the lock after it. A sync is the exception: it changes no
+/// droplet, so it goes before all of that (see [`synchronise`]).
 fn operate(tracker: &mut Tracker, writer: &Writer, lock: &RunLock, job: Job) -> Verdict {
+    if matches!(job, Job::Sync) {
+        return synchronise(tracker);
+    }
     let _inhibitor = hold_inhibitor();
     let mut state = match actions::take_state(writer, lock) {
         Ok(state) => state,
@@ -246,6 +269,9 @@ fn operate(tracker: &mut Tracker, writer: &Writer, lock: &RunLock, job: Job) -> 
         ),
         Job::Remove(name) => remove(writer, lock, &mut state, name, tracker),
         Job::Undo => undo(writer, lock, &mut state, tracker),
+        // Sent to `synchronise` before the state is read; this arm only
+        // keeps the match closed.
+        Job::Sync => Err(anyhow::anyhow!("a sync changes no droplet")),
     };
     tracker.step(Step::Finishing);
     let mut failure = outcome.err();
@@ -261,6 +287,78 @@ fn operate(tracker: &mut Tracker, writer: &Writer, lock: &RunLock, job: Job) -> 
         }
     };
     conclude(tracker, failure, partial)
+}
+
+/// `sync`: the file says `fetching`, the fetch unit and then the admission
+/// unit are started and waited for, and the file is closed with the result
+/// the admission's status gives (see [`sync_verdict`]). There is no shutdown
+/// inhibitor and no state read: the run lock, held by the caller, is the only
+/// thing a sync takes, because a fetch changes no droplet and a cut one only
+/// has to be made again.
+fn synchronise(tracker: &mut Tracker) -> Verdict {
+    tracker.step(Step::Fetching);
+    let verdict = match units::refresh(&Systemctl::system(), &Store::system()) {
+        Ok(refreshed) => {
+            if refreshed.fetch_failed {
+                eprintln!("{} the fetch unit ended with a failure", "!".yellow());
+            }
+            if refreshed.admit_failed {
+                eprintln!("{} the admission unit ended with a failure", "!".yellow());
+            }
+            match &refreshed.status {
+                Ok(Some(status)) => println!("catalogue: {}", status.outcome.as_str()),
+                Ok(None) => eprintln!("{} the admission left no status", "!".yellow()),
+                Err(error) => eprintln!("{} the status cannot be read: {error}", "!".yellow()),
+            }
+            sync_verdict(&refreshed)
+        }
+        Err(error) => {
+            eprintln!("Error: {error}");
+            Verdict::Failed
+        }
+    };
+    tracker.finish(verdict);
+    verdict
+}
+
+/// The result of a sync, from how the two units ended and the word of the
+/// admission's status. A pass that took a new series, found nothing newer, or
+/// had nothing to do (the automatic search is off) is `ok`. Every other word
+/// of the status is `failed`: the contract has no closed result that says
+/// more (`busy` is the run lock, and `refused` is a name or a change the
+/// engine will not make), and the word itself is in the catalogue block of the
+/// inventory, which Settings reads again. A unit that ended with a failure, a
+/// status that is not there and one that cannot be read are `failed` too.
+fn sync_verdict(refreshed: &Refreshed) -> Verdict {
+    if refreshed.fetch_failed || refreshed.admit_failed {
+        return Verdict::Failed;
+    }
+    match &refreshed.status {
+        Ok(Some(status)) => outcome_verdict(status.outcome),
+        Ok(None) | Err(_) => Verdict::Failed,
+    }
+}
+
+/// The result for one word of the admission. The match names every word, so
+/// that a word added later does not compile until it is placed here.
+fn outcome_verdict(outcome: Outcome) -> Verdict {
+    match outcome {
+        Outcome::Admitted | Outcome::Unchanged | Outcome::Off => Verdict::Ok,
+        Outcome::Unreachable
+        | Outcome::HttpError
+        | Outcome::TooLarge
+        | Outcome::BadSignature
+        | Outcome::FetchFailed
+        | Outcome::Invalid
+        | Outcome::NoAnchor
+        | Outcome::Stale
+        | Outcome::Clock
+        | Outcome::LocalNotChosen
+        | Outcome::BelowFloor
+        | Outcome::BadFiles
+        | Outcome::StoreFull
+        | Outcome::StoreError => Verdict::Failed,
+    }
 }
 
 /// Says the failure on stderr as the commands do, closes the file with the
@@ -437,6 +535,7 @@ mod tests {
     use crate::cli::sources::ReadOptions;
     use crate::cli::KernelSeriesNotCovered;
     use crate::test_dirs::{scratch, Scratch};
+    use hyprnux_droplet_core::catalog::store::{CatalogStatus, StoreError};
     use hyprnux_droplet_core::engine::operation::{RunState, OPERATION_FILE};
     use hyprnux_droplet_core::engine::state::AppliedDroplet;
     use std::os::unix::fs::MetadataExt;
@@ -840,5 +939,127 @@ mod tests {
         assert!(!body("refuse").contains(".write("));
         // The lock is taken alone, with no state read before it.
         assert!(!code[..at("writer.lock()")].contains("State::load"));
+    }
+
+    /// A refresh that both units finished, with a status of this word, or
+    /// none.
+    fn refreshed(outcome: Option<Outcome>) -> Refreshed {
+        Refreshed {
+            fetch_failed: false,
+            admit_failed: false,
+            status: Ok(outcome.map(|outcome| CatalogStatus {
+                schema: 1,
+                last_check: "2026-12-09T10:00:00Z".to_string(),
+                outcome,
+                reason: None,
+                anchor: None,
+                serial: None,
+            })),
+        }
+    }
+
+    // Each word of the admission has its result: a new series, nothing newer
+    // and a search that is off are `ok`; every other word is `failed`.
+    #[test]
+    fn test_sync_result_follows_the_word_of_the_admission() {
+        for outcome in [Outcome::Admitted, Outcome::Unchanged, Outcome::Off] {
+            assert_eq!(
+                sync_verdict(&refreshed(Some(outcome))),
+                Verdict::Ok,
+                "{outcome:?}"
+            );
+        }
+        for outcome in [
+            Outcome::Unreachable,
+            Outcome::HttpError,
+            Outcome::TooLarge,
+            Outcome::BadSignature,
+            Outcome::FetchFailed,
+            Outcome::Invalid,
+            Outcome::NoAnchor,
+            Outcome::Stale,
+            Outcome::Clock,
+            Outcome::LocalNotChosen,
+            Outcome::BelowFloor,
+            Outcome::BadFiles,
+            Outcome::StoreFull,
+            Outcome::StoreError,
+        ] {
+            assert_eq!(
+                sync_verdict(&refreshed(Some(outcome))),
+                Verdict::Failed,
+                "{outcome:?}"
+            );
+        }
+    }
+
+    // A status that is not there, one that cannot be read and a unit that
+    // ended with a failure are `failed`, whatever an older status said.
+    #[test]
+    fn test_sync_fails_without_a_status_or_after_a_failed_unit() {
+        assert_eq!(sync_verdict(&refreshed(None)), Verdict::Failed);
+        let mut unreadable = refreshed(Some(Outcome::Admitted));
+        unreadable.status = Err(StoreError::Busy);
+        assert_eq!(sync_verdict(&unreadable), Verdict::Failed);
+        for (fetch, admit) in [(true, false), (false, true), (true, true)] {
+            let mut ended = refreshed(Some(Outcome::Admitted));
+            ended.fetch_failed = fetch;
+            ended.admit_failed = admit;
+            assert_eq!(sync_verdict(&ended), Verdict::Failed);
+        }
+    }
+
+    // A sync has no name and no droplets, says `fetching`, and ends with
+    // its result like the others.
+    #[test]
+    fn test_a_sync_writes_its_file_with_no_name_and_no_droplets() {
+        let (_dir, writer) = bench_writer();
+        let request = Request::Sync;
+        assert!(matches!(Job::check(&request), Ok(Job::Sync)));
+        assert_eq!(request.verb(), Verb::Sync);
+        assert_eq!(request.name(), None);
+        let mut tracker = Tracker::begin(writer.clone(), request.verb(), request.name()).unwrap();
+        tracker.step(Step::Fetching);
+        let running = writer.read().unwrap().unwrap();
+        assert_eq!(running.verb, Verb::Sync);
+        assert_eq!(running.name, None);
+        assert_eq!(running.state, RunState::Running);
+        assert_eq!(running.step, Some(Step::Fetching));
+        assert_eq!(running.progress, None);
+        assert!(running.droplets.is_empty());
+        tracker.finish(Verdict::Ok);
+        let last = writer.read().unwrap().unwrap();
+        assert_eq!(last.state, RunState::Done);
+        assert_eq!(last.step, None);
+        assert_eq!(last.result, Some(Verdict::Ok));
+        assert_eq!(last.id, running.id);
+    }
+
+    // A sync takes the lock and writes its file in the order of the others,
+    // then goes before the inhibitor and the state: nothing in it holds a
+    // shutdown lock or reads the state. It says `fetching` before it starts
+    // the units, closes the file after them, and starts a program only
+    // through the core.
+    #[test]
+    fn test_sync_skips_the_inhibitor_and_the_state() {
+        let operate = body("operate");
+        let sync_at = operate.find("synchronise(tracker)").unwrap();
+        assert!(sync_at < operate.find("hold_inhibitor()").unwrap());
+        assert!(sync_at < operate.find("actions::take_state(").unwrap());
+        let sync = body("synchronise");
+        for forbidden in [
+            "hold_inhibitor",
+            "take_state",
+            "State::load",
+            "writer.lock",
+            "Command::new",
+        ] {
+            assert!(!sync.contains(forbidden), "{forbidden}");
+        }
+        let fetching = sync.find("Step::Fetching").unwrap();
+        let refresh = sync.find("units::refresh(").unwrap();
+        let finish = sync.find("tracker.finish(").unwrap();
+        assert!(fetching < refresh && refresh < finish);
+        assert!(sync.contains("units::refresh(&Systemctl::system(), &Store::system())"));
     }
 }

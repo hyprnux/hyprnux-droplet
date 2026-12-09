@@ -6,6 +6,12 @@
 # counted and its marker, then starts the unit again (the one command to
 # try again after it gave up or paused).
 #
+# 0. The signed catalogue of droplets is asked for first, and again after the
+#    update below (see fetch_catalog): the fetch unit, then the admission
+#    unit, each under a time limit. Droplets that only the catalogue offers
+#    reach a machine that way at its very first boot. Nothing here counts: no
+#    network is normal, and a unit that fails or runs out of time is one
+#    warning line and the script goes on with what it has.
 # 1. It only reads first: `hyprnux-droplet install --dry-run --json`, the
 #    plan the real install applies, without the droplets already applied:
 #    its key "apply" lists them in order (required ones first), each with
@@ -101,10 +107,12 @@
 # /var/lib/hyprnux/droplets.
 #
 # FIRSTBOOT_ROOT prefixes every path it reads or writes (tests only; empty
-# on a real system). pacman, pgrep, hyprnux-droplet, jq and systemd-inhibit
-# come from PATH, which the unit sets to /usr/bin. FIRSTBOOT_LOCK_WAIT and
-# FIRSTBOOT_LOCK_STEP (seconds) and FIRSTBOOT_PROC (the /proc to scan)
-# replace the lock wait and the process table in tests only.
+# on a real system). pacman, pgrep, hyprnux-droplet, jq, systemctl, timeout
+# and systemd-inhibit come from PATH, which the unit sets to /usr/bin.
+# FIRSTBOOT_LOCK_WAIT and FIRSTBOOT_LOCK_STEP (seconds) and FIRSTBOOT_PROC (the
+# /proc to scan) replace the lock wait and the process table, and
+# FIRSTBOOT_CATALOG_WAIT (seconds) the time limit of each catalogue unit, in
+# tests only.
 set -euo pipefail
 # No glob: droplet names are split on spaces, never expanded.
 set -f
@@ -141,10 +149,17 @@ EXIT_KERNEL_SERIES_NOT_COVERED=20
 LOCK_WAIT=${FIRSTBOOT_LOCK_WAIT:-600}
 LOCK_STEP=${FIRSTBOOT_LOCK_STEP:-10}
 PROC=${FIRSTBOOT_PROC:-/proc}
+# The units of the catalogue (the fetch, then the admission) and the longest
+# each is waited for (seconds). The units have limits of their own; this one
+# only keeps a slow server from holding the first boot for longer than a
+# warning is worth. A unit that is cut off here goes on in the background.
+CATALOG_UNITS=(hyprnux-droplet-catalog-fetch.service hyprnux-droplet-catalog-admit.service)
+CATALOG_WAIT=${FIRSTBOOT_CATALOG_WAIT:-300}
 # Boots in a row that ended offline before a warning is logged at each.
 MAX_OFFLINE_WARN=5
 [[ $LOCK_WAIT =~ ^[0-9]+$ ]] || LOCK_WAIT=600
 [[ $LOCK_STEP =~ ^[1-9][0-9]*$ ]] || LOCK_STEP=10
+[[ $CATALOG_WAIT =~ ^[1-9][0-9]*$ ]] || CATALOG_WAIT=300
 # The engine's lines, without colours, for the journal.
 export NO_COLOR=1
 export LC_ALL=C
@@ -440,7 +455,33 @@ classify() {
     done
 }
 
-# 1. Read only.
+# fetch_catalog: asks for the signed catalogue of droplets: the fetch unit,
+# then the admission unit, each waited for at most CATALOG_WAIT seconds. The
+# plan below reads what the admission put in the store. A unit that fails or
+# runs out of time is one warning line and nothing more: it changes no
+# counter, writes no marker and never stops the script, because a machine
+# with no network is a normal one (the fetch itself ends with success, and
+# says `unreachable`, when the server cannot be reached, so a failure here is
+# rarer than that). The admission is started even when the fetch failed: it
+# records what the fetch left, or its absence.
+fetch_catalog() {
+    local unit code
+    for unit in "${CATALOG_UNITS[@]}"; do
+        code=0
+        timeout --kill-after=5 "$CATALOG_WAIT" systemctl start "$unit" > /dev/null 2>&1 || code=$?
+        if (( code == 124 )); then
+            warn "the catalogue of droplets: $unit is still running after $CATALOG_WAIT s, not waited for any longer"
+        elif (( code != 0 )); then
+            warn "the catalogue of droplets: $unit did not finish (exit $code), going on with the droplets that are already here"
+        fi
+        # A stop asked while a unit was waited for ends the script here, before
+        # the next unit is started.
+        stop_if_asked
+    done
+}
+
+# 0. and 1. The catalogue, then read only.
+fetch_catalog
 read_plan
 classify
 if (( ${#todo[@]} == 0 )) && (( updates_pending )); then
@@ -548,8 +589,10 @@ fi
 rm -f "$ATTEMPTS/.run"
 stop_if_asked
 
-# The update can bring a droplet (they ship in this package) or a kernel
-# that makes one eligible: the plan is read again, the counts kept.
+# The update can bring a droplet (they ship in this package), a newer
+# catalogue (the fetch is asked again) or a kernel that makes one eligible:
+# the plan is read again, the counts kept.
+fetch_catalog
 read_plan
 classify
 # Updates still pending after the update: the droplets set aside are not in

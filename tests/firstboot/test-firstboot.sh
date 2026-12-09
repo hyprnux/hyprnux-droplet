@@ -34,7 +34,12 @@ check() { # name, then a command that must succeed
 # which then ends the way it was told to (FAKE_SU_RC, FAKE_FAIL). The pacman double answers -Q from
 # $WORK/pq, which -Su changes the kernel line of when FAKE_SU_KERNEL=1.
 # systemd-inhibit logs what it holds in $WORK/inhibit and runs the command;
-# FAKE_NO_INHIBIT=1 makes it fail. systemctl only logs.
+# FAKE_NO_INHIBIT=1 makes it fail. systemctl logs its calls, except the start
+# of a unit of the catalogue: those go to $WORK/catalog, where every plan read
+# of the engine double also leaves a line, so that the order of the starts
+# and the reads is checked apart and the sequences of calls compared by the
+# other checks stay what they were. FAKE_CATALOG_RC is the exit code of that
+# start and FAKE_CATALOG_HANG=1 makes it hang past the script's time limit.
 BIN=$WORK/bin
 mkdir -p "$BIN"
 cat > "$BIN/pacman" << 'EOF'
@@ -84,6 +89,7 @@ plan() {
     if [[ -e $FAKE_SU_DONE && -n ${FAKE_PLAN_AFTER:-} ]]; then printf '%s\n' "$FAKE_PLAN_AFTER"; else printf '%s\n' "$FAKE_PLAN"; fi
 }
 if [[ "$*" == "install --dry-run --json" ]]; then
+    echo plan >> "${FAKE_CATALOG:-/dev/null}"
     (( ${FAKE_PLAN_RC:-0} == 0 )) || exit "$FAKE_PLAN_RC"
     if [[ -s $FAKE_APPLIED ]]; then
         jq --rawfile done "$FAKE_APPLIED" \
@@ -142,6 +148,11 @@ exec "$@"
 EOF
 cat > "$BIN/systemctl" << 'EOF'
 #!/bin/bash
+if [[ $1 == start && $2 == hyprnux-droplet-catalog-* ]]; then
+    echo "$2" >> "$FAKE_CATALOG"
+    if [[ -n ${FAKE_CATALOG_HANG:-} ]]; then exec /usr/bin/sleep 30; fi
+    exit "${FAKE_CATALOG_RC:-0}"
+fi
 echo "systemctl $*" >> "$FAKE_CALLS"
 EOF
 # pgrep: a pacman runs while FAKE_PACMAN_RUNNING=1 and the lock is there.
@@ -179,6 +190,10 @@ SY="pacman -Sy --noconfirm"
 SU="pacman -Su --noconfirm"
 LOCK=var/lib/pacman/db.lck
 KEY="pacman -S --needed --noconfirm archlinux-keyring hyprnux-keyring"
+# The units of the catalogue, as the script starts them, and a plan read as
+# the engine double logs it in $WORK/catalog.
+CAT_FETCH=hyprnux-droplet-catalog-fetch.service
+CAT_ADMIT=hyprnux-droplet-catalog-admit.service
 
 # fresh: a new root, no call yet, every FAKE_* answer back to success.
 fresh() {
@@ -188,6 +203,7 @@ fresh() {
     : > "$WORK/calls"
     : > "$WORK/applied"
     : > "$WORK/inhibit"
+    : > "$WORK/catalog"
     chmod -R u+rwx "$WORK/proc" 2> /dev/null
     rm -rf "$WORK/proc"
     mkdir -p "$WORK/proc/1/fd" "$WORK/proc/self-like/fd"
@@ -197,7 +213,7 @@ fresh() {
     rm -f "$WORK/sleeps"
     : > "$WORK/sleeps"
     unset FAKE_KEY_RC FAKE_KEY_OUT FAKE_SU_OUT FAKE_SIGNAL FAKE_OFFLINE_ON FAKE_PACMAN_RUNNING FAKE_LOCK_FREE_AFTER FAKE_LOCK_AFTER \
-        FIRSTBOOT_LOCK_WAIT FIRSTBOOT_LOCK_STEP
+        FIRSTBOOT_LOCK_WAIT FIRSTBOOT_LOCK_STEP FIRSTBOOT_CATALOG_WAIT FAKE_CATALOG_RC FAKE_CATALOG_HANG
     unset FAKE_SY_RC FAKE_SY_OUT FAKE_SU_RC FAKE_SU_KERNEL FAKE_PLAN_RC FAKE_PLAN_AFTER FAKE_FAIL FAKE_NA FAKE_DKMS \
         FAKE_NO_INHIBIT FAKE_COLOUR_ALWAYS
     FAKE_PLAN=$PLAN_TWO
@@ -207,6 +223,7 @@ fresh() {
 # Only the doubles are in PATH ahead of /usr/bin: no real pacman is started.
 run() {
     : > "$WORK/calls"
+    : > "$WORK/catalog"
     (
         unset NO_COLOR
         export FIRSTBOOT_ROOT=$ROOT FAKE_CALLS=$WORK/calls FAKE_PLAN
@@ -223,6 +240,8 @@ run() {
         export FAKE_LOCK_FREE_AFTER=${FAKE_LOCK_FREE_AFTER:-} FAKE_LOCK_AFTER=${FAKE_LOCK_AFTER:-}
         export FIRSTBOOT_PROC=$WORK/proc FIRSTBOOT_LOCK_WAIT=${FIRSTBOOT_LOCK_WAIT:-}
         export FIRSTBOOT_LOCK_STEP=${FIRSTBOOT_LOCK_STEP:-}
+        export FAKE_CATALOG=$WORK/catalog FAKE_CATALOG_RC=${FAKE_CATALOG_RC:-0}
+        export FAKE_CATALOG_HANG=${FAKE_CATALOG_HANG:-} FIRSTBOOT_CATALOG_WAIT=${FIRSTBOOT_CATALOG_WAIT:-}
         PATH="$BIN:/usr/bin"
         exec bash "$SCRIPT" "$@"
     ) > "$WORK/out" 2>&1
@@ -234,6 +253,7 @@ hold_lock() {
     ln -sf "$ROOT/$LOCK" "$WORK/proc/4242/fd/3"
 }
 calls() { paste -sd'|' "$WORK/calls"; }
+catalog() { paste -sd'|' "$WORK/catalog"; }
 applied() { paste -sd' ' "$WORK/applied"; }
 done_written() { [[ -e $ROOT/$STATE/firstboot-done ]]; }
 no_done() { ! done_written; }
@@ -1270,6 +1290,80 @@ for bad_action in '7' '["upgrade"]' '{"x": 1}'; do
     check "action $bad_action: pacman never started" no_pacman_call
     check "action $bad_action: no marker" no_done
 done
+
+echo "-- the catalogue is asked for before each plan read --"
+# Before the first read, and again after the update, the fetch unit then the
+# admission unit; the reads and the pacman steps are those of the checks
+# above, and the units go to their own log.
+fresh
+run
+check "catalogue: exit 0" test "$rc" -eq 0
+check "catalogue: the units are started in order before each of the two plan reads" \
+    test "$(catalog)" == "$CAT_FETCH|$CAT_ADMIT|plan|$CAT_FETCH|$CAT_ADMIT|plan"
+check "catalogue: the other calls are untouched by it" \
+    test "$(calls)" == "$PLAN_READ|$SY|$KEY|$SU|$PLAN_READ|hyprnux-droplet install --only camera-ipu6|hyprnux-droplet install --only camera-ov08x40-cvs"
+check "catalogue: nothing is said when both units end well" says_not "the catalogue of droplets"
+
+fresh
+FAKE_PLAN=$PLAN_NONE
+run
+check "catalogue, no droplet: asked once, before the only read, and no pacman" \
+    test "$(catalog)" == "$CAT_FETCH|$CAT_ADMIT|plan"
+check "catalogue, no droplet: marker written as before" done_written
+
+fresh
+mkdir -p "$ROOT/run/archiso"
+run
+check "catalogue, live system: never asked" test -z "$(catalog)"
+
+fresh
+run
+check "catalogue, first run done" done_written
+run
+check "catalogue, already done: never asked" test -z "$(catalog)"
+
+echo "-- a catalogue unit that fails or runs out of time is one warning, nothing more --"
+fresh
+FAKE_CATALOG_RC=1
+run
+check "failing units: exit 0" test "$rc" -eq 0
+check "failing units: both are started each time, the admission after a failed fetch too" \
+    test "$(catalog)" == "$CAT_FETCH|$CAT_ADMIT|plan|$CAT_FETCH|$CAT_ADMIT|plan"
+check "failing units: the script goes on exactly as before" \
+    test "$(calls)" == "$PLAN_READ|$SY|$KEY|$SU|$PLAN_READ|hyprnux-droplet install --only camera-ipu6|hyprnux-droplet install --only camera-ov08x40-cvs"
+check "failing units: the droplets are applied" test "$(applied)" == "camera-ipu6 camera-ov08x40-cvs"
+check "failing units: marker written" done_written
+check "failing units: nothing counted" test ! -e "$ROOT/$STATE/firstboot-attempts"
+check "failing units: the fetch is one warning line each time" \
+    test "$(grep -cF "<4>the catalogue of droplets: $CAT_FETCH did not finish (exit 1), going on" "$WORK/out")" == 2
+check "failing units: the admission is one warning line each time" \
+    test "$(grep -cF "<4>the catalogue of droplets: $CAT_ADMIT did not finish (exit 1), going on" "$WORK/out")" == 2
+
+fresh
+FAKE_CATALOG_HANG=1
+FIRSTBOOT_CATALOG_WAIT=1
+run
+check "units that hang: exit 0" test "$rc" -eq 0
+check "units that hang: the script goes on and applies the droplets" test "$(applied)" == "camera-ipu6 camera-ov08x40-cvs"
+check "units that hang: marker written" done_written
+check "units that hang: says the unit is not waited for any longer" \
+    says "<4>the catalogue of droplets: $CAT_FETCH is still running after 1 s, not waited for any longer"
+check "units that hang: the admission is tried all the same" \
+    says "<4>the catalogue of droplets: $CAT_ADMIT is still running after 1 s, not waited for any longer"
+check "units that hang: nothing counted" test ! -e "$ROOT/$STATE/firstboot-attempts"
+
+# A failure of the catalogue changes nothing about the offline rules: the
+# plan read still happens, and an offline pacman is still not counted.
+fresh
+FAKE_CATALOG_RC=1
+FAKE_SY_RC=1
+FAKE_SY_OUT=$OFFLINE_OUT
+run
+check "failing units, then offline: exit 0" test "$rc" -eq 0
+check "failing units, then offline: nothing counted against a droplet" no_attempts camera-ipu6
+check "failing units, then offline: no marker" no_done
+check "failing units, then offline: the plan was read after one asking only" \
+    test "$(catalog)" == "$CAT_FETCH|$CAT_ADMIT|plan"
 
 echo "== $passed passed, $failed failed =="
 (( failed == 0 ))

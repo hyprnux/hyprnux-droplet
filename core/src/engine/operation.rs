@@ -1,11 +1,12 @@
 //! The operation file and the shutdown inhibitor of `hyprnux-droplet op`.
 //!
-//! `op` runs one change (an install, a removal, an undo) for the Settings
-//! app, which cannot wait inside a polkit call for a package build that may
-//! take minutes. While it runs, `op` keeps `/run/hyprnux-droplet/operation.json`
-//! up to date, and Settings only reads that file: it never asks the engine
-//! anything again. The keys and their closed values are described in
-//! `SETTINGS-CONTRACT.md`; this file is the one place that writes them.
+//! `op` runs one change (an install, a removal, an undo, a search for the
+//! catalogue) for the Settings app, which cannot wait inside a polkit call
+//! for a package build that may take minutes. While it runs, `op` keeps
+//! `/run/hyprnux-droplet/operation.json` up to date, and Settings only reads
+//! that file: it never asks the engine anything again. The keys and their
+//! closed values are described in `SETTINGS-CONTRACT.md`; this file is the one
+//! place that writes them.
 //!
 //! The folder is root's (`0755`, made by `tmpfiles.d` at boot, and by `op`
 //! when it is missing). Before every write the folder is checked again: a
@@ -89,7 +90,8 @@ const LOCK_RETRY: Duration = Duration::from_millis(20);
 /// A temporary file is this, then the random part of [`random_name`].
 const TEMP_PREFIX: &str = ".operation-";
 
-/// What an operation does. `sync` only parses today: nothing writes it yet.
+/// What an operation does. `sync` is the search for the catalogue: it has no
+/// name and no droplets, and it changes none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verb {

@@ -219,6 +219,41 @@ mod tests {
         assert_eq!(found, 1);
     }
 
+    // The control program of the service manager is started from one place,
+    // `catalog/units.rs`, by its fixed path, and only for the two units of
+    // the catalogue: no other file of the crate or of the CLI names the
+    // program, its path or the constant, so that none can start it with
+    // another argument list, another unit or another environment.
+    #[test]
+    fn test_systemctl_is_started_in_catalog_units_only() {
+        let mut files = Vec::new();
+        tree_code(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut files,
+        );
+        assert!(files.len() > 20, "{}", files.len());
+        let forbidden = ["/usr/bin/systemctl", "SYSTEMCTL", "\"systemctl\""];
+        let mut found = 0;
+        for (file, code) in files {
+            if file.ends_with("/catalog/units.rs") {
+                assert!(code.contains("pub const SYSTEMCTL: &str = \"/usr/bin/systemctl\";"));
+                assert_eq!(code.matches("Command::new(").count(), 1, "{file}");
+                assert_eq!(code.matches(".service\"").count(), 2, "{file}");
+                found += 1;
+                continue;
+            }
+            for word in forbidden {
+                assert!(!code.contains(word), "{file}: {word}");
+            }
+        }
+        assert_eq!(found, 1);
+        for code in cli_code() {
+            for word in forbidden {
+                assert!(!code.contains(word), "cli: {word}");
+            }
+        }
+    }
+
     /// The source of `name` in `code`, from the start of `fn name(` to the
     /// closing brace at the start of a line.
     fn function<'a>(code: &'a str, name: &str) -> &'a str {

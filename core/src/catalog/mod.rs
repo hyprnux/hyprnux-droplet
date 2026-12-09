@@ -38,6 +38,10 @@
 //! - [`curl`]: the one place that starts the transfer program, with a fixed
 //!   argument list and a bounded read;
 //! - [`fetch`]: the unprivileged pass that leaves the folder `admit` reads.
+//!
+//! The two passes are units of the machine, and the one place that starts
+//! them on request is [`units`]: it runs the fetch, then the admission, and
+//! reads the status the admission wrote.
 
 pub mod admit;
 pub mod anchors;
@@ -51,4 +55,5 @@ pub mod layout;
 pub mod reader;
 pub mod select;
 pub mod store;
+pub mod units;
 pub mod verify;

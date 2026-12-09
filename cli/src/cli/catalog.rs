@@ -21,6 +21,10 @@
 //!   local signer only when `catalog.toml` says `developer = true`;
 //! - `catalog auto on|off` and `catalog source URL [--developer]` (root)
 //!   write `/etc/hyprnux/droplets/catalog.toml`, and nothing else;
+//! - `catalog refresh` (root) is what "Check now" does without the Settings
+//!   app: it starts the fetch unit and waits for it, starts the admission
+//!   unit and waits for it, then prints what the admission said. It exits 0
+//!   whatever that was, and fails only when the units could not be started;
 //! - `catalog status [--json]` (no root) shows the configuration, the series
 //!   now current and the last check.
 //!
@@ -28,7 +32,8 @@
 //! was refused; nothing is half written. The work is in the core library:
 //! this file reads the flags, the clock, and prints the result. The only
 //! program this file starts is the toolkit's `gpgv`, and it names it only
-//! through the core: `curl` is started in one file of the core.
+//! through the core: `curl` is started in one file of the core, and so is
+//! the program that starts the two units.
 //!
 //! A configuration file that cannot be read never stops a command that does
 //! not write it: the same one line goes to the error stream, and the
@@ -49,6 +54,7 @@ use hyprnux_droplet_core::catalog::config::{CatalogConfig, ConfigStore, SourceUr
 use hyprnux_droplet_core::catalog::curl::Curl;
 use hyprnux_droplet_core::catalog::fetch::{self, FetchRequest};
 use hyprnux_droplet_core::catalog::store::{CatalogStatus, Outcome, Store, StoreError};
+use hyprnux_droplet_core::catalog::units::{self, Systemctl};
 use hyprnux_droplet_core::core::discovery::Trust;
 use hyprnux_droplet_core::core::edition::Edition;
 use hyprnux_droplet_core::engine::operation::OperationWriter;
@@ -137,6 +143,7 @@ pub fn cmd_catalog(action: CatalogCommands, json: bool) -> anyhow::Result<()> {
         CatalogCommands::Fetch(args) => cmd_fetch(&args),
         CatalogCommands::Auto { state } => cmd_auto(state),
         CatalogCommands::Source(args) => cmd_source(&args),
+        CatalogCommands::Refresh => cmd_refresh(),
         CatalogCommands::Status => cmd_status(json),
     }
 }
@@ -317,6 +324,50 @@ fn cmd_fetch(args: &FetchArgs) -> anyhow::Result<()> {
     })?;
     println!("{}", said.as_str());
     Ok(())
+}
+
+/// `catalog refresh`: the fetch unit, then the admission unit, each waited
+/// for, then the words of the admission. This is what the Settings helper's
+/// "Check now" runs through `op sync`, for a machine that has no Settings.
+/// A unit that ended with a failure is one warning line, since the status
+/// says how the pass went; only a program that cannot be run is an error.
+fn cmd_refresh() -> anyhow::Result<()> {
+    let refreshed = units::refresh(&Systemctl::system(), &Store::system())?;
+    if refreshed.fetch_failed {
+        eprintln!("warning: the fetch unit ended with a failure");
+    }
+    if refreshed.admit_failed {
+        eprintln!("warning: the admission unit ended with a failure");
+    }
+    if let Err(error) = &refreshed.status {
+        eprintln!("warning: {error}");
+    }
+    for line in refresh_lines(&refreshed.status) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// The lines `catalog refresh` prints: the state, the reason of an invalid
+/// index, the series now current and the date of the last check. A status
+/// that could not be read is `unknown`, and one that is not there yet is
+/// `never-checked`.
+fn refresh_lines(status: &Result<Option<CatalogStatus>, StoreError>) -> Vec<String> {
+    let Ok(last) = status else {
+        return vec!["Catalogue: unknown".to_string()];
+    };
+    let last = last.as_ref();
+    let mut lines = vec![format!("Catalogue: {}", state_word(last))];
+    if let Some(status) = last {
+        if let Some(reason) = &status.reason {
+            lines.push(format!("Reason: {reason}"));
+        }
+        if let (Some(anchor), Some(serial)) = (&status.anchor, status.serial) {
+            lines.push(format!("Series: {serial} signed by {anchor}"));
+        }
+        lines.push(format!("Last check: {}", status.last_check));
+    }
+    lines
 }
 
 /// `catalog auto on|off`: writes the key and keeps the rest. A file that
@@ -700,6 +751,10 @@ mod tests {
             assert!(!code.contains(marker), "{marker} in catalog.rs");
         }
         assert!(code.contains("SystemGpgv"));
+        // The two units are started through the core's one launcher, by the
+        // refresh alone.
+        assert_eq!(code.matches("units::refresh(").count(), 1);
+        assert!(code.contains("units::refresh(&Systemctl::system(), &Store::system())"));
         assert!(code.contains("accept_local: config.developer,"));
         assert!(!code.contains("accept_local: true"));
     }
@@ -800,5 +855,30 @@ mod tests {
             assert!(unknown[key].is_null(), "{key}");
         }
         assert_eq!(unknown.as_object().unwrap().len(), 8);
+    }
+
+    // The refresh says the state, the reason, the series and the date of
+    // the last check, the way the status does; a status that is not there
+    // yet is `never-checked`, and one that cannot be read is `unknown`.
+    #[test]
+    fn test_refresh_lines_say_what_the_admission_said() {
+        let admitted = last(Outcome::Admitted, None);
+        assert_eq!(
+            refresh_lines(&Ok(Some(admitted))),
+            [
+                "Catalogue: admitted",
+                "Series: 1790000100 signed by hyprnux",
+                "Last check: 2026-12-09T10:00:00Z",
+            ]
+        );
+        let invalid = last(Outcome::Invalid, Some("malformed"));
+        let lines = refresh_lines(&Ok(Some(invalid)));
+        assert_eq!(lines[0], "Catalogue: invalid");
+        assert_eq!(lines[1], "Reason: malformed");
+        assert_eq!(refresh_lines(&Ok(None)), ["Catalogue: never-checked"]);
+        assert_eq!(
+            refresh_lines(&Err(StoreError::Busy)),
+            ["Catalogue: unknown"]
+        );
     }
 }
