@@ -27,7 +27,9 @@
 //!    they come;
 //! 7. the series is published and the pointer replaced (see
 //!    [`super::store`]), `status.json` is written, its copy goes to the
-//!    folder Settings watches, and the store is cleaned.
+//!    folder Settings watches, and the store is cleaned. Once the series is
+//!    published it is admitted: a status or a copy that cannot be written is
+//!    a note of the report, and the cleanup runs all the same.
 //!
 //! # The floor
 //!
@@ -155,6 +157,23 @@ impl FetchResult {
         }
     }
 
+    /// The word the fetch writes in `result`: the inverse of
+    /// [`FetchResult::parse`]. `fetch-failed` is the fetch's own word for a
+    /// pass that went wrong on its side (a malformed `latest`, a digest that
+    /// is not the index's); it reads back as the catch-all it is.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ok",
+            Self::Unchanged => "unchanged",
+            Self::Unreachable => "unreachable",
+            Self::HttpError => "http-error",
+            Self::TooLarge => "too-large",
+            Self::BadSignature => "bad-signature",
+            Self::Off => "off",
+            Self::FetchFailed => "fetch-failed",
+        }
+    }
+
     /// The outcome of a pass that goes no further than the fetch's word;
     /// `None` for `ok`, which goes on.
     pub const fn outcome(self) -> Option<Outcome> {
@@ -276,8 +295,9 @@ pub struct AdmitRequest<'a> {
     pub status_copy: Option<&'a OperationWriter>,
     /// `true` only when the administrator chose a developer catalogue as the
     /// source: an index signed by a local anchor may then become the active
-    /// series. The command passes `false` until the verb that chooses the
-    /// source exists, so that a plain fetch never admits such an index.
+    /// series. The command reads it from `catalog.toml`, where only
+    /// `catalog source --developer` writes it, so that a plain fetch never
+    /// admits such an index.
     pub accept_local: bool,
 }
 
@@ -296,8 +316,8 @@ pub struct AdmitReport {
     /// The series now current.
     pub serial: Option<u64>,
     pub cleaned: Cleaned,
-    /// What went wrong after the outcome was decided and the status
-    /// written: the copy of the status, the cleanup.
+    /// What went wrong after the outcome was decided: the status of a series
+    /// that was admitted, its copy, the cleanup.
     pub notes: Vec<String>,
 }
 
@@ -355,7 +375,9 @@ fn bad_files(detail: impl Into<String>) -> Ended {
 ///
 /// Whatever the result, a store that was there stays whole: the old series
 /// and the old pointer are replaced only by a complete new pair. The error
-/// is for a pass that could not note its outcome at all.
+/// is for a pass that could not note its outcome at all: a series that was
+/// published is admitted all the same, and a status that cannot be written
+/// for it is a note of the report.
 pub fn admit(request: &AdmitRequest<'_>) -> Result<AdmitReport, AdmitError> {
     let store = request.store;
     let root = store.ensure()?;
@@ -384,8 +406,16 @@ pub fn admit(request: &AdmitRequest<'_>) -> Result<AdmitReport, AdmitError> {
         anchor: current.as_ref().map(|held| held.anchor.to_string()),
         serial: current.as_ref().map(|held| held.serial),
     };
-    store.write_status(&root, &lock, &status)?;
     let mut notes = Vec::new();
+    if let Err(error) = store.write_status(&root, &lock, &status) {
+        // A series whose pointer was replaced is admitted, whatever happens
+        // to the note about it: the report says so, and the cleanup still
+        // runs. Any other pass has nothing to show for itself without it.
+        if outcome != Outcome::Admitted {
+            return Err(error.into());
+        }
+        notes.push(format!("status.json: {error}"));
+    }
     if let Some(writer) = request.status_copy {
         if let Err(error) = writer.write_catalog_status(&status) {
             notes.push(format!("catalog.json: {error}"));
@@ -1839,6 +1869,48 @@ mod tests {
         };
         let report = admit(&request).unwrap();
         assert!(report.notes.is_empty(), "{:?}", report.notes);
+    }
+
+    // Once the pointer is replaced the series is admitted, whatever happens
+    // to the note about it: a status that cannot be written is a note of the
+    // report, as the failed copy is, and the cleanup still runs. A pass that
+    // admitted nothing and cannot note why still fails as a whole.
+    #[test]
+    fn test_a_status_that_cannot_be_written_after_publication_is_a_note() {
+        let bench = Bench::new("admit-");
+        let staged = bench.stage(1, 10, "");
+        bench.store.ensure().unwrap();
+        // A folder in the place of `status.json`: the file cannot replace it.
+        fs::create_dir(bench.store_path(STATUS_FILE)).unwrap();
+        let work = format!(".new-{}", "a".repeat(32));
+        fs::create_dir(bench.store_path(&work)).unwrap();
+        fs::write(bench.store_path(&format!("{work}/half")), b"half").unwrap();
+        let anchors = anchors(0);
+        let runner = FakeGpgv::official();
+        let report = run(&bench, &runner, &anchors, T0 + 70);
+        assert_eq!(report.outcome, Outcome::Admitted, "{report:?}");
+        assert_eq!(report.serial, Some(staged.serial));
+        assert_eq!(report.anchor.as_deref(), Some("hyprnux"));
+        assert_eq!(report.notes.len(), 1, "{:?}", report.notes);
+        let note = &report.notes[0];
+        assert!(note.starts_with("status.json"), "{note}");
+        assert_eq!(pointer_of(&bench).unwrap().serial, staged.serial);
+        // The cleanup ran: the leftover is gone, and so is the temporary
+        // file of the failed write.
+        assert_eq!(report.cleaned.work, 1);
+        assert!(!bench.store_path(&work).exists());
+        assert!(bench.store_path(STATUS_FILE).is_dir());
+        assert_eq!(
+            Bench::names(bench.store.root()),
+            [".lock", "objects", "pointer.json", "series", "status.json"]
+        );
+        // The copy of the status is still made, and says admitted.
+        let copy = fs::read_to_string(bench.tmp.path().join("run/catalog.json")).unwrap();
+        assert!(copy.contains("\"outcome\":\"admitted\""), "{copy}");
+        // A pass that admitted nothing, and cannot note why, is an error.
+        fs::write(bench.fetch_path(RESULT_FILE), "off\n").unwrap();
+        let again = admit(&bench.request(&runner, &anchors, T0 + 90, &[]));
+        assert!(matches!(again, Err(AdmitError::Store(_))), "{again:?}");
     }
 
     #[test]

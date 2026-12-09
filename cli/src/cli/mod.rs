@@ -100,8 +100,11 @@ pub enum Commands {
 
 /// `catalog`: `build` and `check` are the publisher's side: they only read
 /// what they are given and write into the folder named, never the machine, so
-/// they need no root. `admit` is the machine's: it fills the store of the
-/// catalogue, as root.
+/// they need no root, and refuse it: they follow links without owner checks,
+/// so they are for the user who publishes. The machine's side is `fetch`,
+/// which runs as an unprivileged user and fills the fetch folder; `admit`,
+/// which takes that folder into the store as root; `auto` and `source`, which
+/// write `catalog.toml` as root; and `status`, which only reads.
 #[derive(Subcommand)]
 pub enum CatalogCommands {
     #[command(about = "Write the unsigned index and the objects of a new series")]
@@ -110,6 +113,17 @@ pub enum CatalogCommands {
     Check(catalog::CheckArgs),
     #[command(about = "Take what the fetch left into the store of the catalogue (root)")]
     Admit,
+    #[command(about = "Fetch the catalogue into the fetch folder, with no privilege")]
+    Fetch(catalog::FetchArgs),
+    #[command(about = "Turn the automatic search for the catalogue on or off (root)")]
+    Auto {
+        #[arg(value_enum)]
+        state: catalog::AutoState,
+    },
+    #[command(about = "Choose the source of the catalogue (root)")]
+    Source(catalog::SourceArgs),
+    #[command(about = "Show the catalogue: its configuration, series and last check")]
+    Status,
 }
 
 /// `op`: one change for the Settings app. The one that holds the run lock
@@ -172,8 +186,9 @@ pub enum LocalCommands {
 
 /// `install --dry-run` only reads: it needs no root. Every other mutation
 /// command does, dry run or not. `inventory` only reads too: Settings runs it
-/// as the user. `op` and `resume` change the machine and need root. So does
-/// `catalog admit`, the one verb of `catalog` that writes the machine. The match
+/// as the user. `op` and `resume` change the machine and need root. So do the
+/// verbs of `catalog` that write the machine: `admit`, `auto` and `source`.
+/// `catalog fetch` never asks for root: it runs as the user of its unit. The match
 /// names every command, with no catch-all, so that a command added later
 /// cannot slip through without a root check: it does not compile until it is
 /// placed here.
@@ -186,7 +201,15 @@ pub fn requires_root(command: &Commands, dry_run: bool) -> bool {
         | Commands::Validate { .. }
         | Commands::Inventory { .. }
         | Commands::CheckCompat { .. } => false,
-        Commands::Catalog { action } => matches!(action, CatalogCommands::Admit),
+        Commands::Catalog { action } => match action {
+            CatalogCommands::Admit | CatalogCommands::Auto { .. } | CatalogCommands::Source(_) => {
+                true
+            }
+            CatalogCommands::Build(_)
+            | CatalogCommands::Check(_)
+            | CatalogCommands::Fetch(_)
+            | CatalogCommands::Status => false,
+        },
         Commands::Repo { .. }
         | Commands::Enable { .. }
         | Commands::Disable { .. }
@@ -310,7 +333,7 @@ pub fn execute(command: Commands, dry_run: bool, json: bool) -> anyhow::Result<(
         Commands::Catalog { .. } if dry_run => {
             anyhow::bail!("catalog takes no --dry-run")
         }
-        Commands::Catalog { action } => catalog::cmd_catalog(action),
+        Commands::Catalog { action } => catalog::cmd_catalog(action, json),
     }
 }
 
@@ -406,6 +429,104 @@ mod tests {
         // The verb takes no argument and is not in the help.
         assert!(parse(&["catalog", "admit", "--dir", "/d"]).is_err());
         assert!(parse(&["catalog", "admit", "extra"]).is_err());
+    }
+
+    // `auto` and `source` write `catalog.toml`: they need root, dry run or
+    // not. `fetch` runs as the user of its unit and `status` only reads: they
+    // never ask for root.
+    #[test]
+    fn test_catalog_config_verbs_need_root_and_fetch_and_status_do_not() {
+        for line in [
+            &["catalog", "auto", "on"][..],
+            &["catalog", "auto", "off"],
+            &["catalog", "source", "https://example.test/c/"],
+            &[
+                "catalog",
+                "source",
+                "https://example.test/c/",
+                "--developer",
+            ],
+        ] {
+            let command = parse(line).ok().unwrap();
+            assert!(requires_root(&command, false), "{line:?}");
+            assert!(requires_root(&command, true), "{line:?}");
+        }
+        for line in [
+            &["catalog", "fetch"][..],
+            &["catalog", "fetch", "--force"],
+            &["catalog", "status"],
+            &["catalog", "check", "--dir", "/d"],
+        ] {
+            let command = parse(line).ok().unwrap();
+            assert!(!requires_root(&command, false), "{line:?}");
+            assert!(!requires_root(&command, true), "{line:?}");
+        }
+    }
+
+    // The verbs of the machine's side parse to what they say; the URL is
+    // checked by clap, before the root check, and a bad value is a usage
+    // error that changes nothing.
+    #[test]
+    fn test_catalog_machine_verbs_parse_and_refuse_a_bad_url() {
+        match parse(&["catalog", "auto", "off"]) {
+            Ok(Commands::Catalog {
+                action: CatalogCommands::Auto { state },
+            }) => assert_eq!(state, catalog::AutoState::Off),
+            _ => panic!("auto not parsed"),
+        }
+        match parse(&[
+            "catalog",
+            "source",
+            "https://example.test/c/",
+            "--developer",
+        ]) {
+            Ok(Commands::Catalog {
+                action: CatalogCommands::Source(args),
+            }) => {
+                assert_eq!(args.url.as_str(), "https://example.test/c/");
+                assert!(args.developer);
+            }
+            _ => panic!("source not parsed"),
+        }
+        match parse(&["catalog", "source", "https://example.test/c/"]) {
+            Ok(Commands::Catalog {
+                action: CatalogCommands::Source(args),
+            }) => assert!(!args.developer),
+            _ => panic!("source not parsed"),
+        }
+        match parse(&["catalog", "fetch", "--force"]) {
+            Ok(Commands::Catalog {
+                action: CatalogCommands::Fetch(args),
+            }) => assert!(args.force),
+            _ => panic!("fetch not parsed"),
+        }
+        assert!(matches!(
+            parse(&["catalog", "fetch"]),
+            Ok(Commands::Catalog {
+                action: CatalogCommands::Fetch(catalog::FetchArgs { force: false })
+            })
+        ));
+        assert!(matches!(
+            parse(&["catalog", "status"]),
+            Ok(Commands::Catalog {
+                action: CatalogCommands::Status
+            })
+        ));
+        for bad in [
+            &["catalog", "auto"][..],
+            &["catalog", "auto", "maybe"],
+            &["catalog", "auto", "ON"],
+            &["catalog", "source"],
+            &["catalog", "source", "http://example.test/c/"],
+            &["catalog", "source", "https://user@example.test/c/"],
+            &["catalog", "source", "https://example.test/c"],
+            &["catalog", "source", "https://example.test/c/?q=1"],
+            &["catalog", "source", "https://example.test/c/", "extra"],
+            &["catalog", "fetch", "extra"],
+            &["catalog", "status", "extra"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?} accepted");
+        }
     }
 
     // A second admission exits with its own code, and only that failure does.

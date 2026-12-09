@@ -100,6 +100,8 @@ pub const MAX_STORE_BYTES: u64 = 64 << 20;
 /// The largest pointer read. 1024 withdrawals of the longest kind fit well
 /// below it.
 pub const MAX_POINTER_BYTES: u64 = 1 << 20;
+/// The largest `status.json` read: a few short words and two numbers.
+pub const MAX_STATUS_BYTES: u64 = 1 << 12;
 /// The most withdrawals the pointer keeps.
 pub const MAX_RETAINED: usize = 1024;
 /// The most sources of indexes whose floor the pointer keeps.
@@ -772,6 +774,17 @@ impl Store {
                 .map_err(StoreError::BadPointer),
             None => Ok(None),
         }
+    }
+
+    /// `status.json`, read once: what the last admission did. `None` when
+    /// there is none yet. Read-only, for the commands that show it.
+    pub fn read_status(&self, root: &File) -> Result<Option<CatalogStatus>, StoreError> {
+        let Some(bytes) = self.read_in(root, STATUS_FILE, STATUS_FILE, MAX_STATUS_BYTES)? else {
+            return Ok(None);
+        };
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|error| refuse(&self.shown(STATUS_FILE), format!("not a status: {error}")))
     }
 
     /// The folder of the series `serial`, opened and checked. `None` when

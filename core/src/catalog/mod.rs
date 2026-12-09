@@ -30,11 +30,22 @@
 //! - [`admit`]: the admission of a fetch into the store;
 //! - [`reader`]: the store read and verified again, with the withdrawals it
 //!   keeps.
+//!
+//! The fetch side is what runs before admission, without any privilege:
+//!
+//! - [`config`]: `catalog.toml`, the source, the switch of the automatic
+//!   search and the choices of the administrator;
+//! - [`curl`]: the one place that starts the transfer program, with a fixed
+//!   argument list and a bounded read;
+//! - [`fetch`]: the unprivileged pass that leaves the folder `admit` reads.
 
 pub mod admit;
 pub mod anchors;
 pub mod build;
 pub mod check;
+pub mod config;
+pub mod curl;
+pub mod fetch;
 pub mod index;
 pub mod layout;
 pub mod reader;

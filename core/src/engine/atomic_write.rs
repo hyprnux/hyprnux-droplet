@@ -1048,6 +1048,9 @@ pub enum EngineFile {
     /// The steps of the run in progress,
     /// `/etc/hyprnux/droplets/journal.yaml`.
     Journal,
+    /// The configuration of the catalogue,
+    /// `/etc/hyprnux/droplets/catalog.toml`.
+    CatalogConfig,
 }
 
 impl EngineFile {
@@ -1055,6 +1058,7 @@ impl EngineFile {
         match self {
             Self::State => crate::engine::state::STATE_FILE,
             Self::Journal => crate::engine::journal::JOURNAL_FILE,
+            Self::CatalogConfig => crate::catalog::config::CONFIG_FILE,
         }
     }
 
@@ -1062,13 +1066,15 @@ impl EngineFile {
         match self {
             Self::State => "state file",
             Self::Journal => "journal file",
+            Self::CatalogConfig => "catalogue configuration",
         }
     }
 
-    /// `0644` for the state, `0600` for the journal.
+    /// `0644` for the state and the configuration of the catalogue, `0600`
+    /// for the journal.
     pub fn mode(self) -> FileMode {
         match self {
-            Self::State => FileMode::default(),
+            Self::State | Self::CatalogConfig => FileMode::default(),
             Self::Journal => FileMode::owner_only(),
         }
     }

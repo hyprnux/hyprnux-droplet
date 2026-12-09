@@ -173,6 +173,52 @@ mod tests {
         assert!(!code.contains("env::var"));
     }
 
+    /// Every source file under `dir`, recursively, with its code before its
+    /// test module.
+    fn tree_code(dir: &Path, out: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                tree_code(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let source = std::fs::read_to_string(&path).unwrap();
+                let code = source
+                    .split("\n#[cfg(test)]\nmod tests {")
+                    .next()
+                    .unwrap()
+                    .to_string();
+                out.push((path.display().to_string(), code));
+            }
+        }
+    }
+
+    // The transfer program of the catalogue fetch is started from one place,
+    // `catalog/curl.rs`, by its fixed path: no other file of the crate names
+    // the program or its path, so that none can start it with another
+    // argument list or another environment.
+    #[test]
+    fn test_curl_is_started_in_catalog_curl_only() {
+        let mut files = Vec::new();
+        tree_code(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut files,
+        );
+        assert!(files.len() > 20, "{}", files.len());
+        let mut found = 0;
+        for (file, code) in files {
+            if file.ends_with("/catalog/curl.rs") {
+                assert!(code.contains("pub const CURL: &str = \"/usr/bin/curl\";"));
+                assert_eq!(code.matches("Command::new(").count(), 1, "{file}");
+                found += 1;
+                continue;
+            }
+            for forbidden in ["/usr/bin/curl", "CURL", "\"curl\""] {
+                assert!(!code.contains(forbidden), "{file}: {forbidden}");
+            }
+        }
+        assert_eq!(found, 1);
+    }
+
     /// The source of `name` in `code`, from the start of `fn name(` to the
     /// closing brace at the start of a line.
     fn function<'a>(code: &'a str, name: &str) -> &'a str {

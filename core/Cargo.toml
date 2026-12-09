@@ -19,6 +19,9 @@ sha2.workspace = true
 hex.workspace = true
 chrono.workspace = true
 libc.workspace = true
+# The configuration of the catalogue (`catalog.toml`), the format the Rust
+# tools use for the files an administrator edits by hand.
+toml = { version = "1", features = ["serde"] }
 # The catalogue verifier: the signature check of the signed index
 # (`verify_detached`, the `gpgv` seam) and the canonical JSON parser, taken
 # from the public toolkit at its signed tag. The policy crate is built with

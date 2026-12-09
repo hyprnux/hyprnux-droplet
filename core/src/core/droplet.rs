@@ -696,6 +696,7 @@ mod load_rules_tests {
             "/etc/sudoers",
             "/etc/hyprnux/droplets/state.yaml",
             "/etc/hyprnux/droplets/repos.yaml",
+            "/etc/hyprnux/droplets/catalog.toml",
             "/etc/modprobe.d/x.conf",
             "/etc/udev/rules.d/x.rules",
             "/etc/libcamera/ipa/simple/x.yaml",
