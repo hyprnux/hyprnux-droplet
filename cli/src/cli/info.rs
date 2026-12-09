@@ -416,6 +416,7 @@ mod tests {
             )
             .unwrap()],
             repo: "official".to_string(),
+            source_sha256: None,
             files: Vec::new(),
             dirs: Vec::new(),
             status: Default::default(),
@@ -1256,6 +1257,7 @@ mod tests {
                     kind: IssueKind::SymlinkSkipped,
                 },
             ],
+            ..Default::default()
         };
         let notes = vec!["Repository 'official' not cloned".to_string()];
         let (errors, warnings) = validate_report(&discovery, &notes);

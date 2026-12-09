@@ -12,9 +12,15 @@ use super::types::{
 use crate::error::DropletError;
 
 /// The format of `droplet.yaml` this engine reads. It goes up by one each
-/// time a field is added to the file, so that a catalogue can say which
-/// engine a version needs: an engine skips a version of a higher format
-/// instead of failing to parse it.
+/// time a key is added to the file, at the top level or in one of its
+/// blocks, so that a catalogue can say which engine a version needs: an
+/// engine skips a version of a higher format instead of failing to parse it.
+///
+/// The rule for whoever adds a key: raise this constant in the same change.
+/// The structs refuse unknown keys, so an engine that does not know the new
+/// key could not read the file, and only a raised format lets it skip the
+/// version first. The test `test_droplet_keys_match_the_format` fails when
+/// the keys the structs accept stop matching its list for the current format.
 pub const DROPLET_FORMAT: u32 = 1;
 
 /// Most patches per droplet: its one `40-droplet-<name>.lua`.
@@ -356,6 +362,95 @@ pub struct LoadedDroplet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The keys the structs accept at the place `yaml` reaches with a key
+    /// that does not exist, sorted. Serde names them in the error it gives for
+    /// that key, so a field added to a struct shows up here by itself.
+    fn accepted_keys(yaml: &str) -> Vec<String> {
+        let error = serde_yaml::from_str::<Droplet>(yaml)
+            .unwrap_err()
+            .to_string();
+        // The quoted words are the key that was refused, then the accepted ones.
+        let mut keys: Vec<String> = error
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .skip(1)
+            .map(str::to_string)
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    // The keys of `droplet.yaml` are those of format 1. A key added without
+    // raising `DROPLET_FORMAT` fails here, because an older engine would then
+    // refuse the whole file instead of skipping its version; raising the
+    // format fails the first line, and the list of the new format is then
+    // written beside this one, keeping this one for the engines that read it.
+    #[test]
+    fn test_droplet_keys_match_the_format() {
+        assert_eq!(DROPLET_FORMAT, 1, "write the key lists of the new format");
+        let cases: [(&str, &str, &[&str]); 7] = [
+            (
+                "the top level",
+                "zzz: 1\n",
+                &[
+                    "conditions",
+                    "conflicts",
+                    "description",
+                    "excludes_when_present",
+                    "family",
+                    "files",
+                    "kernel",
+                    "name",
+                    "packages",
+                    "patches",
+                    "provides",
+                    "requires",
+                    "scripts",
+                    "selectors",
+                    "version",
+                ],
+            ),
+            (
+                "conditions",
+                "conditions:\n  zzz: 1\n",
+                &["edition", "kernel"],
+            ),
+            (
+                "conditions.kernel",
+                "conditions:\n  kernel:\n    zzz: 1\n",
+                &["min"],
+            ),
+            (
+                "kernel",
+                "kernel:\n  zzz: 1\n",
+                &["dkms_built", "modules_in_tree", "modules_not_external"],
+            ),
+            (
+                "kernel.dkms_built",
+                "kernel:\n  dkms_built:\n    zzz: 1\n",
+                &["modules", "series", "skip_when_uncovered"],
+            ),
+            (
+                "files",
+                "files:\n  - zzz: 1\n",
+                &["mode", "source", "target"],
+            ),
+            (
+                "packages",
+                "packages:\n  zzz: 1\n",
+                &["absent", "install", "optional", "suggest_remove"],
+            ),
+        ];
+        for (place, yaml, expected) in cases {
+            assert_eq!(
+                accepted_keys(yaml),
+                expected,
+                "the keys of {place} changed: raise DROPLET_FORMAT and update this list"
+            );
+        }
+    }
 
     #[test]
     fn test_parse_nvidia_droplet() {

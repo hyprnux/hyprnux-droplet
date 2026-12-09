@@ -15,7 +15,7 @@ use hyprnux_droplet_core::engine::lock::RunLock;
 use hyprnux_droplet_core::engine::operation;
 use hyprnux_droplet_core::engine::packages::Pacman;
 use hyprnux_droplet_core::engine::plan::{self, plan_with_updates, Plan};
-use hyprnux_droplet_core::engine::state::State;
+use hyprnux_droplet_core::engine::state::{RecordOrigin, State};
 use hyprnux_droplet_core::error::package_list;
 
 use super::compat;
@@ -197,10 +197,11 @@ pub(super) fn install_locked<W: Watch>(
         println!("  {} {note}", "!".yellow());
     }
     for done in &outcome.applied {
-        match done.repo.strip_prefix("local:") {
-            Some(folder) => println!("  {} {} (local: {folder})", "✓".green(), done.name),
-            None => println!("  {} {}", "✓".green(), done.name),
-        }
+        let from = match done.origin() {
+            RecordOrigin::Local(folder) => format!(" (local: {folder})"),
+            _ => String::new(),
+        };
+        println!("  {} {}{from}", "✓".green(), done.name);
         if !done.packages_listed.is_empty() {
             println!(
                 "    already installed, never removed by disable: {}",

@@ -342,6 +342,7 @@ mod tests {
             packages_added: vec![PackageName::new("hyprnux-camera-stack".to_string()).unwrap()],
             packages_listed: Vec::new(),
             repo: "system".to_string(),
+            source_sha256: None,
             files: Vec::new(),
             dirs: Vec::new(),
             status: Default::default(),

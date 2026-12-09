@@ -33,8 +33,10 @@ use super::resolver::{self, ExclusionReason, ResolutionResult};
 use super::selector::Selector;
 use super::system::{BlockReason, SystemFacts, SystemUpdates};
 use super::types::DropletName;
+use crate::catalog::store::Outcome;
+use crate::catalog::verify::State as IndexState;
 use crate::engine::disable::undo_plan;
-use crate::engine::state::{AppliedDroplet, DropletStatus, State};
+use crate::engine::state::{AppliedDroplet, DropletStatus, RecordOrigin, State};
 use crate::error::DropletError;
 
 /// The schema this version writes. Settings accepts this value only, so a
@@ -42,8 +44,8 @@ use crate::error::DropletError;
 /// no fallback must raise it.
 pub const INVENTORY_SCHEMA: u32 = 1;
 
-/// The whole inventory. There is no `catalog` key yet: Settings reads its
-/// absence as "no catalog".
+/// The whole inventory. The `catalog` key is there only when a later release
+/// fills it in: Settings reads its absence as "no catalog".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Inventory {
     pub schema: u32,
@@ -56,6 +58,10 @@ pub struct Inventory {
     pub devices: Vec<DeviceRow>,
     pub droplets: Vec<DropletRow>,
     pub last_run: Option<LastRun>,
+    /// What the catalogue is and when it was last looked at. Absent from the
+    /// JSON when `None`, and nothing fills it yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<CatalogBlock>,
 }
 
 /// The model of the computer, for a title and a copied report. Each text is
@@ -151,6 +157,11 @@ pub struct DropletRow {
     pub withdrawn: Option<Withdrawn>,
     /// Always `false` until a catalog can stop serving an applied droplet.
     pub catalog_unavailable: bool,
+    /// True when the catalogue and the package ship the same version of the
+    /// droplet with different files. Absent from the JSON when false, which
+    /// is always for now.
+    #[serde(skip_serializing_if = "is_false")]
+    pub differs: bool,
     pub description: String,
     pub blocked: Vec<BlockCode>,
     /// Why an applied or partial droplet may not work on this machine's
@@ -176,8 +187,135 @@ pub enum SourceKind {
     System,
     /// A local folder.
     Local,
-    /// A verified catalog (not produced yet).
+    /// A verified catalog (only a record of the state shows it for now).
     Catalog,
+}
+
+/// Serde's test for a flag that is written only when it is set.
+fn is_false(flag: &bool) -> bool {
+    !*flag
+}
+
+/// The state of the catalogue, as read now: the five states of the
+/// verification, each in snake_case. `stale` is worked out at each read from
+/// the expiry date of the index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogState {
+    /// Signed by an anchor and within its dates.
+    Verified,
+    /// Signed, but expired or issued in the future.
+    Stale,
+    /// Present, but it does not verify.
+    Invalid,
+    /// Never admitted.
+    Absent,
+    /// No anchor is installed.
+    NoAnchor,
+}
+
+impl CatalogState {
+    /// The word of one verification state. Exhaustive on purpose: a state the
+    /// verification gains must get its word here before the crate compiles.
+    pub const fn of(state: IndexState) -> Self {
+        match state {
+            IndexState::Verified => Self::Verified,
+            IndexState::Stale => Self::Stale,
+            IndexState::Invalid => Self::Invalid,
+            IndexState::Absent => Self::Absent,
+            IndexState::NoAnchor => Self::NoAnchor,
+        }
+    }
+}
+
+/// What the last look at the catalogue came to: the words of the admission
+/// (`admitted`, `unchanged`, `fetch_failed`...) with `never_checked` for a
+/// machine where none has run. The admission writes them with hyphens in its
+/// own files; this contract writes them in snake_case like every other list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckResult {
+    /// No admission has run yet.
+    NeverChecked,
+    Admitted,
+    Unchanged,
+    Unreachable,
+    HttpError,
+    TooLarge,
+    BadSignature,
+    Off,
+    FetchFailed,
+    Invalid,
+    NoAnchor,
+    Stale,
+    Clock,
+    LocalNotChosen,
+    BelowFloor,
+    BadFiles,
+    StoreFull,
+    StoreError,
+}
+
+impl CheckResult {
+    /// The word of one admission outcome. Exhaustive on purpose, like
+    /// [`CatalogState::of`].
+    pub const fn of(outcome: Outcome) -> Self {
+        match outcome {
+            Outcome::Admitted => Self::Admitted,
+            Outcome::Unchanged => Self::Unchanged,
+            Outcome::Unreachable => Self::Unreachable,
+            Outcome::HttpError => Self::HttpError,
+            Outcome::TooLarge => Self::TooLarge,
+            Outcome::BadSignature => Self::BadSignature,
+            Outcome::Off => Self::Off,
+            Outcome::FetchFailed => Self::FetchFailed,
+            Outcome::Invalid => Self::Invalid,
+            Outcome::NoAnchor => Self::NoAnchor,
+            Outcome::Stale => Self::Stale,
+            Outcome::Clock => Self::Clock,
+            Outcome::LocalNotChosen => Self::LocalNotChosen,
+            Outcome::BelowFloor => Self::BelowFloor,
+            Outcome::BadFiles => Self::BadFiles,
+            Outcome::StoreFull => Self::StoreFull,
+            Outcome::StoreError => Self::StoreError,
+        }
+    }
+}
+
+/// The last look at the catalogue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LastCheck {
+    /// When the admission looked, RFC 3339, UTC, whole seconds; `None` when
+    /// it never did.
+    pub at: Option<String>,
+    pub result: CheckResult,
+}
+
+/// The `catalog` block of `inventory --json`: what the Settings pages show
+/// about the catalogue. Only the inventory carries it; `status --json` does
+/// not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CatalogBlock {
+    pub state: CatalogState,
+    /// Why an invalid index was refused, from the closed list of the
+    /// verification, in snake_case; `None` in every other state.
+    pub reason: Option<String>,
+    /// Who signed the index: `hyprnux` or `local:<name>`; `None` when no
+    /// index is held.
+    pub signer: Option<String>,
+    /// Where the catalogue is fetched from, as configured.
+    pub source: String,
+    /// Whether the automatic search is on.
+    pub auto: bool,
+    /// The series of the index held; `None` when none is.
+    pub serial: Option<u64>,
+    /// When that index was issued, RFC 3339, UTC, whole seconds.
+    pub issued: Option<String>,
+    /// When that index expires, in the same form.
+    pub expires: Option<String>,
+    /// How many droplets that index lists.
+    pub known: Option<usize>,
+    pub last_check: LastCheck,
 }
 
 /// Why a catalog withdrew a droplet (not produced yet).
@@ -215,6 +353,17 @@ pub enum BlockCode {
     PackagesUnreadable,
     /// System updates are pending and an install would run `pacman -S`.
     SystemUpdateNeeded,
+    /// A catalogue droplet whose requirements or conflicts cannot be met
+    /// alongside the droplets already kept; set aside alone, never an error.
+    /// Not produced yet.
+    CatalogUnresolvable,
+    /// It requires a droplet the catalogue withdrew. Not produced yet.
+    RequiresWithdrawn,
+    /// The catalogue withdrew it, and it is not applied. Not produced yet.
+    Withdrawn,
+    /// Every version the catalogue offers asks for a newer engine. Not
+    /// produced yet.
+    NeedsNewerEngine,
 }
 
 impl BlockCode {
@@ -403,6 +552,7 @@ pub fn assemble(
         devices: builds.into_iter().map(|b| b.row).collect(),
         droplets,
         last_run: last_run(state),
+        catalog: None,
     }
 }
 
@@ -553,6 +703,7 @@ fn shipped_row(
         shipped: is_resolvable(found, preview),
         withdrawn: None,
         catalog_unavailable: false,
+        differs: false,
         description: droplet.description.clone(),
         blocked,
         compat: Vec::new(),
@@ -578,14 +729,15 @@ fn state_only_row(record: &AppliedDroplet) -> DropletRow {
         name: record.name.to_string(),
         state: recorded_state(record),
         family: None,
-        source: if record.repo.starts_with("local:") {
-            SourceKind::Local
-        } else {
-            SourceKind::System
+        source: match record.origin() {
+            RecordOrigin::Local(_) => SourceKind::Local,
+            RecordOrigin::Catalog => SourceKind::Catalog,
+            RecordOrigin::System | RecordOrigin::Other => SourceKind::System,
         },
         shipped: false,
         withdrawn: None,
         catalog_unavailable: false,
+        differs: false,
         description: String::new(),
         blocked: Vec::new(),
         compat: Vec::new(),
@@ -1013,6 +1165,7 @@ mod tests {
                 .map(|d| found(d, DropletSource::System))
                 .collect(),
             issues: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -1094,6 +1247,7 @@ mod tests {
             packages_added: Vec::new(),
             packages_listed: Vec::new(),
             repo: "system".to_string(),
+            source_sha256: None,
             files: Vec::new(),
             dirs: Vec::new(),
             status,
@@ -1402,6 +1556,10 @@ mod tests {
             BlockCode::PackagePresent,
             BlockCode::PackagesUnreadable,
             BlockCode::SystemUpdateNeeded,
+            BlockCode::CatalogUnresolvable,
+            BlockCode::RequiresWithdrawn,
+            BlockCode::Withdrawn,
+            BlockCode::NeedsNewerEngine,
         ])
         .unwrap();
         assert_eq!(
@@ -1416,9 +1574,153 @@ mod tests {
                 "external_module",
                 "package_present",
                 "packages_unreadable",
-                "system_update_needed"
+                "system_update_needed",
+                "catalog_unresolvable",
+                "requires_withdrawn",
+                "withdrawn",
+                "needs_newer_engine"
             ])
         );
+    }
+
+    // Every state of the verification and every outcome of the admission gets
+    // its own word, the store's word with hyphens turned to underscores.
+    #[test]
+    fn test_catalog_words_follow_the_store_words() {
+        for state in [
+            IndexState::Verified,
+            IndexState::Stale,
+            IndexState::Invalid,
+            IndexState::Absent,
+            IndexState::NoAnchor,
+        ] {
+            assert_eq!(
+                serde_json::to_value(CatalogState::of(state)).unwrap(),
+                serde_json::json!(state.as_str().replace('-', "_"))
+            );
+        }
+        for outcome in [
+            Outcome::Admitted,
+            Outcome::Unchanged,
+            Outcome::Unreachable,
+            Outcome::HttpError,
+            Outcome::TooLarge,
+            Outcome::BadSignature,
+            Outcome::Off,
+            Outcome::FetchFailed,
+            Outcome::Invalid,
+            Outcome::NoAnchor,
+            Outcome::Stale,
+            Outcome::Clock,
+            Outcome::LocalNotChosen,
+            Outcome::BelowFloor,
+            Outcome::BadFiles,
+            Outcome::StoreFull,
+            Outcome::StoreError,
+        ] {
+            assert_eq!(
+                serde_json::to_value(CheckResult::of(outcome)).unwrap(),
+                serde_json::json!(outcome.as_str().replace('-', "_"))
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(CheckResult::NeverChecked).unwrap(),
+            serde_json::json!("never_checked")
+        );
+    }
+
+    // The block lists its keys in the order of the contract: a held index
+    // fills them all, a machine that never fetched leaves null in them.
+    #[test]
+    fn test_catalog_block_json() {
+        let verified = CatalogBlock {
+            state: CatalogState::Verified,
+            reason: None,
+            signer: Some("hyprnux".to_string()),
+            source: "https://example.invalid/catalog/v1/".to_string(),
+            auto: true,
+            serial: Some(1_796_630_400),
+            issued: Some("2026-12-07T10:00:00Z".to_string()),
+            expires: Some("2027-01-21T10:00:00Z".to_string()),
+            known: Some(12),
+            last_check: LastCheck {
+                at: Some("2026-12-07T11:00:00Z".to_string()),
+                result: CheckResult::Admitted,
+            },
+        };
+        assert_eq!(
+            serde_json::to_string(&verified).unwrap(),
+            concat!(
+                r#"{"state":"verified","reason":null,"signer":"hyprnux","#,
+                r#""source":"https://example.invalid/catalog/v1/","auto":true,"#,
+                r#""serial":1796630400,"issued":"2026-12-07T10:00:00Z","#,
+                r#""expires":"2027-01-21T10:00:00Z","known":12,"#,
+                r#""last_check":{"at":"2026-12-07T11:00:00Z","result":"admitted"}}"#
+            )
+        );
+
+        let never = CatalogBlock {
+            state: CatalogState::NoAnchor,
+            reason: None,
+            signer: None,
+            source: "https://example.invalid/catalog/v1/".to_string(),
+            auto: false,
+            serial: None,
+            issued: None,
+            expires: None,
+            known: None,
+            last_check: LastCheck {
+                at: None,
+                result: CheckResult::NeverChecked,
+            },
+        };
+        assert_eq!(
+            serde_json::to_string(&never).unwrap(),
+            concat!(
+                r#"{"state":"no_anchor","reason":null,"signer":null,"#,
+                r#""source":"https://example.invalid/catalog/v1/","auto":false,"#,
+                r#""serial":null,"issued":null,"expires":null,"known":null,"#,
+                r#""last_check":{"at":null,"result":"never_checked"}}"#
+            )
+        );
+    }
+
+    // New keys appear only with a value: an inventory with no catalogue block
+    // and a row that does not differ serialise exactly as before.
+    #[test]
+    fn test_catalog_block_and_differs_are_written_only_when_set() {
+        let discovery = discovery(vec![pci_droplet("cam", "7d19", "")]);
+        let mut inventory = run(
+            &pci_hardware(&["7d19"]),
+            &no_scan(),
+            &discovery,
+            &facts(&[]),
+            &State::new(),
+        );
+        let plain = serde_json::to_value(&inventory).unwrap();
+        assert!(plain.get("catalog").is_none());
+        assert!(plain["droplets"][0].get("differs").is_none());
+
+        inventory.catalog = Some(CatalogBlock {
+            state: CatalogState::Absent,
+            reason: None,
+            signer: None,
+            source: "https://example.invalid/catalog/v1/".to_string(),
+            auto: true,
+            serial: None,
+            issued: None,
+            expires: None,
+            known: None,
+            last_check: LastCheck {
+                at: None,
+                result: CheckResult::NeverChecked,
+            },
+        });
+        inventory.droplets[0].differs = true;
+        let set = serde_json::to_value(&inventory).unwrap();
+        assert_eq!(set["catalog"]["state"], "absent");
+        assert_eq!(set["droplets"][0]["differs"], true);
+        assert_eq!(set["schema"], INVENTORY_SCHEMA);
     }
 
     // A conflict makes the resolver refuse everything: the inventory still
@@ -1872,6 +2174,32 @@ mod tests {
         assert!(!system.shipped);
         assert_eq!(system.source, SourceKind::System);
         assert_eq!(system.state, DropletState::Applied);
+    }
+
+    // A record whose origin is the catalogue shows as a catalogue droplet
+    // when nothing else knows it; an origin that names no kind stays system.
+    #[test]
+    fn test_state_only_catalog_record_is_a_catalog_row() {
+        let mut from_catalog = record("from-catalog", DropletStatus::Applied);
+        from_catalog.repo = "catalog".to_string();
+        let mut other = record("from-repo", DropletStatus::Applied);
+        other.repo = "official".to_string();
+        let inventory = run(
+            &pci_hardware(&[]),
+            &no_scan(),
+            &Discovery::default(),
+            &facts(&[]),
+            &state_with(vec![from_catalog, other]),
+        );
+
+        assert_eq!(
+            droplet_row(&inventory, "from-catalog").source,
+            SourceKind::Catalog
+        );
+        assert_eq!(
+            droplet_row(&inventory, "from-repo").source,
+            SourceKind::System
+        );
     }
 
     // Applied or partial: what the record holds. Otherwise: what an install

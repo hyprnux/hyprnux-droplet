@@ -331,6 +331,7 @@ mod tests {
             packages_added: added.iter().map(|p| pkg(p)).collect(),
             packages_listed: listed.iter().map(|p| pkg(p)).collect(),
             repo: "system".to_string(),
+            source_sha256: None,
             files: Vec::new(),
             dirs: Vec::new(),
             status: Default::default(),

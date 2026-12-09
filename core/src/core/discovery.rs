@@ -44,6 +44,7 @@ use thiserror::Error;
 use super::droplet::Droplet;
 use super::payload::PayloadAccess;
 use super::types::{DropletName, RepoName};
+use crate::catalog::store::Retained;
 use crate::error::DropletError;
 use crate::repo::config::LocalApply;
 
@@ -433,11 +434,30 @@ impl fmt::Display for Issue {
     }
 }
 
+/// What the verified catalogue says about the droplets found, kept beside
+/// them rather than on each one so that a droplet stays what its source gave.
+/// Empty until a catalogue is read: with none, discovery and everything built
+/// on it behave as if the layer did not exist.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CatalogLayer {
+    /// The withdrawals in force, from the package and from the verified
+    /// indexes, each with the signer that published it.
+    pub withdrawn: Vec<Retained>,
+    /// The droplets whose catalogue copy may only repair what is applied
+    /// (a stale index): it never installs or upgrades anything.
+    pub repair_only: HashSet<DropletName>,
+    /// Why a catalogue version of a droplet was set aside, as one of the
+    /// closed words of the selection (`needs-newer-engine`, `withdrawn`...).
+    pub notes: HashMap<DropletName, &'static str>,
+}
+
 /// Every droplet kept, and every issue met on the way.
 #[derive(Debug, Clone, Default)]
 pub struct Discovery {
     pub droplets: Vec<DiscoveredDroplet>,
     pub issues: Vec<Issue>,
+    /// What the catalogue adds; empty by default.
+    pub catalog: CatalogLayer,
 }
 
 impl Discovery {
@@ -522,7 +542,11 @@ pub fn discover(sources: &[SourceSpec]) -> Discovery {
         }
     }
 
-    Discovery { droplets, issues }
+    Discovery {
+        droplets,
+        issues,
+        ..Default::default()
+    }
 }
 
 /// Why a source root was not opened.
@@ -985,6 +1009,23 @@ mod tests {
 
     fn kinds(discovery: &Discovery) -> Vec<IssueKind> {
         discovery.issues.iter().map(|i| i.kind.clone()).collect()
+    }
+
+    // The catalogue layer is empty unless something fills it, and discovery
+    // never does: a machine with no catalogue sees none of it.
+    #[test]
+    fn test_catalog_layer_is_empty_by_default() {
+        let found = discover(&[]);
+        assert_eq!(found.catalog, CatalogLayer::default());
+        assert!(found.catalog.withdrawn.is_empty());
+        assert!(found.catalog.repair_only.is_empty());
+        assert!(found.catalog.notes.is_empty());
+
+        let named = DropletName::new("cam".to_string()).unwrap();
+        let mut layer = CatalogLayer::default();
+        layer.repair_only.insert(named.clone());
+        layer.notes.insert(named, "needs-newer-engine");
+        assert_ne!(layer, CatalogLayer::default());
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use chrono::{DateTime, Utc};
+use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -41,6 +42,17 @@ pub struct AppliedDroplet {
     #[serde(default, rename = "packages", skip_serializing_if = "Vec::is_empty")]
     pub packages_listed: Vec<PackageName>,
     pub repo: String,
+    /// sha256 of the catalogue manifest of the version applied, 64
+    /// lower-case hex digits. Only a droplet applied from the catalogue has
+    /// one: it names the exact bytes this record was laid down from, so that
+    /// a repair can insist on them. Absent for every other record, and in a
+    /// record an older engine wrote or rewrote.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_pin"
+    )]
+    pub source_sha256: Option<String>,
     /// Whole files created for `files:`.
     #[serde(default)]
     pub files: Vec<AppliedFile>,
@@ -55,6 +67,60 @@ pub struct AppliedDroplet {
     /// older records). A resume knows by it that its run ended.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub run: String,
+}
+
+/// Where a record says its droplet was laid down from: the free text of
+/// [`AppliedDroplet::repo`], read once here so that no caller matches on a
+/// prefix of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordOrigin<'a> {
+    /// The packaged droplets (`system`).
+    System,
+    /// A local folder (`local:<folder>`), with the folder as recorded.
+    Local(&'a str),
+    /// The verified catalogue (`catalog`).
+    Catalog,
+    /// Any other text: a record from an older engine, which named a
+    /// repository, or one this version does not know.
+    Other,
+}
+
+impl<'a> RecordOrigin<'a> {
+    /// Reads the `repo` text of a record. It never fails: a text that is not
+    /// one of the origins above is [`RecordOrigin::Other`].
+    pub fn parse(repo: &'a str) -> Self {
+        if let Some(folder) = repo.strip_prefix("local:") {
+            return Self::Local(folder);
+        }
+        match repo {
+            "system" => Self::System,
+            "catalog" => Self::Catalog,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Reads the optional `source_sha256` of a record, refusing a value that is
+/// not 64 lower-case hex digits: a pin that cannot be compared with a digest
+/// must fail the read rather than silently never match.
+fn deserialize_pin<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let pin = Option::<String>::deserialize(deserializer)?;
+    match pin {
+        Some(text) if !is_sha256_hex(&text) => Err(D::Error::custom(format!(
+            "source_sha256 '{text}' is not 64 lower-case hex digits"
+        ))),
+        other => Ok(other),
+    }
+}
+
+impl AppliedDroplet {
+    /// Where the record says the droplet came from.
+    pub fn origin(&self) -> RecordOrigin<'_> {
+        RecordOrigin::parse(&self.repo)
+    }
 }
 
 /// Whether a recorded droplet is whole.
@@ -411,6 +477,7 @@ mod tests {
             packages_added: vec![],
             packages_listed: vec![],
             repo: "test-repo".to_string(),
+            source_sha256: None,
             files: vec![],
             dirs: vec![],
             status: DropletStatus::Applied,
@@ -839,6 +906,67 @@ mod tests {
         let old: AppliedDroplet = serde_yaml::from_str(yaml).unwrap();
         assert!(old.files.is_empty());
         assert!(old.dirs.is_empty());
+    }
+
+    // The repo text of a record is read as one origin: the folder of a local
+    // record is kept, and any text that names no origin is `Other`.
+    #[test]
+    fn test_record_origin_is_read_from_the_repo_text() {
+        for (repo, origin) in [
+            ("system", RecordOrigin::System),
+            ("local:/srv/x", RecordOrigin::Local("/srv/x")),
+            ("local:", RecordOrigin::Local("")),
+            ("catalog", RecordOrigin::Catalog),
+            ("official", RecordOrigin::Other),
+            ("", RecordOrigin::Other),
+            ("System", RecordOrigin::Other),
+            ("catalog:x", RecordOrigin::Other),
+            ("xlocal:/a", RecordOrigin::Other),
+        ] {
+            assert_eq!(RecordOrigin::parse(repo), origin, "{repo:?}");
+        }
+        let mut droplet = create_test_droplet("t");
+        droplet.repo = "local:/srv/d".to_string();
+        assert_eq!(droplet.origin(), RecordOrigin::Local("/srv/d"));
+    }
+
+    // The catalogue pin is written only when there is one, so a state that
+    // holds none stays as it was; a record without the key loads with none.
+    #[test]
+    fn test_source_pin_is_written_only_when_present() {
+        let mut droplet = create_test_droplet("t");
+        let plain = serde_yaml::to_string(&droplet).unwrap();
+        assert!(!plain.contains("source_sha256"), "{plain}");
+        let old: AppliedDroplet = serde_yaml::from_str(&plain).unwrap();
+        assert_eq!(old.source_sha256, None);
+
+        let pin = "c".repeat(64);
+        droplet.source_sha256 = Some(pin.clone());
+        let pinned = serde_yaml::to_string(&droplet).unwrap();
+        assert!(pinned.contains(&format!("source_sha256: {pin}")));
+        let back: AppliedDroplet = serde_yaml::from_str(&pinned).unwrap();
+        assert_eq!(back.source_sha256, droplet.source_sha256);
+    }
+
+    // A pin that is not 64 lower-case hex digits refuses the record, so the
+    // whole state file, rather than a pin that can never match a digest.
+    #[test]
+    fn test_invalid_source_pin_refuses_the_state() {
+        let head = "version: 2\nlast_updated: 2026-01-01T00:00:00Z\napplied_droplets:\n\
+                    - name: cam\n  version: 1\n  applied_at: 2026-01-01T00:00:00Z\n  \
+                    patches: []\n  repo: catalog\n";
+        let (upper, short) = ("C".repeat(64), "c".repeat(63));
+        for bad in ["abc", upper.as_str(), short.as_str(), "\"\""] {
+            let yaml = format!("{head}  source_sha256: {bad}\n");
+            let error = State::parse(yaml.as_bytes()).unwrap_err();
+            assert!(matches!(error, DropletError::StateParse { .. }), "{bad}");
+        }
+        let good = format!("{head}  source_sha256: {}\n", "c".repeat(64));
+        let state = State::parse(good.as_bytes()).unwrap();
+        assert_eq!(
+            state.applied_droplets[0].source_sha256,
+            Some("c".repeat(64))
+        );
     }
 
     // A created file and folder keep their record through the state file;

@@ -48,8 +48,13 @@ use crate::error::{package_list, DropletError};
 
 /// Where the run in progress writes its steps.
 pub const JOURNAL_FILE: &str = "/etc/hyprnux/droplets/journal.yaml";
-/// The journal schema this version writes and reads.
-pub const JOURNAL_SCHEMA: u32 = 1;
+/// The newest journal schema this version reads and writes. Version 2 adds
+/// the optional `source_sha256`; version 1 is still read.
+pub const JOURNAL_SCHEMA: u32 = 2;
+/// The schema of a journal that holds no pin. It is written as version 1 so
+/// that an older engine, which refuses any other version, can still resume a
+/// run this one cut.
+const JOURNAL_SCHEMA_BASE: u32 = 1;
 
 /// What a run does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,24 +107,35 @@ pub struct Journal {
     pub droplet: DropletName,
     pub droplet_version: u32,
     pub repo: String,
+    /// The catalogue manifest digest the droplet is laid down from, so that a
+    /// resume records the same pin as a finished run would have. Present
+    /// only in a version 2 journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_sha256: Option<String>,
     #[serde(default)]
     pub steps: Vec<Step>,
 }
 
 impl Journal {
-    /// Reads a journal: schema 1, a run id, each sha256 and staged name in
-    /// the shape the engine writes. Anything else refuses the whole file.
+    /// Reads a journal: schema 1 or 2, a run id, the pin if any, each sha256
+    /// and staged name in the shape the engine writes. Anything else refuses
+    /// the whole file.
     pub fn parse(bytes: &[u8]) -> Result<Self, DropletError> {
         let invalid = |reason: String| DropletError::JournalInvalid {
             path: JOURNAL_FILE.to_string(),
             reason,
         };
         let journal: Journal = serde_yaml::from_slice(bytes).map_err(|e| invalid(e.to_string()))?;
-        if journal.version != JOURNAL_SCHEMA {
+        if !(JOURNAL_SCHEMA_BASE..=JOURNAL_SCHEMA).contains(&journal.version) {
             return Err(invalid(format!(
-                "schema {}, this version reads {JOURNAL_SCHEMA}",
+                "schema {}, this version reads {JOURNAL_SCHEMA_BASE} to {JOURNAL_SCHEMA}",
                 journal.version
             )));
+        }
+        if let Some(pin) = &journal.source_sha256 {
+            if !is_sha256(pin) {
+                return Err(invalid(format!("pin '{pin}' is not 64 hex digits")));
+            }
         }
         if !is_random_name("", &journal.run) {
             return Err(invalid(format!(
@@ -187,6 +203,10 @@ pub struct DropletWrites {
     pub name: DropletName,
     pub version: u32,
     pub repo: String,
+    /// sha256 of the catalogue manifest the payloads were read through, 64
+    /// lower-case hex digits; `None` for a droplet that does not come from
+    /// the catalogue. It travels through the journal into the record.
+    pub source_sha256: Option<String>,
     pub patches: Vec<PatchWrite>,
     pub files: Vec<FileWrite>,
     pub packages: Vec<PackageName>,
@@ -424,13 +444,18 @@ impl<'a> Run<'a> {
         let run = Self {
             writer,
             journal: Journal {
-                version: JOURNAL_SCHEMA,
+                version: if writes.source_sha256.is_some() {
+                    JOURNAL_SCHEMA
+                } else {
+                    JOURNAL_SCHEMA_BASE
+                },
                 run,
                 operation: Operation::Install,
                 started_at: Utc::now(),
                 droplet: writes.name.clone(),
                 droplet_version: writes.version,
                 repo: writes.repo.clone(),
+                source_sha256: writes.source_sha256.clone(),
                 steps: Vec::new(),
             },
             kind: Written::Patch,
@@ -549,6 +574,7 @@ impl<'a> Run<'a> {
             packages_added: added,
             packages_listed: listed,
             repo: writes.repo.clone(),
+            source_sha256: writes.source_sha256.clone(),
             files: done.files,
             dirs,
             status: DropletStatus::Applied,
@@ -1084,6 +1110,7 @@ fn finish(
             packages_added: undone.packages_added,
             packages_listed: undone.packages_listed,
             repo: journal.repo.clone(),
+            source_sha256: journal.source_sha256.clone(),
             files: undone.files,
             dirs: undone.dirs,
             status: DropletStatus::Partial,
@@ -1232,6 +1259,7 @@ mod tests {
             name: name("t"),
             version: 1,
             repo: "official".to_string(),
+            source_sha256: None,
             patches: vec![PatchWrite {
                 target: PatchTarget::for_droplet(&name("t")),
                 content: b"x = 1\n".to_vec(),
@@ -2094,14 +2122,25 @@ mod tests {
 
     /// A journal written by the test, `0600`, with `steps`.
     fn put_journal(b: &Bench, run: &str, steps: Vec<Step>) -> Journal {
+        put_pinned_journal(b, run, steps, None)
+    }
+
+    /// `put_journal` with the pin of a catalogue droplet: a journal that holds
+    /// one is version 2, as the engine writes it, any other is version 1.
+    fn put_pinned_journal(b: &Bench, run: &str, steps: Vec<Step>, pin: Option<&str>) -> Journal {
         let journal = Journal {
-            version: JOURNAL_SCHEMA,
+            version: if pin.is_some() {
+                JOURNAL_SCHEMA
+            } else {
+                JOURNAL_SCHEMA_BASE
+            },
             run: run.to_string(),
             operation: Operation::Install,
             started_at: Utc::now(),
             droplet: name("t"),
             droplet_version: 1,
             repo: "official".to_string(),
+            source_sha256: pin.map(str::to_string),
             steps,
         };
         fs::write(
@@ -2256,6 +2295,73 @@ mod tests {
         assert_eq!(b.tree(false), after);
     }
 
+    // A journal that holds no pin is written as version 1, so that an older
+    // engine can still resume it; one that holds a pin is version 2. Either
+    // way the record the run commits carries the pin of its writes.
+    #[test]
+    fn test_journal_version_follows_the_pin() {
+        let pin = "a".repeat(64);
+        for (source, version) in [(None, 1), (Some(pin), 2)] {
+            let b = Bench::new();
+            let w = b.writer();
+            let lock = w.lock().unwrap();
+            let path = b.path(JOURNAL_FILE);
+            let step = fake(|_| {
+                let text = fs::read_to_string(&path).unwrap();
+                let journal = Journal::parse(text.as_bytes()).unwrap();
+                assert_eq!(journal.version, version);
+                assert_eq!(journal.source_sha256, source);
+                assert_eq!(text.contains("source_sha256"), source.is_some());
+                Ok(Vec::new())
+            });
+            let given = DropletWrites {
+                source_sha256: source.clone(),
+                ..writes()
+            };
+
+            let applied = apply_droplet(&w, &lock, &mut State::new(), &given, &step).unwrap();
+
+            assert_eq!(step.calls.get(), 1);
+            assert_eq!(applied.source_sha256, source);
+            let disk = b.load();
+            let recorded = disk.get_droplet(&name("t")).unwrap();
+            assert_eq!(recorded.source_sha256, source);
+        }
+    }
+
+    // A version 1 journal, left by an older engine, resumes into a record
+    // with no pin; a version 2 journal hands its pin to the partial record.
+    #[test]
+    fn test_resume_records_the_pin_of_the_journal() {
+        let pin = "b".repeat(64);
+        for (given, version) in [(None, 1), (Some(pin.as_str()), 2)] {
+            let b = Bench::new();
+            let steps = vec![Step::Packages {
+                names: vec![package("t-tools")],
+            }];
+            let journal = put_pinned_journal(&b, RUN, steps, given);
+            let text = fs::read_to_string(b.path(JOURNAL_FILE)).unwrap();
+            let first_line = text.lines().next().unwrap();
+            assert_eq!(first_line, format!("version: {version}"));
+            assert_eq!(journal.version, version);
+
+            let w = b.writer();
+            let lock = w.lock().unwrap();
+            let mut state = State::new();
+            let report = resume(&w, &lock, &mut state).unwrap().unwrap();
+
+            assert!(report.partial());
+            assert!(!b.journal_exists());
+            let disk = b.load();
+            let found = name("t");
+            for recorded in [state.get_droplet(&found), disk.get_droplet(&found)] {
+                let recorded = recorded.unwrap();
+                assert_eq!(recorded.status, DropletStatus::Partial);
+                assert_eq!(recorded.source_sha256.as_deref(), given);
+            }
+        }
+    }
+
     // A run is refused before it writes anything: droplet already
     // recorded, journal left by a run not resumed, lock of another root.
     #[test]
@@ -2296,8 +2402,9 @@ mod tests {
     fn test_invalid_journal_refused() {
         let good = |b: &Bench| put_journal(b, RUN, vec![file_step(b, FILE, BODY)]);
         type Change = fn(&str) -> String;
-        let cases: [(&str, Change); 4] = [
-            ("schema", |y| y.replace("version: 1", "version: 2")),
+        let cases: [(&str, Change); 5] = [
+            ("schema", |y| y.replace("version: 1", "version: 3")),
+            ("pin", |y| y.replace("steps:", "source_sha256: x\nsteps:")),
             ("run id", |y| y.replace(RUN, "0123")),
             ("sha256", |y| {
                 let sha = hex::encode(Sha256::digest(BODY));

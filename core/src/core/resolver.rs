@@ -478,6 +478,7 @@ mod tests {
         let alone = Discovery {
             droplets: vec![found("local", DropletSource::Dir)],
             issues: Vec::new(),
+            ..Default::default()
         };
         let result = resolve_discovered(&alone, &hw, None, Edition::Community).unwrap();
         assert_eq!(result.to_apply.len(), 1);
@@ -491,6 +492,7 @@ mod tests {
                 far,
             ],
             issues: Vec::new(),
+            ..Default::default()
         };
         let result = resolve_discovered(&mixed, &hw, None, Edition::Community).unwrap();
         let applied: Vec<_> = result.to_apply.iter().map(|n| n.to_string()).collect();

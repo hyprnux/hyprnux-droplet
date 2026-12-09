@@ -178,6 +178,7 @@ mod tests {
             packages_added: Vec::new(),
             packages_listed: Vec::new(),
             repo: "system".to_string(),
+            source_sha256: None,
             files: Vec::new(),
             dirs: Vec::new(),
             status,
@@ -219,6 +220,7 @@ mod tests {
                 shipped("cam-new", BUILT),
             ],
             issues: Vec::new(),
+            ..Default::default()
         };
         (state, discovery)
     }

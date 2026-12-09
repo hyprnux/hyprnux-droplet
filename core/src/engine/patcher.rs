@@ -673,6 +673,7 @@ mod tests {
             packages_added: vec![t_pkg()],
             packages_listed: Vec::new(),
             repo: "official".to_string(),
+            source_sha256: None,
             files: Vec::new(),
             dirs: Vec::new(),
             status: Default::default(),

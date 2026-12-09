@@ -493,6 +493,7 @@ mod tests {
             packages_added: Vec::new(),
             packages_listed: Vec::new(),
             repo: "official".to_string(),
+            source_sha256: None,
             files: Vec::new(),
             dirs: Vec::new(),
             status: Default::default(),
@@ -529,6 +530,7 @@ mod tests {
                 access: None,
             }],
             issues: Vec::new(),
+            ..Default::default()
         };
         plan(
             &discovery,
@@ -551,6 +553,7 @@ mod tests {
             packages_added: Vec::new(),
             packages_listed: Vec::new(),
             repo: "official".to_string(),
+            source_sha256: None,
             files: Vec::new(),
             dirs: Vec::new(),
             status,
@@ -619,6 +622,7 @@ mod tests {
                 access: None,
             }],
             issues: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -723,6 +727,7 @@ mod tests {
                 access: None,
             }],
             issues: Vec::new(),
+            ..Default::default()
         };
 
         let run = plan(&discovery, &hw, &facts, &State::new(), Edition::Community).unwrap();
@@ -789,6 +794,7 @@ mod tests {
                 from_source("b", official(), ""),
             ],
             issues: Vec::new(),
+            ..Default::default()
         };
         let error = match plan(&discovery, &hw, &facts, &State::new(), Edition::Community) {
             Ok(run) => panic!("a planned with b from git: {:?}", run.steps),
@@ -810,6 +816,7 @@ mod tests {
                 from_source("b", official(), "conflicts: [a]\n"),
             ],
             issues: Vec::new(),
+            ..Default::default()
         };
         let run = plan(&discovery, &hw, &facts, &State::new(), Edition::Community).unwrap();
         let steps: Vec<_> = run.steps.iter().map(|s| s.name.as_str()).collect();
@@ -836,6 +843,7 @@ mod tests {
                 from_source("colour", DropletSource::System, ""),
             ],
             issues: Vec::new(),
+            ..Default::default()
         };
         let run = plan(&discovery, &hw, &facts, &State::new(), Edition::Community).unwrap();
         let json = dry_run_json(&run);

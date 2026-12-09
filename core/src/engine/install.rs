@@ -233,6 +233,9 @@ pub fn prepare(selected: &[&DiscoveredDroplet]) -> Result<Vec<DropletWrites>, Dr
             // `local:<folder>` for a local droplet: the state
             // keeps where it came from.
             repo: found.origin(),
+            // No candidate carries a catalogue pin yet: the lot that loads
+            // catalogue droplets sets it here from the manifest it verified.
+            source_sha256: None,
             patches,
             files,
             packages: droplet.packages.install.clone(),
@@ -487,6 +490,7 @@ fn keep_partial(
             packages_added: Vec::new(),
             packages_listed: Vec::new(),
             repo: laid.repo.clone(),
+            source_sha256: laid.source_sha256.clone(),
             files: Vec::new(),
             dirs: Vec::new(),
             status: DropletStatus::Partial,
@@ -1270,6 +1274,7 @@ mod tests {
         assert_eq!(writes[0].patches[0].content, b"x = 1\n");
         assert_eq!(writes[0].files[0].content, b"version: 1\n");
         assert_eq!(writes[0].repo, "system");
+        assert_eq!(writes[0].source_sha256, None);
     }
 
     // A payload turned into a link, or a yaml changed, after the
@@ -1818,6 +1823,7 @@ mod tests {
                 packages_added: Vec::new(),
                 packages_listed: Vec::new(),
                 repo: "system".to_string(),
+                source_sha256: None,
                 files: Vec::new(),
                 dirs: Vec::new(),
                 status: DropletStatus::Applied,
