@@ -1851,7 +1851,7 @@ mod tests {
         assert!(!names.iter().any(|n| n.starts_with(".new-")), "{names:?}");
         assert_eq!(
             Bench::names(&bench.store_path("series")),
-            [first.serial.to_string()]
+            [format!("official-{}", first.serial)]
         );
         // With room, the same index goes in.
         let report = run(&bench, &runner, &anchors, T0 + 80);

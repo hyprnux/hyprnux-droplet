@@ -589,11 +589,13 @@ mod tests {
     use crate::catalog::anchors::Signer;
     use crate::catalog::index::WithdrawalReason;
     use crate::catalog::store::Retained;
-    use crate::core::discovery::DropletSource;
+    use crate::core::discovery::{DropletSource, Trust};
     use crate::core::hardware::{CpuInfo, DmiInfo};
+    use crate::core::payload::PayloadAccess;
     use crate::core::system::{BootKernel, ModuleIndex};
     use crate::core::types::{DropletName, KernelVersion};
     use std::collections::BTreeSet;
+    use std::fs::File;
     use std::path::{Path, PathBuf};
 
     fn droplet(name: &str, requires: &str) -> Droplet {
@@ -1508,13 +1510,22 @@ mod tests {
         assert!(matches!(error, DropletError::InstallRefused(_)), "{error}");
     }
 
-    /// A copy of `droplet` as the catalogue offers it.
+    /// A copy of `droplet` as the catalogue offers it. A loaded index only
+    /// yields a droplet together with the access to its payloads, which is
+    /// never read here: a catalogue copy without one is listed and never
+    /// planned.
     fn from_catalog(droplet: Droplet) -> DiscoveredDroplet {
+        let access = PayloadAccess::new(
+            File::open(".").unwrap(),
+            Trust::root_only(),
+            "0".repeat(64),
+            droplet.name.clone(),
+        );
         DiscoveredDroplet {
             droplet,
             path: PathBuf::from("droplet.yaml"),
             source: DropletSource::Catalog,
-            access: None,
+            access: Some(access),
         }
     }
 
