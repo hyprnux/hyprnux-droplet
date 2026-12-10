@@ -118,6 +118,10 @@ pub const FETCH_OBJECTS_DIR: &str = "objects";
 const MAX_RESULT_BYTES: u64 = 64;
 /// What `last_check` says when the clock is out of what a date can write.
 const EPOCH: &str = "1970-01-01T00:00:00Z";
+/// The note of a pass that removed no object because the caller could not say
+/// which ones the droplets applied from the catalogue still need.
+const KEPT_EVERY_OBJECT: &str =
+    "cleanup: what the applied droplets need is not known, so no object was removed";
 
 /// What the fetch said, in the words of its closed list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -291,8 +295,10 @@ pub struct AdmitRequest<'a> {
     pub edition: Edition,
     /// The time now, for the dates of the index and of the status.
     pub now: UnixTime,
-    /// The digests the cleanup must keep whatever the series say.
-    pub pinned: &'a [Digest],
+    /// The digests the cleanup must keep whatever the series say, or `None`
+    /// when the caller could not work them out: the cleanup then removes no
+    /// object at all, since it cannot tell which ones are still needed.
+    pub pinned: Option<&'a [Digest]>,
     /// Where the copy of the status goes, when it goes anywhere.
     pub status_copy: Option<&'a OperationWriter>,
     /// The one local anchor whose index may become the active series, set
@@ -425,7 +431,14 @@ pub fn admit(request: &AdmitRequest<'_>) -> Result<AdmitReport, AdmitError> {
             notes.push(format!("catalog.json: {error}"));
         }
     }
-    let cleaned = match store.cleanup(&root, &lock, request.pinned) {
+    let cleaned = match request.pinned {
+        Some(pinned) => store.cleanup(&root, &lock, pinned),
+        None => {
+            notes.push(KEPT_EVERY_OBJECT.to_string());
+            store.cleanup_keeping_every_object(&root, &lock)
+        }
+    };
+    let cleaned = match cleaned {
         Ok(cleaned) => cleaned,
         Err(error) => {
             notes.push(format!("cleanup: {error}"));
@@ -950,7 +963,7 @@ pub(crate) mod test_support {
                 anchors,
                 edition: Edition::Community,
                 now: UnixTime(now),
-                pinned,
+                pinned: Some(pinned),
                 status_copy: Some(&self.run),
                 accept_local: None,
             }
@@ -2030,6 +2043,29 @@ mod tests {
             assert!(objects.contains(&digest.to_string()), "{digest}");
         }
         assert_eq!(objects.len(), 6);
+    }
+
+    // When the caller cannot say which digests are needed, the old series go
+    // but every object stays, and the report says why.
+    #[test]
+    fn test_unknown_pins_keep_every_object_and_say_so() {
+        let bench = Bench::new("admit-");
+        admitted(&bench, 1, 10, &[]);
+        let anchors = anchors(0);
+        let runner = FakeGpgv::official();
+        for (version, at) in [(2, 20), (3, 30)] {
+            bench.stage(version, at, "");
+            let request = AdmitRequest {
+                pinned: None,
+                ..bench.request(&runner, &anchors, T0 + at + 60, &[])
+            };
+            let report = admit(&request).unwrap();
+            assert_eq!(report.outcome, Outcome::Admitted, "{report:?}");
+            assert_eq!(report.cleaned.objects, 0);
+            assert_eq!(report.notes, [KEPT_EVERY_OBJECT.to_string()]);
+        }
+        assert_eq!(Bench::names(&bench.store_path("series")).len(), 2);
+        assert_eq!(Bench::names(&bench.store_path("objects")).len(), 6);
     }
 
     #[test]

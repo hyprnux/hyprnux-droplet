@@ -251,16 +251,14 @@ fn cmd_admit() -> anyhow::Result<()> {
     let writer = OperationWriter::system();
     // What is applied from the catalogue keeps its manifest and its files
     // through the cleanup of this pass, so that a droplet left partial can
-    // still be repaired from its own copy. A state that cannot be read keeps
-    // nothing more than the series the store holds anyway.
+    // still be repaired from its own copy. A state that cannot be read says
+    // nothing about what is needed, so the cleanup then removes no object
+    // (the report of the pass says so).
     let pinned = match State::load() {
-        Ok(state) => pinned_objects(&store, &state.applied_droplets),
+        Ok(state) => Some(pinned_objects(&store, &state.applied_droplets)),
         Err(error) => {
-            eprintln!(
-                "warning: the applied droplets could not be read, so the cleanup keeps \
-                 no object for them: {error}"
-            );
-            Vec::new()
+            eprintln!("warning: the applied droplets could not be read: {error}");
+            None
         }
     };
     let report = admit::admit(&AdmitRequest {
@@ -270,7 +268,7 @@ fn cmd_admit() -> anyhow::Result<()> {
         anchors: &anchors,
         edition,
         now: now()?,
-        pinned: &pinned,
+        pinned: pinned.as_deref(),
         status_copy: Some(&writer),
         // Only a source chosen with `--developer NAME` names a signer; with
         // no file, or one that cannot be read, or the old form that names

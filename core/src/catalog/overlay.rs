@@ -62,6 +62,10 @@ pub struct OverlayRequest<'a> {
     pub applied: &'a [AppliedDroplet],
     /// The withdrawals the package ships.
     pub shipped: &'a [Retained],
+    /// Whether the catalogue may only repair what is applied, though its
+    /// index is verified: set when the list of withdrawals the package ships
+    /// could not be read (see [`LoadRequest::hold_back`]).
+    pub hold_back: bool,
 }
 
 /// The discovery with the catalogue laid over it, and what the store said.
@@ -91,6 +95,7 @@ pub fn overlay(found: Discovery, request: &OverlayRequest<'_>) -> Overlaid {
         edition: request.edition,
         applied: request.applied,
         shipped: request.shipped,
+        hold_back: request.hold_back,
     });
     Overlaid {
         discovery: merge(found, loaded),
@@ -119,6 +124,11 @@ pub fn lay_over_system(
         source
     };
     let (shipped, issue) = read_shipped_withdrawals(&[source]);
+    // The list the package ships is the second channel of withdrawals, the one
+    // a stolen signing key cannot empty. While it cannot be read, a catalogue
+    // that withdraws nothing could not be told from one that was emptied, so
+    // it is held back to repairs; the droplets of the package are untouched.
+    let hold_back = issue.is_some();
     found.issues.extend(issue);
     let store = Store::system();
     let anchors = load_anchors(&AnchorSource::System);
@@ -134,6 +144,7 @@ pub fn lay_over_system(
             edition,
             applied,
             shipped: &shipped,
+            hold_back,
         },
     )
 }
@@ -314,6 +325,7 @@ mod tests {
                 edition: Edition::Community,
                 applied: &state.applied_droplets,
                 shipped: &[],
+                hold_back: false,
             },
         );
         let run = plan(
@@ -470,6 +482,7 @@ mod tests {
                     edition: Edition::Community,
                     applied: &state.applied_droplets,
                     shipped: &[],
+                    hold_back: false,
                 },
             );
             let run = plan(
@@ -565,6 +578,7 @@ mod tests {
                 edition: Edition::Community,
                 applied: &state.applied_droplets,
                 shipped: &[],
+                hold_back: false,
             },
         );
         let run = plan(
@@ -604,6 +618,7 @@ mod tests {
                 edition: Edition::Community,
                 applied: &[],
                 shipped: &[],
+                hold_back: false,
             },
         );
         let seen: Vec<_> = overlaid

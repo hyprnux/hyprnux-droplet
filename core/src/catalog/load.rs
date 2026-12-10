@@ -22,7 +22,8 @@
 //!   applied: a droplet whose record was laid down from the catalogue, with
 //!   the pin of the manifest it came from, is offered again at that same
 //!   version and that same manifest, marked in
-//!   [`CatalogLayer::repair_only`], and nothing else is;
+//!   [`CatalogLayer::repair_only`], and nothing else is. A verified one is
+//!   held back the same way when [`LoadRequest::hold_back`] says so;
 //! - a droplet applied from the catalogue and left `partial` is repaired at
 //!   the version it was laid down at, never moved to a higher one. When the
 //!   index no longer serves that version as it was, nothing is offered and
@@ -85,6 +86,12 @@ pub struct LoadRequest<'a> {
     /// The withdrawals the package ships (see
     /// [`crate::core::discovery::read_shipped_withdrawals`]).
     pub shipped: &'a [Retained],
+    /// Whether the catalogue may only repair what is applied, as a stale
+    /// index does, though its index is verified. Set when the list of
+    /// withdrawals the package ships could not be read: that list is the one
+    /// the server cannot empty, so without it nothing new is taken from the
+    /// catalogue, and what is applied can still be repaired.
+    pub hold_back: bool,
 }
 
 /// What a load gives.
@@ -130,7 +137,7 @@ pub fn load(request: &LoadRequest<'_>) -> Loaded {
     };
     let mut droplets = Vec::new();
     let stale = match read.state {
-        State::Verified => false,
+        State::Verified => request.hold_back,
         State::Stale => true,
         State::Invalid | State::Absent | State::NoAnchor => return Loaded { droplets, layer },
     };
@@ -616,6 +623,7 @@ mod tests {
             edition: Edition::Community,
             applied,
             shipped,
+            hold_back: false,
         })
     }
 
@@ -759,6 +767,7 @@ mod tests {
             edition: Edition::Pro,
             applied: &[],
             shipped: &[],
+            hold_back: false,
         });
         assert!(found.droplets.is_empty());
         assert_eq!(found.layer.notes[&name_of("thing")], "not-in-edition");
@@ -853,6 +862,42 @@ mod tests {
         assert!(found.droplets.is_empty() && found.layer.repair_only.is_empty());
         let packaged = [record("thing", 3, "system", Some(&thing_pin), status)];
         assert!(load_with(&bench, &read, &packaged, &[]).droplets.is_empty());
+    }
+
+    // With the package's own list of withdrawals unreadable, a verified index
+    // is held back like a stale one: nothing new is taken from it, and what is
+    // applied from it can still be repaired.
+    #[test]
+    fn test_a_verified_catalog_is_held_back_to_repairs_when_asked() {
+        let bench = Bench::new("catalog-load-");
+        ship_cam(&bench, 2);
+        admit_official(&bench, 3, "");
+        let read = read_at(&bench, T0 + 120);
+        assert_eq!(read.state, State::Verified);
+        let thing_pin = manifest_pin(&read, "thing");
+        let status = DropletStatus::Applied;
+        let applied = [record("thing", 3, "catalog", Some(&thing_pin), status)];
+        let held = |applied: &[AppliedDroplet]| {
+            load(&LoadRequest {
+                store: &bench.store,
+                read: &read,
+                edition: Edition::Community,
+                applied,
+                shipped: &[],
+                hold_back: true,
+            })
+        };
+
+        let found = held(&applied);
+        assert_eq!(names_of(&found), vec!["thing"]);
+        assert_eq!(found.droplets[0].source_sha256(), Some(thing_pin.as_str()));
+        assert!(found.layer.repair_only.contains(&name_of("thing")));
+        assert_eq!(found.layer.repair_only.len(), 1);
+
+        // Nothing applied from the catalogue: nothing new is offered, `cam`
+        // included, while the same read without the hold offers both.
+        assert!(held(&[]).droplets.is_empty());
+        assert_eq!(names_of(&load_with(&bench, &read, &[], &[])).len(), 2);
     }
 
     // A partial droplet is offered at the version it was laid down at; when

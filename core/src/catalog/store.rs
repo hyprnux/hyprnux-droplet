@@ -73,8 +73,8 @@ use thiserror::Error;
 
 use super::anchors::Signer;
 use super::index::{
-    parse_index, parse_manifest, Withdrawal, WithdrawalReason, MAX_INDEX_BYTES, MAX_MANIFEST_BYTES,
-    MAX_NOTE_CHARS,
+    note_is_valid, parse_index, parse_manifest, Withdrawal, WithdrawalReason, MAX_INDEX_BYTES,
+    MAX_MANIFEST_BYTES, MAX_NOTE_CHARS,
 };
 use crate::core::discovery::{at_os, open_dir, read_held, Trust};
 use crate::core::types::DropletName;
@@ -317,9 +317,10 @@ impl WireRetained {
         let signer = Signer::parse(&self.signer)
             .ok_or_else(|| "a withdrawal names a signer that is not one".to_string())?;
         if let Some(note) = &self.note {
-            if !(1..=MAX_NOTE_CHARS).contains(&note.chars().count()) {
+            if !note_is_valid(note) {
                 return Err(format!(
-                    "the note of the withdrawal of {} is not 1 to {MAX_NOTE_CHARS} characters",
+                    "the note of the withdrawal of {} is not 1 to {MAX_NOTE_CHARS} characters \
+                     without a control character",
                     self.name
                 ));
             }
@@ -1019,9 +1020,11 @@ impl Store {
     /// Removes what the store no longer needs, under the lock:
     ///
     /// - every work area and half-written file a cut admission left;
-    /// - every series but the one the pointer names and the most recent one
-    ///   below it, skipping those a reader holds. With no pointer, none is
-    ///   kept: a series no pointer names is a leftover;
+    /// - every series but the one the pointer names and the ones of the most
+    ///   recent serial below it, skipping those a reader holds. Two signers
+    ///   may each have issued that serial, and nothing says which of them
+    ///   matters more, so each one is kept. With no pointer, none is kept: a
+    ///   series no pointer names is a leftover;
     /// - every object that no kept series cites and that is not in `pinned`,
     ///   the digests the caller needs to keep (the next lots pass the ones
     ///   of the droplets applied from the catalogue). When a kept series
@@ -1029,8 +1032,32 @@ impl Store {
     pub fn cleanup(
         &self,
         root: &File,
-        _lock: &StoreLock,
+        lock: &StoreLock,
         pinned: &[Digest],
+    ) -> Result<Cleaned, StoreError> {
+        self.clean(root, lock, Some(pinned))
+    }
+
+    /// [`Store::cleanup`] for a caller that cannot say which digests it
+    /// needs to keep, because what it keeps them for could not be read: the
+    /// work areas and the old series go as always, and no object is removed.
+    /// Keeping an object that is no longer needed costs room until the next
+    /// pass; removing one that a droplet applied from the catalogue still
+    /// needs would leave that droplet without the copy it is repaired from.
+    pub fn cleanup_keeping_every_object(
+        &self,
+        root: &File,
+        lock: &StoreLock,
+    ) -> Result<Cleaned, StoreError> {
+        self.clean(root, lock, None)
+    }
+
+    /// The cleanup; `pinned` is `None` when no object may be removed.
+    fn clean(
+        &self,
+        root: &File,
+        _lock: &StoreLock,
+        pinned: Option<&[Digest]>,
     ) -> Result<Cleaned, StoreError> {
         let shown = self.root.display().to_string();
         let mut done = Cleaned::default();
@@ -1054,17 +1081,19 @@ impl Store {
             );
         }
         present.sort_unstable_by_key(|dir| std::cmp::Reverse(dir.serial()));
-        // The most recent series below the current one, whoever signed it.
+        // The most recent serial below the current one. Every series of that
+        // serial is kept, whoever signed it: picking one of them by the
+        // number alone would depend on the order the folders were listed in.
         let before = pointer.as_ref().and_then(|held| {
             present
                 .iter()
-                .find(|dir| dir.serial() < held.serial)
-                .cloned()
+                .map(SeriesDir::serial)
+                .find(|serial| *serial < held.serial)
         });
         let mut kept: Vec<SeriesDir> = Vec::new();
         for dir in present {
             let current = pointer.as_ref().is_some_and(|held| dir.is_named_by(held));
-            let wanted = current || Some(&dir) == before.as_ref();
+            let wanted = current || Some(dir.serial()) == before;
             let removed = match &series {
                 Some(parent) if !wanted => self.remove_series(parent, &dir.name())?,
                 _ => false,
@@ -1076,8 +1105,12 @@ impl Store {
             }
         }
 
-        if let Some(mut cited) = self.cited(root, series.as_ref(), &kept) {
+        let cited = pinned.and_then(|pinned| {
+            let mut cited = self.cited(root, series.as_ref(), &kept)?;
             cited.extend(pinned.iter().cloned());
+            Some(cited)
+        });
+        if let Some(cited) = cited {
             if let Some(objects) = self.open_sub(root, OBJECTS_DIR, OBJECTS_DIR)? {
                 let names = list_dir(&objects).map_err(failed(&shown, "listing the objects"))?;
                 for name in names {
@@ -1517,6 +1550,18 @@ mod tests {
         assert!(Pointer::parse(text.as_bytes()).is_err());
     }
 
+    // The note of a kept withdrawal is shown on a terminal, so a pointer that
+    // holds a control character in one is refused like a pointer that is too
+    // long, wherever it came from.
+    #[test]
+    fn test_pointer_refuses_a_note_with_a_control_character() {
+        let mut held = pointer(Signer::Hyprnux, 1_790_000_100);
+        held.withdrawn = vec![retained(Signer::Hyprnux, "thing", None)];
+        assert!(Pointer::parse(&held.to_bytes().unwrap()).is_ok());
+        held.withdrawn[0].note = Some("\u{1b}[2Jgone".to_string());
+        assert!(Pointer::parse(&held.to_bytes().unwrap()).is_err());
+    }
+
     #[test]
     fn test_pointer_refuses_too_many_withdrawals_and_floors() {
         let mut held = pointer(Signer::Hyprnux, 1_790_000_100);
@@ -1872,6 +1917,43 @@ mod tests {
         assert_eq!(names(&series), ["local-dev-1790000100"]);
     }
 
+    // Two signers may each have issued the serial just below the current one.
+    // Both folders are kept, so the choice never depends on the order the
+    // folders are listed in; the older serials go.
+    #[test]
+    fn test_cleanup_keeps_every_series_of_the_serial_before_the_current_one() {
+        let bench = bench();
+        let root = bench.store.ensure().unwrap();
+        let lock = bench.store.lock(&root).unwrap();
+        let mut previous: Option<Pointer> = None;
+        for (signer, serial) in [
+            (Signer::Hyprnux, 1_790_000_100),
+            (Signer::Hyprnux, 1_790_000_200),
+            (local("dev"), 1_790_000_200),
+            (Signer::Hyprnux, 1_790_000_300),
+        ] {
+            let next = pointer(signer, serial);
+            let mut staging = bench.store.begin(&root, &lock).unwrap();
+            staging.put_index(b"index", b"signature").unwrap();
+            let held = previous.as_ref();
+            bench
+                .store
+                .publish(&root, &lock, staging, held, &next)
+                .unwrap();
+            previous = Some(next);
+        }
+        let series = bench.store.root().join("series");
+        assert_eq!(bench.store.cleanup(&root, &lock, &[]).unwrap().series, 1);
+        assert_eq!(
+            names(&series),
+            [
+                "local-dev-1790000200",
+                "official-1790000200",
+                "official-1790000300"
+            ]
+        );
+    }
+
     // The first version named a folder by the serial alone. Such a folder is
     // still read, and the series that replace it are named by the signer: the
     // old folder is kept as the series before the current one, then removed.
@@ -2221,6 +2303,29 @@ mod tests {
         let done = bench.store.cleanup(&root, &lock, &[]).unwrap();
         assert_eq!(done.objects, 0);
         assert_eq!(names(&bench.store.root().join("objects")), before);
+    }
+
+    #[test]
+    fn test_cleanup_keeping_every_object_removes_series_and_work_but_no_object() {
+        let bench = bench();
+        let first = admitted(&bench, 1, 10, &[]);
+        for (n, at) in [(2, 20), (3, 30), (4, 40)] {
+            admitted(&bench, n, at, &first.objects);
+        }
+        let root = bench.store.open().unwrap().unwrap();
+        let half = format!("{WORK_PREFIX}{}", "0".repeat(32));
+        fs::write(bench.store.root().join(&half), b"half a pointer").unwrap();
+        let before = names(&bench.store.root().join("objects"));
+        let lock = bench.store.lock(&root).unwrap();
+        let done = bench
+            .store
+            .cleanup_keeping_every_object(&root, &lock)
+            .unwrap();
+        assert_eq!((done.work, done.series, done.objects), (1, 0, 0));
+        assert_eq!(names(&bench.store.root().join("objects")), before);
+        // The same store, cleaned with nothing pinned, does lose the objects
+        // of the first series.
+        assert_eq!(bench.store.cleanup(&root, &lock, &[]).unwrap().objects, 2);
     }
 
     #[test]

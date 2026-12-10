@@ -88,6 +88,14 @@ fn rule(why: impl Into<String>) -> IndexError {
     IndexError::Malformed(why.into())
 }
 
+/// Whether `note` is a text a withdrawal may carry: 1 to [`MAX_NOTE_CHARS`]
+/// characters, none of them a control character. A note is shown on a
+/// terminal, where an escape sequence or a line break in it would move the
+/// cursor or hide what the lines around it say.
+pub(crate) fn note_is_valid(note: &str) -> bool {
+    (1..=MAX_NOTE_CHARS).contains(&note.chars().count()) && !note.chars().any(char::is_control)
+}
+
 /// Why a version was withdrawn: the closed list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -135,9 +143,10 @@ impl Withdrawal {
 
     fn check(&self, index: &Index) -> Result<(), IndexError> {
         if let Some(note) = &self.note {
-            if !(1..=MAX_NOTE_CHARS).contains(&note.chars().count()) {
+            if !note_is_valid(note) {
                 return Err(rule(format!(
-                    "the note of the withdrawal of {} must be 1 to {MAX_NOTE_CHARS} characters",
+                    "the note of the withdrawal of {} must be 1 to {MAX_NOTE_CHARS} characters, \
+                     none of them a control character",
                     self.name
                 )));
             }
@@ -766,6 +775,26 @@ mod tests {
         assert!(!good(String::new()));
         assert!(!good("x".repeat(MAX_NOTE_CHARS + 1)));
         assert!(!good("é".repeat(MAX_NOTE_CHARS + 1)));
+    }
+
+    // A note is printed on a terminal: no control character may be in it,
+    // whether the escape of a sequence, a line break, a tab or a C1 code.
+    #[test]
+    fn test_withdrawal_note_holds_no_control_character() {
+        let path = "/withdrawn/1/note";
+        let good = |text: &str| parse(&with(good_index(), path, json!(text))).is_ok();
+        assert!(good("It corrupts the file."));
+        let bad = [
+            "\u{1b}[2J",
+            "two\nlines",
+            "tab\there",
+            "nul\u{0}",
+            "c1\u{85}",
+            "del\u{7f}",
+        ];
+        for text in bad {
+            assert!(!good(text), "{text:?}");
+        }
     }
 
     #[test]

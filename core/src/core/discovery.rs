@@ -635,6 +635,12 @@ pub fn discover(sources: &[SourceSpec]) -> Discovery {
 /// list and one issue, so that the droplets still work and the mistake is
 /// shown. A refused folder is not reported again: reading the droplets
 /// already did.
+///
+/// An empty list with an issue is not the same as an empty list without one:
+/// the list is the channel a compromised catalogue cannot empty, so while it
+/// is refused the catalogue is held back to repairs
+/// ([`crate::catalog::overlay::lay_over_system`]). Only what the catalogue
+/// would add is held; nothing the package ships or the machine applied is.
 pub fn read_shipped_withdrawals(sources: &[SourceSpec]) -> (Vec<Retained>, Option<Issue>) {
     let Some(spec) = sources
         .iter()
