@@ -4,8 +4,8 @@
 # which this droplet requires: the resolver refuses the plan without it and
 # orders it first. camera-ipu6 always matches here, since this droplet
 # takes the same six PCI IDs as camera-ipu6. The color camera's picture
-# route (camera-ipu6-libcamera, camera-ov02e10-ivsc or camera-ov08x40-cvs)
-# is not this droplet's business.
+# route (camera-ipu6-stack, or camera-ov02e10-ivsc or camera-ov08x40-cvs
+# in its place) is not this droplet's business.
 # Both selectors must match:
 # - PCI, any one of the six IDs camera-ipu6 lists (`or`), the Intel IPU6;
 #   only 8086:7d19 is the unit the driver was measured with;

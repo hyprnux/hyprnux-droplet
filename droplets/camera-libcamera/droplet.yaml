@@ -2,8 +2,9 @@
 # (PCI vendor 8086, class 0480: multimedia, other): the stock libcamera of
 # Arch and its PipeWire plugin. libcamera pulls libcamera-ipa.
 # On an IPU6 that camera-ipu6 selects, camera-ipu6 excludes this droplet
-# (excludes_when_present, higher score): never both, since hyprnux-camera
-# conflicts with libcamera.
+# (excludes_when_present, higher score): the Hyprnux camera stack of
+# camera-ipu6-stack serves the IPU6, and libcamera's PipeWire plugin beside
+# it would show two nodes for one sensor.
 # A USB webcam (UVC) needs nothing and is not seen: no USB selector.
 name: camera-libcamera
 version: 1

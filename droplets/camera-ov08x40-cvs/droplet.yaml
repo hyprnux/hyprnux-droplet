@@ -2,17 +2,26 @@
 # of hyprnux-camera-dkms (its README, « On which
 # machines ») and the Hyprnux camera stack in Rust, hyprnux-camera-stack
 # (its daemon, its PipeWire relay and its data describe this sensor, this
-# bridge and the IPU6 8086:7d19). The stack takes the place of libcamera:
-# excludes_when_present drops camera-ipu6-libcamera, our libcamera route,
-# because this droplet scores higher (105 against 60). No droplet requires
-# camera-ipu6-libcamera, so the plan stays valid without it.
+# bridge and the IPU6 8086:7d19). This droplet takes the place of
+# camera-ipu6-stack, which matches every IPU6 and installs the same stack
+# and relay: excludes_when_present drops it, because this droplet scores
+# higher (100 against 60). No droplet requires camera-ipu6-stack, so the
+# plan stays valid without it.
 # The shared settings (hyprnux-camera-tuning, which hyprnux-camera-stack
 # also depends on) come from camera-ipu6, which this droplet requires: the
 # resolver refuses the plan if camera-ipu6 is not selected with it, and
-# orders camera-ipu6 first. camera-ipu6 always matches here, since 8086:7d19
-# is in its list.
+# orders camera-ipu6 first. camera-ipu6 always matches here, since this
+# droplet takes the same six PCI IDs.
 # All three selectors must match:
-# - PCI 8086:7d19, the Intel IPU6 these drivers were measured with;
+# - PCI, an `or` of the six IDs of the Intel IPU6 that camera-ipu6 uses (the
+#   ones the kernel driver intel_ipu6 binds); only 8086:7d19 was measured
+#   with these drivers. It covers every IPU6 for a privacy reason: on the
+#   kernel's own drivers the OV08X40 behind the CVS bridge records with the
+#   privacy light off, and the camera stack does not refuse that sensor. On
+#   an ID this list left out, camera-ipu6-stack alone would be planned, so
+#   the stack must never be planned alone on that sensor and that bridge.
+#   An `or` earns no device-ID bonus, so the score is 100, and it is
+#   still above the 60 of camera-ipu6-stack;
 # - ACPI OVTI08F4, the OV08X40 sensor (ov08x40 binds acpi*:OVTI08F4:*);
 # - ACPI INTC10E0, the CVS bridge node intel_cvs binds (acpi*:INTC10E0:*).
 #   The engine has no USB selector: this node stands for the bridge, USB
@@ -30,6 +39,15 @@
 # on the kernel's own drivers, but with the light off, and a camera that
 # records with no light is not acceptable. Headers missing on a 7.3 kernel
 # stays a failure, tried again at the next boot.
+# The absence of a plan-time check is also what keeps camera-ipu6-stack out
+# when this droplet cannot apply. A droplet with a plan-time check
+# (conditions.kernel, kernel.modules_in_tree, packages.absent) is set aside
+# before the exclusions are worked out, so it would exclude nothing, and
+# camera-ipu6-stack would be planned alone: the stack on the kernel's own
+# drivers, with the light off. kernel.dkms_built runs after the plan, so
+# with no 7.3 kernel this droplet stays in the resolution, excludes
+# camera-ipu6-stack, and stops at apply time (exit 20). Do not add a
+# plan-time check here without making the engine keep the exclusion.
 # hyprnux-camera-relay (virtual camera for Discord and the apps that read
 # /dev/video*): it enables its own units, and the droplet runs nothing.
 name: camera-ov08x40-cvs
@@ -37,15 +55,32 @@ version: 7
 description: "Built-in OV08X40 camera behind the Intel CVS bridge on IPU6: fixed drivers (DKMS) and the Hyprnux camera stack in place of libcamera, on top of camera-ipu6"
 family: camera
 selectors:
-  - type: pci
-    vendor: "8086"
-    device: "7d19"
+  - type: or
+    or:
+      - type: pci
+        vendor: "8086"
+        device: "7d19"
+      - type: pci
+        vendor: "8086"
+        device: "a75d"
+      - type: pci
+        vendor: "8086"
+        device: "462e"
+      - type: pci
+        vendor: "8086"
+        device: "465d"
+      - type: pci
+        vendor: "8086"
+        device: "4e19"
+      - type: pci
+        vendor: "8086"
+        device: "9a19"
   - type: acpi
     hid: OVTI08F4
   - type: acpi
     hid: INTC10E0
 requires: [camera-ipu6]
-excludes_when_present: [camera-ipu6-libcamera]
+excludes_when_present: [camera-ipu6-stack]
 kernel:
   dkms_built:
     series: "7.3"

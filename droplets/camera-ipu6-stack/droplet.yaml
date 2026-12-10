@@ -1,0 +1,73 @@
+# The picture of the built-in colour camera on an Intel IPU6: the Hyprnux
+# camera stack in Rust, hyprnux-camera-stack (a daemon that reads the sensor
+# and processes the picture on the Intel graphics, and a relay per user that
+# shows it in PipeWire), and hyprnux-camera-relay (the virtual camera for
+# Discord and the apps that read /dev/video*: it enables its own units, and
+# the droplet runs nothing).
+# Why it takes every IPU6 and names no sensor: the stack finds the colour
+# sensor in the media graph and serves every colour Bayer sensor of 8, 10 or
+# 12 bits (a 12-bit sensor is served through 16-bit containers when packed
+# lines are refused). It refuses by itself what it cannot serve: an infrared
+# or a mono sensor and, as it behaves today, a sensor it does not know behind
+# the CVS bridge (a later release of the stack will change that last one).
+# When it cannot serve a sensor it writes that in its journal and the Camera
+# page says so; no false image is published. The engine reads none of that,
+# and its selectors cannot say "any sensor but these", so the refusal of the
+# stack is the filter, not a list here. One sensor is not left to that
+# filter: the OV08X40 behind the CVS bridge is never left to the stack alone,
+# because on the kernel's own drivers it records with the privacy light off
+# and the stack does not refuse it. camera-ov08x40-cvs takes every IPU6 for
+# that reason (see below).
+# Why there is no libcamera route on an IPU6: pipewire-libcamera beside the
+# stack would show two PipeWire nodes for one sensor. This droplet installs
+# neither libcamera nor pipewire-libcamera, and camera-ipu6 excludes
+# camera-libcamera (Arch's) on every IPU6.
+# No DKMS package of ours: the IPU6 driver and the sensor drivers the stack
+# serves are in the kernel. The virtual camera is a v4l2loopback module that
+# the relay package builds with DKMS: what that needs is for the relay
+# package to say, so this droplet adds no kernel headers. A machine without
+# them has no virtual camera, and the camera is still shown in PipeWire.
+# Where a sensor needs more than the stack, its own droplet takes this one's
+# place: camera-ov08x40-cvs (the patched drivers of the OV08X40 behind the
+# CVS bridge, whose kernel drivers alone record with the light off, on any of
+# the six IPU6 IDs below) and camera-ov02e10-ivsc list this droplet in
+# excludes_when_present. They score 100 and 105 against 60 here (50, one
+# selector and no exclusion list), and install the same two packages,
+# camera-ov08x40-cvs with its drivers added.
+# One selector, `or` of the PCI IDs the kernel driver intel_ipu6 binds
+# (modinfo -F alias intel_ipu6, kernel 7.3.4), the same six as camera-ipu6:
+# any one of them matches. Only 8086:7d19 has been measured.
+# requires: [camera-ipu6], which brings the shared settings
+# (hyprnux-camera-tuning, which the stack also depends on) and is applied
+# first. camera-ipu6 always matches where this droplet does, since it takes
+# the same six IDs, and nothing excludes it.
+name: camera-ipu6-stack
+version: 1
+description: "Built-in colour camera on an Intel IPU6: the Hyprnux camera stack and its virtual camera, on top of camera-ipu6"
+family: camera
+selectors:
+  - type: or
+    or:
+      - type: pci
+        vendor: "8086"
+        device: "7d19"
+      - type: pci
+        vendor: "8086"
+        device: "a75d"
+      - type: pci
+        vendor: "8086"
+        device: "462e"
+      - type: pci
+        vendor: "8086"
+        device: "465d"
+      - type: pci
+        vendor: "8086"
+        device: "4e19"
+      - type: pci
+        vendor: "8086"
+        device: "9a19"
+requires: [camera-ipu6]
+packages:
+  install:
+    - hyprnux-camera-stack
+    - hyprnux-camera-relay

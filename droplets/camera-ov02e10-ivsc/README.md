@@ -22,12 +22,14 @@ bridge on an IPU6. It asks for two packages:
   apps that read `/dev/video*` a device; it enables its own units, and the
   droplet runs nothing.
 
-The stack takes the place of libcamera: the droplet lists
-[camera-ipu6-libcamera](../camera-ipu6-libcamera/README.md) in
-`excludes_when_present`, so the resolver drops that route on these
-machines and installs neither `hyprnux-camera` nor `pipewire-libcamera`.
-No droplet requires camera-ipu6-libcamera, so the plan stays valid
-without it. It is the same arrangement as
+The droplet takes the place of
+[camera-ipu6-stack](../camera-ipu6-stack/README.md), which matches every
+IPU6 and installs the same two packages: it lists that droplet in
+`excludes_when_present`, so the resolver drops it on these machines (105
+against 60). No droplet requires camera-ipu6-stack, so the plan stays valid
+without it. The packages being the same, this droplet adds nothing to
+camera-ipu6-stack; it stays for the record of the trial below until a later
+change retires it. It is the same arrangement as
 [camera-ov08x40-cvs](../camera-ov08x40-cvs/README.md).
 
 No DKMS package is needed: the sensor driver `ov02e10` is in Linux 7.3.4.
@@ -102,6 +104,8 @@ report of that machine decides:
 
 ## When to drop it
 
-Date: none, the droplet goes on a condition. If another droplet of the
-camera stack comes to cover this machine, it takes this one's place. A
-machine where it is applied keeps its record until `disable`.
+Date: none, the droplet goes on a condition. camera-ipu6-stack already
+installs the same two packages on this machine, so this droplet goes when a
+later change retires it, unless this sensor comes to need more than the
+stack (the two next steps above would add a DKMS driver here). A machine
+where it is applied keeps its record until `disable`.

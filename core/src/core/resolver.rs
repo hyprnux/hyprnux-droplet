@@ -576,6 +576,59 @@ mod tests {
         let score_with_excludes = calculate_score(&simple, &hw);
         assert_eq!(score_with_excludes, 105); // 85 + 20 (excludes)
     }
+
+    // The scores that decide the camera droplets of an IPU6, worked out from
+    // the selectors of the shipped files (50 base, 10 per top-level selector
+    // with an `or` counting as one, 20 for a non-empty excludes_when_present,
+    // 5 for a PCI selector with a device ID outside an `or`):
+    // - camera-ipu6: 50 + 10 + 20 = 80, it excludes camera-libcamera;
+    // - camera-ipu6-stack: 50 + 10 = 60;
+    // - camera-libcamera: 50 + 10 = 60, a PCI class and no device ID;
+    // - camera-ov08x40-cvs: 50 + 3 * 10 + 20 = 100, its PCI selector is an
+    //   `or` of the six IPU6 IDs, so no device-ID bonus; it excludes
+    //   camera-ipu6-stack;
+    // - camera-ov02e10-ivsc: 50 + 3 * 10 + 20 + 5 = 105, it excludes
+    //   camera-ipu6-stack;
+    // - camera-hm1092-ir and face-ipu6-hm1092: 50 + 2 * 10 = 70.
+    // An exclusion needs a strictly higher score, so each excluder must beat
+    // what it names, or the exclusion is lost without a word.
+    #[test]
+    fn test_shipped_camera_scores_let_each_excluder_win() {
+        use std::path::Path;
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../droplets");
+        let hw = mock_hardware();
+        let score = |name: &str| {
+            let droplet = Droplet::from_yaml(&dir.join(name).join("droplet.yaml")).unwrap();
+            calculate_score(&droplet, &hw)
+        };
+        for (name, expected) in [
+            ("camera-ipu6", 80),
+            ("camera-ipu6-stack", 60),
+            ("camera-libcamera", 60),
+            ("camera-ov08x40-cvs", 100),
+            ("camera-ov02e10-ivsc", 105),
+            ("camera-hm1092-ir", 70),
+            ("face-ipu6-hm1092", 70),
+        ] {
+            assert_eq!(score(name), expected, "{name}");
+        }
+        for (excluder, excluded) in [
+            ("camera-ipu6", "camera-libcamera"),
+            ("camera-ov08x40-cvs", "camera-ipu6-stack"),
+            ("camera-ov02e10-ivsc", "camera-ipu6-stack"),
+        ] {
+            let file = dir.join(excluder).join("droplet.yaml");
+            let droplet = Droplet::from_yaml(&file).unwrap();
+            let named: Vec<&str> = droplet
+                .excludes_when_present
+                .iter()
+                .map(|n| n.as_str())
+                .collect();
+            assert_eq!(named, [excluded], "{excluder}");
+            assert!(score(excluder) > score(excluded), "{excluder}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -634,6 +687,18 @@ mod system_tests {
             dkms_built: None,
         });
         d
+    }
+
+    /// A droplet that always matches here and excludes `stack`, with a
+    /// `kernel.dkms_built` block and no other kernel check.
+    fn dkms_only(name: &str) -> Droplet {
+        let yaml = format!(
+            "name: {name}\nversion: 1\ndescription: \"test\"\n\
+             selectors:\n  - type: pci\n    vendor: \"ffff\"\n    not: true\n\
+             excludes_when_present: [stack]\n\
+             kernel:\n  dkms_built:\n    series: \"7.3\"\n    modules: [ov08x40]\n"
+        );
+        serde_yaml::from_str(&yaml).unwrap()
     }
 
     fn facts(release: &str, dep: &str) -> SystemFacts {
@@ -781,5 +846,92 @@ mod system_tests {
         block_alone(&mut result, &[], BlockReason::SystemUpdateNeeded);
         assert_eq!(names(&result.to_apply), ["b"]);
         assert_eq!(result.blocked.len(), 2);
+    }
+
+    // `kernel.dkms_built` is checked once the packages are installed, never
+    // in a plan, so a droplet with only that block is not held back: with no
+    // kernel of its series, with unreadable kernels, or with no facts at all,
+    // it stays in the resolution and excludes what it names (80 against 60).
+    // A droplet held back excludes nothing, and the one it names would be
+    // planned alone: the camera stack beside a sensor droplet that refuses
+    // to apply without its drivers.
+    #[test]
+    fn test_dkms_built_alone_does_not_hold_the_excluder_back() {
+        let sensor = dkms_only("sensor");
+        let stack = droplet("stack");
+        assert!(!sensor.needs_system_check());
+        let no_series = facts("7.4.1-1-test", "");
+        let unreadable = SystemFacts {
+            kernels: Err("not readable".to_string()),
+            packages: Ok(BTreeSet::new()),
+            notes: Vec::new(),
+        };
+        for system in [Some(&no_series), Some(&unreadable), None] {
+            let result = resolve_with(
+                &[stack.clone(), sensor.clone()],
+                &hardware(),
+                system,
+                Edition::Community,
+            )
+            .unwrap();
+            assert_eq!(names(&result.to_apply), ["sensor"]);
+            assert!(result.blocked.is_empty());
+            let out: Vec<_> = result
+                .excluded
+                .iter()
+                .map(|e| (e.name.as_str(), e.reason.clone()))
+                .collect();
+            assert_eq!(out, [("stack", ExclusionReason::ExcludedByMoreSpecific)]);
+        }
+    }
+
+    // The OV08X40 behind the CVS bridge records with the light off on the
+    // kernel's own drivers, and the camera stack does not refuse that sensor,
+    // so the stack must never be planned alone there. camera-ov08x40-cvs takes
+    // the six IPU6 IDs of camera-ipu6, not only 8086:7d19, and excludes
+    // camera-ipu6-stack (100 against 60) on each of them. The shipped files
+    // are read, the machine is built in memory.
+    #[test]
+    fn test_the_cvs_sensor_on_any_ipu6_id_never_gets_the_stack_alone() {
+        use crate::core::hardware::{AcpiDevice, PciDevice};
+        use crate::core::types::{AcpiHid, PciClass, PciDeviceId};
+        use std::path::Path;
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../droplets");
+        let shipped: Vec<Droplet> = ["camera-ipu6", "camera-ipu6-stack", "camera-ov08x40-cvs"]
+            .iter()
+            .map(|name| {
+                let file = dir.join(name).join("droplet.yaml");
+                Droplet::from_yaml(&file).unwrap()
+            })
+            .collect();
+        let node = |hid: &str| AcpiDevice {
+            hid: AcpiHid::new(hid.to_string()).unwrap(),
+            status: Some(15),
+        };
+        for id in ["7d19", "a75d", "462e", "465d", "4e19", "9a19"] {
+            let mut hw = hardware();
+            hw.pci_devices.push(PciDevice {
+                slot: "0000:00:05.0".to_string(),
+                vendor: PciVendorId::new("8086".to_string()).unwrap(),
+                device: PciDeviceId::new(id.to_string()).unwrap(),
+                class: PciClass::new("0480".to_string()).unwrap(),
+            });
+            hw.acpi_devices = vec![node("OVTI08F4"), node("INTC10E0")];
+            let result = resolve_with(&shipped, &hw, None, Edition::Community).unwrap();
+            assert_eq!(
+                names(&result.to_apply),
+                ["camera-ipu6", "camera-ov08x40-cvs"],
+                "{id}"
+            );
+            assert!(result.blocked.is_empty(), "{id}");
+            let excluded: Vec<&str> = result.excluded.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(excluded, ["camera-ipu6-stack"], "{id}");
+            assert_eq!(
+                result.excluded[0].reason,
+                ExclusionReason::ExcludedByMoreSpecific,
+                "{id}"
+            );
+        }
     }
 }

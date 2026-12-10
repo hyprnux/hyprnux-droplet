@@ -2,10 +2,12 @@
 # The sensor driver ov02e10 is in Linux 7.3.4, so no DKMS package is
 # needed. The picture comes from the Hyprnux camera stack in Rust,
 # hyprnux-camera-stack, whose data describes this sensor (its file
-# data/sensors/ov02e10.yaml), in place of libcamera: excludes_when_present
-# drops camera-ipu6-libcamera, our libcamera route (hyprnux-camera and
-# pipewire-libcamera), which matches on the same machines. No droplet
-# requires camera-ipu6-libcamera, so the plan stays valid without it.
+# data/sensors/ov02e10.yaml). This droplet takes the place of
+# camera-ipu6-stack, which matches every IPU6 and installs the same two
+# packages: excludes_when_present drops it, because this droplet scores
+# higher (105 against 60). No droplet requires camera-ipu6-stack, so the
+# plan stays valid without it. It adds nothing to that droplet, and stays
+# for the record of the trial below until a later change retires it.
 # hyprnux-camera-relay (virtual camera for Discord and the apps that read
 # /dev/video*): it enables its own units, and the droplet runs nothing.
 # The shared settings come from camera-ipu6, which this droplet requires.
@@ -37,7 +39,7 @@ selectors:
   - type: acpi
     hid: INTC10CF
 requires: [camera-ipu6]
-excludes_when_present: [camera-ipu6-libcamera]
+excludes_when_present: [camera-ipu6-stack]
 packages:
   install:
     - hyprnux-camera-stack

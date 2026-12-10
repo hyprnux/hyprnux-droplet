@@ -27,11 +27,11 @@ machines measured).
 
 - On an IPU6 of camera-ipu6's list this droplet matches too, and
   camera-ipu6 excludes it (`excludes_when_present`, score 80 against 60):
-  the plan lists it as `ExcludedByMoreSpecific`. There, our camera routes
-  drive the camera: on the OV08X40 behind the CVS bridge the Rust camera
-  stack, where Arch's libcamera would take the IPU6 graph; elsewhere
-  [camera-ipu6-libcamera](../camera-ipu6-libcamera/README.md), whose
-  `hyprnux-camera` conflicts with `libcamera`.
+  the plan lists it as `ExcludedByMoreSpecific`. There, the Rust camera
+  stack of [camera-ipu6-stack](../camera-ipu6-stack/README.md) drives the
+  camera, and `pipewire-libcamera` beside it would show two PipeWire nodes
+  for one sensor. So Arch's libcamera is planned on no IPU6, and an IPU6
+  whose sensor the stack refuses has no libcamera route either.
 - On any other Intel imaging unit it is the only camera droplet planned.
 - A machine without such a unit plans no camera droplet.
 - A USB webcam (UVC) is not seen (no USB selector) and needs nothing.

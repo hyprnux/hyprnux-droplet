@@ -711,7 +711,8 @@ mod tests {
 
     // The camera droplet is planned with the CVS bridge node, and not
     // on the same camera without it (sysfs-ipu6 has no INTC10E0):
-    // without the bridge the libcamera route takes its place.
+    // without the bridge the generic stack droplet takes its place, and with
+    // the bridge that droplet is excluded.
     #[test]
     fn test_shipped_camera_droplet_needs_the_cvs_node() {
         let with_cvs = shipped_plan("sysfs-ipu6-cvs");
@@ -720,7 +721,7 @@ mod tests {
             "{with_cvs:?}"
         );
         assert!(
-            !with_cvs.contains(&"camera-ipu6-libcamera".to_string()),
+            !with_cvs.contains(&"camera-ipu6-stack".to_string()),
             "{with_cvs:?}"
         );
         let without_cvs = shipped_plan("sysfs-ipu6");
@@ -729,7 +730,7 @@ mod tests {
             "{without_cvs:?}"
         );
         assert!(
-            without_cvs.contains(&"camera-ipu6-libcamera".to_string()),
+            without_cvs.contains(&"camera-ipu6-stack".to_string()),
             "{without_cvs:?}"
         );
         let hw = Hardware::detect_from(&fixture("sysfs-ipu6")).unwrap();
@@ -958,20 +959,42 @@ mod tests {
 
     // Read through local_dirs: the OV08X40
     // with its CVS bridge gets camera-ipu6 then camera-ov08x40-cvs, the Rust
-    // camera stack and no libcamera (camera-ipu6-libcamera excluded); the
-    // OV02E10 behind the IVSC bridge gets the same stack and no libcamera;
-    // another sensor on the same IPU6, the OV08X40 without its bridge, and
-    // another IPU6 ID get camera-ipu6 with camera-ipu6-libcamera, our
-    // libcamera route; Arch's libcamera is excluded on every IPU6; a
-    // machine without an imaging unit gets nothing; an Intel imaging unit
-    // outside camera-ipu6's list gets the libcamera fallback.
+    // camera stack with the fixed drivers (camera-ipu6-stack excluded); the
+    // OV02E10 behind the IVSC bridge gets camera-ov02e10-ivsc, the same stack
+    // (camera-ipu6-stack excluded); another sensor on the same IPU6, the
+    // OV08X40 without its bridge, and another IPU6 ID get camera-ipu6 with
+    // camera-ipu6-stack, the same stack; Arch's libcamera is excluded on every
+    // IPU6, so no libcamera of any kind is planned there; a machine without
+    // an imaging unit gets nothing; an Intel imaging unit outside
+    // camera-ipu6's list gets the libcamera fallback.
+    // The scores behind the exclusions, from the selectors of each droplet
+    // (resolver: 50 base, 10 per top-level selector with an `or` counting as
+    // one, 20 for a non-empty excludes_when_present, 5 for a PCI selector
+    // with a device ID outside an `or`; an exclusion needs both droplets to
+    // match and a strictly higher score for the one that excludes):
+    // - camera-ipu6: 50 + 10 + 20 = 80, it excludes camera-libcamera;
+    // - camera-ipu6-stack: 50 + 10 = 60, no exclusion list;
+    // - camera-libcamera: 50 + 10 = 60, a PCI class and no device ID;
+    // - camera-ov08x40-cvs: 50 + 3 * 10 + 20 = 100, its PCI selector is an
+    //   `or` of the six IPU6 IDs, so no device-ID bonus; it excludes
+    //   camera-ipu6-stack;
+    // - camera-ov02e10-ivsc: 50 + 3 * 10 + 20 + 5 = 105, it excludes
+    //   camera-ipu6-stack;
+    // - camera-hm1092-ir and face-ipu6-hm1092: 50 + 2 * 10 = 70, no
+    //   exclusion list.
+    // So camera-ipu6 (80) drops camera-libcamera (60) on every IPU6, and a
+    // sensor droplet (100 or 105) drops camera-ipu6-stack (60) where it
+    // matches. The excluded list follows the order in which the resolver
+    // visits the droplets that exclude: camera-ipu6 before the sensor
+    // droplets. The OV08X40 behind the CVS bridge on the five other IPU6 IDs
+    // is planned in the resolver tests.
     #[test]
     fn test_shipped_camera_plans_by_machine() {
         let fallback_out = vec!["camera-libcamera ExcludedByMoreSpecific".to_string()];
-        let libcamera_route = strings(&[
+        let stack_route = strings(&[
             "hyprnux-camera-tuning",
-            "hyprnux-camera",
-            "pipewire-libcamera",
+            "hyprnux-camera-stack",
+            "hyprnux-camera-relay",
         ]);
 
         let dev = machine(
@@ -994,7 +1017,7 @@ mod tests {
                 ]),
                 strings(&[
                     "camera-libcamera ExcludedByMoreSpecific",
-                    "camera-ipu6-libcamera ExcludedByMoreSpecific",
+                    "camera-ipu6-stack ExcludedByMoreSpecific",
                 ])
             )
         );
@@ -1041,7 +1064,7 @@ mod tests {
                 ]),
                 strings(&[
                     "camera-libcamera ExcludedByMoreSpecific",
-                    "camera-ipu6-libcamera ExcludedByMoreSpecific",
+                    "camera-ipu6-stack ExcludedByMoreSpecific",
                 ])
             )
         );
@@ -1065,32 +1088,33 @@ mod tests {
             );
         }
 
-        // The OV08X40 without its CVS bridge: the Rust stack does not
-        // describe it, so the libcamera route stays.
+        // The OV08X40 without its CVS bridge: camera-ov08x40-cvs does not
+        // match (no INTC10E0), so the generic stack droplet serves it, on
+        // the kernel's own drivers.
         let no_bridge = machine(&[IPU6], &[("OVTI08F4:00", "OVTI08F4", "15")]);
         assert_eq!(
             plan_on(&no_bridge),
             (
-                strings(&["camera-ipu6", "camera-ipu6-libcamera"]),
+                strings(&["camera-ipu6", "camera-ipu6-stack"]),
                 fallback_out.clone()
             )
         );
-        assert_eq!(packages_on(&no_bridge), libcamera_route);
+        assert_eq!(packages_on(&no_bridge), stack_route);
 
         // Another IPU6 ID of camera-ipu6's list, no known sensor.
         let other_ipu6 = machine(&[("0000:00:05.0", "8086", "a75d", "048000")], &[]);
         assert_eq!(
             plan_on(&other_ipu6),
             (
-                strings(&["camera-ipu6", "camera-ipu6-libcamera"]),
+                strings(&["camera-ipu6", "camera-ipu6-stack"]),
                 fallback_out.clone()
             )
         );
-        assert_eq!(packages_on(&other_ipu6), libcamera_route);
+        assert_eq!(packages_on(&other_ipu6), stack_route);
 
         // The HIMX1092 on another IPU6 ID of camera-ipu6's list, with no
         // colour sensor known: the infrared and face droplets match every
-        // IPU6, and the colour camera keeps the libcamera route.
+        // IPU6, and the colour camera gets the generic stack droplet.
         let other_ir = machine(
             &[("0000:00:05.0", "8086", "a75d", "048000")],
             &[("HIMX1092:00", "HIMX1092", "15")],
@@ -1101,7 +1125,7 @@ mod tests {
                 strings(&[
                     "camera-ipu6",
                     "camera-hm1092-ir",
-                    "camera-ipu6-libcamera",
+                    "camera-ipu6-stack",
                     "face-ipu6-hm1092",
                 ]),
                 fallback_out.clone()
@@ -1147,6 +1171,93 @@ mod tests {
         assert_eq!(
             packages_on(&other),
             strings(&["libcamera", "pipewire-libcamera"])
+        );
+    }
+
+    // The droplets that keep camera-ipu6-stack out of a sensor's machine must
+    // stay in the resolution when they cannot apply: a droplet the plan holds
+    // back excludes nothing, and the stack would be planned alone, on the
+    // kernel's own drivers, with the light off on the OV08X40 behind its CVS
+    // bridge. The DKMS check of camera-ov08x40-cvs runs once its packages are
+    // installed, never in the plan, so on a machine with a 7.4 kernel only it
+    // is still planned (it stops at apply time, exit 20) and the stack stays
+    // out. The scores are those of test_shipped_camera_plans_by_machine:
+    // 100 and 105 for the sensor droplets (see there) against 50 + 10 = 60 for
+    // the stack, so the exclusion wins wherever the sensor droplet matches.
+    #[test]
+    fn test_the_excluder_of_the_stack_is_never_held_back_in_the_plan() {
+        use hyprnux_droplet_core::core::system::series_not_covered;
+        use hyprnux_droplet_core::core::types::DropletName;
+
+        let acpi = [
+            ("OVTI08F4:00", "OVTI08F4", "15"),
+            ("INTC10E0:00", "INTC10E0", "15"),
+            ("INT3472:0c", "INT3472", "15"),
+        ];
+        let root = machine_on_kernel(&[IPU6], &acpi, "", "7.4.1-arch1-1");
+        let read = ReadOptions {
+            droplets_dir: None,
+            sysroot: Some(root.to_path_buf()),
+        };
+        let (discovery, _) = read.discover(false).unwrap();
+        assert!(discovery.issues.is_empty(), "{:?}", discovery.issues);
+        let system = read.system_facts();
+
+        // No droplet that lists the stack in excludes_when_present asks for
+        // a check in the plan (kernel, modules or absent packages).
+        let stack = DropletName::new("camera-ipu6-stack".to_string()).unwrap();
+        let excluders: Vec<&Droplet> = discovery
+            .droplets
+            .iter()
+            .map(|d| &d.droplet)
+            .filter(|d| d.excludes_when_present.contains(&stack))
+            .collect();
+        let mut names: Vec<&str> = excluders.iter().map(|d| d.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["camera-ov02e10-ivsc", "camera-ov08x40-cvs"]);
+        for droplet in &excluders {
+            assert!(!droplet.needs_system_check(), "{}", droplet.name);
+        }
+
+        // This machine has no 7.3 kernel: the OV08X40 droplet stops before
+        // pacman when it is applied.
+        let ov08x40 = discovery
+            .droplets
+            .iter()
+            .find(|d| d.droplet.name.as_str() == "camera-ov08x40-cvs")
+            .unwrap();
+        let spec = ov08x40
+            .droplet
+            .kernel
+            .as_ref()
+            .and_then(|k| k.dkms_built.as_ref())
+            .unwrap();
+        assert!(series_not_covered(spec, &system).is_some());
+
+        // The plan still holds it, and not the stack.
+        let planned = hyprnux_droplet_core::engine::plan::plan(
+            &discovery,
+            &read.hardware().unwrap(),
+            &system,
+            &State::new(),
+            Edition::Community,
+        )
+        .unwrap();
+        let steps: Vec<&str> = planned.steps.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(steps, ["camera-ipu6", "camera-ov08x40-cvs"]);
+        assert!(planned.result.blocked.is_empty());
+        let excluded: Vec<String> = planned
+            .result
+            .excluded
+            .iter()
+            .map(|e| format!("{} {:?}", e.name, e.reason))
+            .collect();
+        assert_eq!(
+            excluded,
+            strings(&[
+                "camera-libcamera ExcludedByMoreSpecific",
+                "camera-ipu6-stack ExcludedByMoreSpecific",
+            ])
         );
     }
 

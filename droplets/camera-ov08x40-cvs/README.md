@@ -20,18 +20,30 @@ bridge chip. On the hardware below it asks for three packages:
   and the one user gesture is a restart of the computer, which makes the
   device at boot (the first-boot service asks for it, as it does for DKMS).
 
-The stack takes the place of libcamera here. This droplet lists
-[camera-ipu6-libcamera](../camera-ipu6-libcamera/README.md), the
-libcamera route, in `excludes_when_present`: the resolver drops it because
-this droplet scores higher (105 against 60), so neither `hyprnux-camera`
-nor `pipewire-libcamera` is planned. No droplet requires
-camera-ipu6-libcamera, so the plan stays valid without it.
+This droplet takes the place of
+[camera-ipu6-stack](../camera-ipu6-stack/README.md), which matches every
+IPU6 and installs the same stack and relay. It lists that droplet in
+`excludes_when_present`: the resolver drops it because this droplet scores
+higher (100 against 60), so the stack is never planned here without the
+fixed drivers. No droplet requires camera-ipu6-stack, so the plan stays
+valid without it.
+
+That exclusion holds even when this droplet cannot apply. It has no
+plan-time check: its `kernel.dkms_built` check runs once its packages are
+installed, never in the plan. On a machine with no 7.3 kernel it therefore
+stays in the resolution and keeps camera-ipu6-stack out, then stops before
+pacman (exit 20, see « Limits »): the machine has no picture route, rather
+than the stack on the kernel's own drivers with the light off. A droplet
+that the plan holds back (`conditions.kernel`, `kernel.modules_in_tree`,
+`packages.absent`) excludes nothing, so never add such a check here: the
+test `test_the_excluder_of_the_stack_is_never_held_back_in_the_plan` fails
+if one is added.
 
 The shared settings (`hyprnux-camera-tuning`, which the stack also depends
 on) come from [camera-ipu6](../camera-ipu6/README.md): this droplet has
 `requires: [camera-ipu6]`, so the resolver refuses a plan without
 camera-ipu6 and applies camera-ipu6 first. camera-ipu6 always matches
-here, since `8086:7d19` is in its list. It has no patch, no `files:` entry,
+here, since this droplet takes the same six PCI IDs. It has no patch, no `files:` entry,
 no plan-time kernel check and no script; once its packages are installed,
 the engine checks that DKMS built `ov08x40` and `intel_cvs`
 (`kernel.dkms_built`). Users read
@@ -43,9 +55,18 @@ All three selectors must match (the resolver takes `all`):
 
 | Selector | Part | Why |
 |---|---|---|
-| PCI `8086:7d19` | The image processing unit | The unit the fixed drivers were measured with |
+| PCI `or` of `8086:7d19`, `8086:a75d`, `8086:462e`, `8086:465d`, `8086:4e19`, `8086:9a19` | The image processing unit | The six IDs of [camera-ipu6](../camera-ipu6/README.md); the fixed drivers were measured with `8086:7d19` only |
 | ACPI `OVTI08F4` | The camera sensor | The sensor driver `ov08x40` binds `acpi*:OVTI08F4:*` |
 | ACPI `INTC10E0` | The vision bridge chip (USB `06cb:0701`) | The bridge driver `intel_cvs` binds `acpi*:INTC10E0:*` |
+
+The PCI selector covers every IPU6, not only the measured one, for a
+privacy reason. On the kernel's own drivers the OV08X40 behind the CVS
+bridge records with the privacy light off, and the camera stack does not
+refuse that sensor. If this droplet took `8086:7d19` only, an OV08X40
+behind the CVS bridge on one of the five other IDs would get
+camera-ipu6-stack alone: the stack must never be planned alone on that
+sensor and that bridge. An `or` earns no device-ID bonus, so the score is
+50 + 3 * 10 + 20 = 100, still above the 60 of camera-ipu6-stack.
 
 The bridge's USB ID and the match strings of the two drivers are those
 written in the comment of `droplet.yaml` and in « On which machines » of
@@ -106,7 +127,7 @@ an undo.
 DKMS then puts the kernel's own drivers back, and the Rust stack goes if
 this droplet's install added it. The shared settings stay: they belong to
 camera-ipu6. The machine then has no picture route: the next `install`
-plans this droplet again, never camera-ipu6-libcamera.
+plans this droplet again, never camera-ipu6-stack.
 
 ## Files
 
@@ -130,7 +151,7 @@ hyprnux-droplet status
 On an installed system, `install --dry-run` prints `camera-ipu6 v2
 [system]` then `camera-ov08x40-cvs v7 [system]`, each followed by
 `packages to add:` or `already installed:`, and lists
-`camera-ipu6-libcamera` among the excluded droplets. `status` prints the
+`camera-ipu6-stack` among the excluded droplets. `status` prints the
 droplet under « Applied Droplets », then `Patches: 0, Packages: 3 (N added
 by install)`.
 
@@ -151,14 +172,19 @@ runs » in `hyprnux-camera-dkms`.
 
 The fixture `tests/fixtures/sysfs-ipu6-cvs` holds the three nodes with
 generic IDs; `tests/fixtures/sysfs-ipu6` is the same camera without the
-bridge node. Three tests read this folder: every shipped droplet loads
-with no issue; this droplet is planned on the first fixture, and on the
-second camera-ipu6-libcamera takes its place; and
+bridge node. Five tests read the shipped droplets: every shipped droplet
+loads with no issue; this droplet is planned on the first fixture, and on
+the second camera-ipu6-stack takes its place;
 `test_shipped_camera_plans_by_machine` plans camera-ipu6 with this droplet
 on the OV08X40 with its bridge (the stack and the fixed drivers, no
-`hyprnux-camera`, no `pipewire-libcamera`), camera-ipu6 with
-camera-ipu6-libcamera on another sensor or another IPU6, and nothing
-without a camera.
+libcamera of any kind), camera-ipu6 with camera-ipu6-stack on another
+sensor or another IPU6, and nothing without a camera; and
+`test_the_excluder_of_the_stack_is_never_held_back_in_the_plan` plans this
+droplet on a machine with a 7.4 kernel only, where it stays planned and
+keeps camera-ipu6-stack out; and
+`test_the_cvs_sensor_on_any_ipu6_id_never_gets_the_stack_alone` plans, on
+a machine built in memory, the OV08X40 behind the CVS bridge on each of the
+six IPU6 IDs: it gets this droplet, and camera-ipu6-stack is excluded.
 
 ```bash
 cd hyprnux-droplet
@@ -240,7 +266,6 @@ the packages hold them:
 
 There is no date: the droplet goes on a condition. When
 `hyprnux-camera-dkms` has no driver left (see « When to remove each
-part » in its README) and the Rust stack runs on more machines than this
-one: the stack then moves to a droplet of its own, which takes over the
-exclusion of camera-ipu6-libcamera. A machine where it is applied keeps
+part » in its README): the stack alone, in camera-ipu6-stack, then serves
+this machine, and this droplet goes. A machine where it is applied keeps
 its record until `disable`.
