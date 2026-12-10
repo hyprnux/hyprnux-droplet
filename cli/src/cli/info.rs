@@ -100,7 +100,10 @@ pub fn cmd_list(matching: bool, json: bool, read: &ReadOptions) -> anyhow::Resul
     } else {
         None
     };
-    let (discovery, _) = read.discover(false)?;
+    // A list is never refused for lack of an edition or of a readable state:
+    // without them it only shows no droplet of the catalogue.
+    let applied = read.state().map(|s| s.applied_droplets).unwrap_or_default();
+    let (discovery, _) = read.discover_with_catalog(read.edition().ok(), &applied)?;
     print_issues(&discovery);
     let all_droplets = list_rows(&discovery, hardware.as_ref());
 
@@ -215,15 +218,21 @@ pub fn cmd_plan(verbose: bool, json: bool, read: &ReadOptions) -> anyhow::Result
     let hardware = read.hardware()?;
     let system = read.system_facts();
     let edition = read.edition()?;
-    let (discovery, _) = read.discover(false)?;
+    let applied = read.state().map(|s| s.applied_droplets).unwrap_or_default();
+    let (discovery, _) = read.discover_with_catalog(Some(edition), &applied)?;
     print_issues(&discovery);
     for note in &system.notes {
         eprintln!("{} {}", "!".yellow(), note);
     }
-    let all_droplets = discovery.to_droplets();
 
     // A non-system droplet is listed excluded, never selected.
     let result = resolver::resolve_discovered(&discovery, &hardware, Some(&system), edition)?;
+    // The copies the resolution was made of: a catalogue copy that was not
+    // kept is the package's copy here.
+    let all_droplets: Vec<Droplet> = result
+        .copies_in_force(&discovery)
+        .map(|found| found.droplet.clone())
+        .collect();
 
     let selected_droplets: Vec<_> = result
         .to_apply
@@ -240,11 +249,9 @@ pub fn cmd_plan(verbose: bool, json: bool, read: &ReadOptions) -> anyhow::Result
             format!("Installation Plan ({})", selected_droplets.len()).bold()
         );
         for droplet in &selected_droplets {
-            // The copy that wins its name: system, or local.
-            let source = discovery
-                .droplets
-                .iter()
-                .find(|d| d.droplet.name == droplet.name)
+            // The copy that wins its name: system, local or catalogue.
+            let source = result
+                .copy_in_force(&discovery, &droplet.name)
                 .map(|d| d.source.label())
                 .unwrap_or_default();
             println!(
@@ -609,6 +616,7 @@ mod tests {
                 }],
             }],
             warnings: Vec::new(),
+            fell_back: Vec::new(),
         };
 
         let lines = blocked_lines(&result);

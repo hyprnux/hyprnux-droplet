@@ -10,18 +10,24 @@
 //! blocked, never a step. With updates pending, a droplet whose install
 //! would run `pacman -S` is set aside alone, blocked with
 //! [`BlockReason::SystemUpdateNeeded`], and the others go on.
+//!
+//! A record laid down from the catalogue is only ever moved by the catalogue:
+//! when the copy in force is not a catalogue copy, the droplet has no step
+//! and is listed in [`Plan::catalog_unavailable`], and a catalogue copy that
+//! is not the one the record came from repairs nothing. A withdrawn droplet
+//! never reaches the plan, so it is never installed, upgraded or removed by it.
 
 use std::collections::HashSet;
 
 use crate::core::compat::{repair_packages, runs_pacman_install};
-use crate::core::discovery::{DiscoveredDroplet, Discovery};
+use crate::core::discovery::{CatalogLayer, DiscoveredDroplet, Discovery, DropletSource};
 use crate::core::droplet::Droplet;
 use crate::core::edition::Edition;
 use crate::core::hardware::Hardware;
-use crate::core::resolver::{self, ResolutionResult};
+use crate::core::resolver::{self, ExclusionReason, ResolutionResult};
 use crate::core::system::{self, BlockReason, SystemFacts, SystemUpdates};
 use crate::core::types::DropletName;
-use crate::engine::state::{AppliedDroplet, DropletStatus, State};
+use crate::engine::state::{AppliedDroplet, DropletStatus, RecordOrigin, State};
 use crate::error::DropletError;
 
 /// One patch `install` applies.
@@ -131,6 +137,75 @@ pub struct Plan {
     /// then listed as to add, and the real install refuses every droplet
     /// with packages.
     pub packages_known: bool,
+    /// Droplets recorded as laid down from the catalogue whose copy in force
+    /// is not a catalogue copy, or not the one the record came from: they
+    /// have no step, whatever the copy in force would call for, and are
+    /// never removed. Empty without a catalogue.
+    pub catalog_unavailable: Vec<String>,
+}
+
+/// What a record laid down from the catalogue lets the plan do about a
+/// droplet, given the copy in force.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    /// Whatever the record and the copy call for.
+    Open,
+    /// Only a repair: the index is stale, so the catalogue copy is there to
+    /// mend what is applied and to do nothing else.
+    RepairOnly,
+    /// No step: the catalogue does not serve what the record came from.
+    Closed,
+}
+
+/// The gate for the droplet `found`, the copy in force, given its `recorded`
+/// state.
+///
+/// A record laid down from the catalogue is held to the catalogue: a copy of
+/// any other source gets no step from it (no downgrade, no repair, no
+/// upgrade). A partial one is repaired only from the catalogue copy of the
+/// same version and of the same manifest it pins; with no pin, only under a
+/// verified index (not a stale one) at an equal version. A record of another
+/// origin is moved by any copy, as always, and a stale index lets the
+/// catalogue copy repair and nothing else.
+fn catalog_gate(
+    recorded: Option<&AppliedDroplet>,
+    found: &DiscoveredDroplet,
+    layer: &CatalogLayer,
+) -> Gate {
+    let from_catalog = recorded.filter(|r| r.origin() == RecordOrigin::Catalog);
+    if found.source != DropletSource::Catalog {
+        return if from_catalog.is_some() {
+            Gate::Closed
+        } else {
+            Gate::Open
+        };
+    }
+    let repair_only = layer.repair_only.contains(&found.droplet.name);
+    if let Some(record) = from_catalog.filter(|r| r.status == DropletStatus::Partial) {
+        let same_copy = match record.source_sha256.as_deref() {
+            Some(pin) => found.source_sha256() == Some(pin),
+            None => !repair_only,
+        };
+        if !same_copy || record.version != found.droplet.version.as_u32() {
+            return Gate::Closed;
+        }
+    }
+    if repair_only {
+        Gate::RepairOnly
+    } else {
+        Gate::Open
+    }
+}
+
+/// Whether the plan gives the droplet `found`, the copy in force, no step
+/// because `recorded` was laid down from the catalogue and the catalogue does
+/// not serve that copy now. The inventory says the same thing as the plan.
+pub(crate) fn is_catalog_unavailable(
+    recorded: &AppliedDroplet,
+    found: &DiscoveredDroplet,
+    layer: &CatalogLayer,
+) -> bool {
+    catalog_gate(Some(recorded), found, layer) == Gate::Closed
 }
 
 /// Builds the plan from what was read, with no answer about pending system
@@ -171,23 +246,23 @@ pub fn plan_with_updates(
     edition: Edition,
     updates: SystemUpdates,
 ) -> Result<Plan, DropletError> {
-    let droplets = discovery.to_droplets();
     // A non-system droplet is listed excluded, never a step.
     let mut result = resolver::resolve_discovered(discovery, hardware, Some(system), edition)?;
+    // The droplets as resolved: the copy of the package stands where the
+    // catalogue copy was not kept.
+    let droplets = result
+        .copies_in_force(discovery)
+        .map(|d| d.droplet.clone())
+        .collect();
 
     let mut steps = Vec::new();
     let mut already_applied = Vec::new();
+    let mut catalog_unavailable = Vec::new();
     let mut aside: Vec<DropletName> = Vec::new();
     for name in &result.to_apply {
-        let found = discovery
-            .droplets
-            .iter()
-            .find(|d| &d.droplet.name == name)
-            .ok_or_else(|| {
-                DropletError::InstallRefused(format!(
-                    "droplet '{name}' resolved but not discovered"
-                ))
-            })?;
+        let found = result.copy_in_force(discovery, name).ok_or_else(|| {
+            DropletError::InstallRefused(format!("droplet '{name}' resolved but not discovered"))
+        })?;
         // A droplet in the state is looked at again, by its status
         // and its version; only a whole record of the shipped version is
         // left alone, and not even that when its DKMS module is not built and
@@ -195,6 +270,11 @@ pub fn plan_with_updates(
         // reinstall alone. Any other compatibility code (a series no kernel
         // has, say) is no step: the machine cannot repair it.
         let recorded = state.get_droplet(name);
+        let gate = catalog_gate(recorded, found, &discovery.catalog);
+        if gate == Gate::Closed {
+            catalog_unavailable.push(name.to_string());
+            continue;
+        }
         let shipped = found.droplet.version.as_u32();
         let (planned, reinstall) = match DropletAction::for_record(recorded, shipped) {
             Some(planned) => (Some(planned), None),
@@ -210,6 +290,9 @@ pub fn plan_with_updates(
             already_applied.push(name.to_string());
             continue;
         };
+        if gate == Gate::RepairOnly && action != DropletAction::Repair {
+            continue;
+        }
         if updates == SystemUpdates::Pending && runs_pacman_install(&found.droplet, system) {
             aside.push(name.clone());
             continue;
@@ -233,6 +316,7 @@ pub fn plan_with_updates(
         steps,
         already_applied,
         packages_known: system.packages.is_ok(),
+        catalog_unavailable,
     })
 }
 
@@ -393,6 +477,11 @@ fn why_no_step(plan: &Plan, name: &str, state: &State, edition: Edition) -> Stri
             .map_or(String::new(), |d| format!(" at version {}", d.version));
         return format!("it is already applied{version}");
     }
+    if plan.catalog_unavailable.iter().any(|n| n == name) {
+        return "it was applied from the catalogue, which does not serve that copy now: \
+                nothing is changed"
+            .to_string();
+    }
     if let Some(b) = plan.result.blocked.iter().find(|b| b.name.as_str() == name) {
         if matches!(b.reasons.as_slice(), [BlockReason::SystemUpdateNeeded]) {
             return format!("it is set aside: {}", BlockReason::SystemUpdateNeeded);
@@ -405,7 +494,15 @@ fn why_no_step(plan: &Plan, name: &str, state: &State, edition: Edition) -> Stri
         .iter()
         .find(|e| e.name.as_str() == name)
     {
-        return format!("it is excluded ({:?})", e.reason);
+        return match e.reason {
+            ExclusionReason::Withdrawn => {
+                "it is withdrawn: it is never installed or upgraded".to_string()
+            }
+            ExclusionReason::RequiresWithdrawn => {
+                "it requires a droplet that is withdrawn".to_string()
+            }
+            _ => format!("it is excluded ({:?})", e.reason),
+        };
     }
     if plan
         .droplets
@@ -489,6 +586,9 @@ pub fn names<T: ToString>(items: &[T]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::anchors::Signer;
+    use crate::catalog::index::WithdrawalReason;
+    use crate::catalog::store::Retained;
     use crate::core::discovery::DropletSource;
     use crate::core::hardware::{CpuInfo, DmiInfo};
     use crate::core::system::{BootKernel, ModuleIndex};
@@ -531,6 +631,7 @@ mod tests {
                 excluded: Vec::new(),
                 blocked: Vec::new(),
                 warnings: Vec::new(),
+                fell_back: Vec::new(),
             },
             droplets: vec![
                 droplet("colour", ""),
@@ -540,6 +641,7 @@ mod tests {
             steps: vec![bare_step("colour"), bare_step("face"), bare_step("gaze")],
             already_applied: vec!["old".to_string()],
             packages_known: true,
+            catalog_unavailable: Vec::new(),
         }
     }
 
@@ -1404,5 +1506,191 @@ mod tests {
 
         let error = only(planned(), &dn("cam"), &state, Edition::Community).unwrap_err();
         assert!(matches!(error, DropletError::InstallRefused(_)), "{error}");
+    }
+
+    /// A copy of `droplet` as the catalogue offers it.
+    fn from_catalog(droplet: Droplet) -> DiscoveredDroplet {
+        DiscoveredDroplet {
+            droplet,
+            path: PathBuf::from("droplet.yaml"),
+            source: DropletSource::Catalog,
+            access: None,
+        }
+    }
+
+    /// A droplet the official signer withdrew, every version.
+    fn withdrawn(name: &str) -> Retained {
+        Retained {
+            signer: Signer::Hyprnux,
+            name: dn(name),
+            below: None,
+            reason: WithdrawalReason::Broken,
+            note: None,
+            replaced_by: None,
+        }
+    }
+
+    fn plan_of_discovery(found: &Discovery, state: &State) -> Plan {
+        plan(
+            found,
+            &no_hardware(),
+            &installed_facts(&[]),
+            state,
+            Edition::Community,
+        )
+        .unwrap()
+    }
+
+    fn excluded_for<'a>(plan: &'a Plan, name: &str) -> Option<&'a ExclusionReason> {
+        plan.result
+            .excluded
+            .iter()
+            .find(|e| e.name.as_str() == name)
+            .map(|e| &e.reason)
+    }
+
+    // A droplet required by four others, one of them through another, is
+    // withdrawn: it and the four are left out, each with its reason, and the
+    // droplet that has nothing to do with them keeps its step. The plan is
+    // made, never refused.
+    #[test]
+    fn test_a_withdrawal_leaves_out_what_requires_it_and_nothing_else() {
+        let mut found = discovery_of(vec![
+            pkg_droplet("base", 1, ""),
+            pkg_droplet("one", 1, "requires: [base]\n"),
+            pkg_droplet("two", 1, "requires: [base]\n"),
+            pkg_droplet("three", 1, "requires: [one]\n"),
+            pkg_droplet("four", 1, "requires: [base]\n"),
+            pkg_droplet("apart", 1, ""),
+        ]);
+        found.catalog.withdrawn = vec![withdrawn("base")];
+        let planned = plan_of_discovery(&found, &State::new());
+
+        assert_eq!(steps(&planned), vec!["apart"]);
+        assert_eq!(planned.droplets.len(), 6);
+        assert_eq!(
+            excluded_for(&planned, "base"),
+            Some(&ExclusionReason::Withdrawn)
+        );
+        for name in ["one", "two", "three", "four"] {
+            let reason = excluded_for(&planned, name);
+            assert_eq!(reason, Some(&ExclusionReason::RequiresWithdrawn), "{name}");
+        }
+        assert_eq!(excluded_for(&planned, "apart"), None);
+        assert!(planned.catalog_unavailable.is_empty());
+    }
+
+    // A withdrawn droplet that is applied is not touched: no step, not
+    // listed as already applied, and the state is not asked to change.
+    #[test]
+    fn test_a_withdrawn_droplet_that_is_applied_gets_no_step() {
+        let mut found = discovery_of(vec![
+            pkg_droplet("base", 2, ""),
+            pkg_droplet("apart", 1, ""),
+        ]);
+        found.catalog.withdrawn = vec![withdrawn("base")];
+        let mut state = State::new();
+        state.add_droplet(applied_at("base", 1));
+        let planned = plan_of_discovery(&found, &state);
+
+        assert_eq!(steps(&planned), vec!["apart"]);
+        assert!(planned.already_applied.is_empty());
+        assert!(planned.catalog_unavailable.is_empty());
+    }
+
+    // A droplet of the catalogue that cannot join the droplets already kept
+    // is dropped alone: the ones it clashes with, and the other catalogue
+    // droplets, are planned as if it was not offered.
+    #[test]
+    fn test_a_catalog_droplet_that_conflicts_is_dropped_alone() {
+        let mut found = discovery_of(vec![pkg_droplet("plain", 1, "")]);
+        found.droplets.extend([
+            from_catalog(pkg_droplet("clash", 1, "conflicts: [plain]\n")),
+            from_catalog(pkg_droplet("fine", 1, "")),
+        ]);
+        let planned = plan_of_discovery(&found, &State::new());
+
+        let mut planned_names = steps(&planned);
+        planned_names.sort_unstable();
+        assert_eq!(planned_names, vec!["fine", "plain"]);
+        assert_eq!(
+            excluded_for(&planned, "clash"),
+            Some(&ExclusionReason::CatalogUnresolvable)
+        );
+        assert_eq!(excluded_for(&planned, "plain"), None);
+        assert!(planned.catalog_unavailable.is_empty());
+    }
+
+    /// A record of `name` at `version` laid down from the catalogue, with the
+    /// pin `pin` and the status `status`.
+    fn catalog_record(
+        name: &str,
+        version: u32,
+        pin: Option<&str>,
+        status: DropletStatus,
+    ) -> AppliedDroplet {
+        AppliedDroplet {
+            repo: "catalog".to_string(),
+            source_sha256: pin.map(str::to_string),
+            status,
+            ..applied_at(name, version)
+        }
+    }
+
+    /// What the gate says of `record` against `found` under `layer`, and that
+    /// the plan lists the droplet as unavailable exactly when it is closed.
+    /// A failure points at the case that called it.
+    #[track_caller]
+    fn check_gate(
+        record: AppliedDroplet,
+        found: &DiscoveredDroplet,
+        layer: &CatalogLayer,
+        expected: Gate,
+    ) {
+        let gate = catalog_gate(Some(&record), found, layer);
+        assert_eq!(gate, expected);
+        let unavailable = is_catalog_unavailable(&record, found, layer);
+        assert_eq!(unavailable, expected == Gate::Closed);
+    }
+
+    // What a record laid down from the catalogue lets the plan do, one case
+    // for each rule: a copy of the package never moves it, a partial one is
+    // repaired only from the copy it came from, a stale index repairs and
+    // does nothing else, and a record of any other origin is moved by any
+    // copy.
+    #[test]
+    fn test_the_gate_of_a_record_from_the_catalog() {
+        let pkg = discovery_of(vec![pkg_droplet("thing", 3, "")])
+            .droplets
+            .remove(0);
+        let cat = from_catalog(pkg_droplet("thing", 3, ""));
+        let fresh = CatalogLayer::default();
+        let mut stale = CatalogLayer::default();
+        stale.repair_only.insert(dn("thing"));
+        let (whole, partial) = (DropletStatus::Applied, DropletStatus::Partial);
+        let digits = "0".repeat(64);
+        let pin = Some(digits.as_str());
+        let rec = |version, pin, status| catalog_record("thing", version, pin, status);
+
+        // A copy of the package never moves a record of the catalogue.
+        check_gate(rec(3, None, whole), &pkg, &fresh, Gate::Closed);
+        check_gate(rec(3, pin, partial), &pkg, &fresh, Gate::Closed);
+        // The copy of the catalogue does, and a stale index only repairs.
+        check_gate(rec(3, None, whole), &cat, &fresh, Gate::Open);
+        check_gate(rec(3, None, whole), &cat, &stale, Gate::RepairOnly);
+        // A partial one without a pin is repaired at its own version, and
+        // only under an index that is not stale.
+        check_gate(rec(3, None, partial), &cat, &fresh, Gate::Open);
+        check_gate(rec(3, None, partial), &cat, &stale, Gate::Closed);
+        check_gate(rec(2, None, partial), &cat, &fresh, Gate::Closed);
+        // A partial one with a pin is repaired only from the copy that has it.
+        check_gate(rec(3, pin, partial), &cat, &fresh, Gate::Closed);
+        // A record of another origin is moved by any copy.
+        check_gate(applied_at("thing", 3), &pkg, &fresh, Gate::Open);
+        check_gate(applied_at("thing", 1), &cat, &fresh, Gate::Open);
+        check_gate(applied_at("thing", 1), &cat, &stale, Gate::RepairOnly);
+
+        assert_eq!(catalog_gate(None, &pkg, &fresh), Gate::Open);
+        assert_eq!(catalog_gate(None, &cat, &stale), Gate::RepairOnly);
     }
 }

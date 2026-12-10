@@ -41,7 +41,7 @@
 
 use std::collections::HashSet;
 
-use crate::core::discovery::{DiscoveredDroplet, Discovery, DropletSource};
+use crate::core::discovery::{DiscoveredDroplet, Discovery};
 use crate::core::system::{self, SystemFacts, SystemVerdict};
 use crate::core::types::DropletName;
 use crate::engine::atomic_write::{random_name, EngineFile, Writer};
@@ -162,11 +162,16 @@ pub fn select_for_install<'a>(
 
     let mut selected = Vec::new();
     for step in &plan.steps {
-        let Some(found) = discovery
+        // The copy the plan was made from: the copy of the package when the
+        // catalogue copy of the same name was not kept in the resolution.
+        let listed = discovery
             .droplets
             .iter()
-            .find(|d| d.droplet.name.as_str() == step.name)
-        else {
+            .find(|d| d.droplet.name.as_str() == step.name);
+        let Some(found) = listed.map(|d| {
+            let in_force = plan.result.copy_in_force(discovery, &d.droplet.name);
+            in_force.unwrap_or(d)
+        }) else {
             return refuse(format!(
                 "droplet '{}' is planned but not discovered",
                 step.name
@@ -174,8 +179,7 @@ pub fn select_for_install<'a>(
         };
         let droplet = &found.droplet;
         let name = &droplet.name;
-        let applies = found.source == DropletSource::System || found.is_local_applied();
-        if !applies || found.access.is_none() {
+        if !found.applies() || found.access.is_none() {
             return refuse(format!(
                 "droplet '{name}' comes from a non-system source ({}): it is listed, \
                  never applied",
@@ -230,12 +234,12 @@ pub fn prepare(selected: &[&DiscoveredDroplet]) -> Result<Vec<DropletWrites>, Dr
         all.push(DropletWrites {
             name: droplet.name.clone(),
             version: droplet.version.as_u32(),
-            // `local:<folder>` for a local droplet: the state
-            // keeps where it came from.
+            // `local:<folder>` for a local droplet, `catalog` for one of
+            // the catalogue: the state keeps where it came from.
             repo: found.origin(),
-            // No candidate carries a catalogue pin yet: the lot that loads
-            // catalogue droplets sets it here from the manifest it verified.
-            source_sha256: None,
+            // The sha256 of the manifest a catalogue droplet was verified
+            // through; none for a droplet of any other source.
+            source_sha256: found.source_sha256().map(str::to_string),
             patches,
             files,
             packages: droplet.packages.install.clone(),

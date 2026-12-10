@@ -2,6 +2,7 @@ use colored::Colorize;
 use std::collections::HashSet;
 use std::path::Path;
 
+use hyprnux_droplet_core::catalog::overlay::lay_over_system;
 use hyprnux_droplet_core::core::discovery::{discover, install_sources_for, Discovery};
 use hyprnux_droplet_core::core::edition::Edition;
 use hyprnux_droplet_core::core::hardware::Hardware;
@@ -148,7 +149,12 @@ pub(super) fn install_locked<W: Watch>(
     if let Some(warning) = warning {
         eprintln!("{} {}", "!".yellow(), warning);
     }
-    let discovery = discover(&install_sources_for(local.as_ref()));
+    let found = discover(&install_sources_for(local.as_ref()));
+    // The catalogue of the machine goes over what the sources found before
+    // anything is said about them or planned, so that the plan, the issues
+    // and the install all see the same droplets. It never fails the install:
+    // a catalogue that cannot be used leaves the droplets of the package.
+    let discovery = lay_over_system(found, edition, &state.applied_droplets).discovery;
     print_issues(&discovery);
     for note in &system.notes {
         eprintln!("{} {}", "!".yellow(), note);

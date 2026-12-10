@@ -680,6 +680,7 @@ impl DropletApp {
 
 // Async data loading functions
 async fn load_data() -> Result<AppData, String> {
+    use hyprnux_droplet_core::catalog::overlay::lay_over_system;
     use hyprnux_droplet_core::core::discovery::{self, Trust};
     use hyprnux_droplet_core::core::droplet::Droplet;
     use hyprnux_droplet_core::core::edition::Edition;
@@ -708,27 +709,38 @@ async fn load_data() -> Result<AppData, String> {
         false,
         discovery::running_as_root(),
     );
+    // Never a default edition: unreadable, nothing is resolved and the
+    // catalogue, which only offers the droplets of an edition, is not read.
+    let edition = Edition::for_reading(root, &trust).ok();
     let found = discovery::discover(&specs);
+    // The catalogue of the machine goes over what the sources found, as for
+    // the commands, so that the window lists and resolves the same droplets.
+    // A catalogue that cannot be used leaves the droplets of the package.
+    let found = match edition {
+        Some(edition) => lay_over_system(found, edition, &state.applied_droplets).discovery,
+        None => found,
+    };
 
     let mut notices: Vec<String> = config_warning.into_iter().collect();
     notices.extend(found.issues.iter().map(|issue| issue.to_string()));
     let available_droplets = DropletInfo::rows(&found, &state, &hardware);
 
-    // Never a default edition: unreadable, nothing is resolved. The
-    // plan of `hyprnux-droplet plan`: system facts, non-system droplets excluded.
+    // The plan of `hyprnux-droplet plan`: system facts, non-system droplets
+    // excluded. Each droplet is the copy the resolution kept, which is the
+    // package's when the catalogue copy did not fit.
     let system = SystemFacts::read(root);
-    let resolved_names = Edition::for_reading(root, &trust)
-        .ok()
+    let resolved_droplets: Vec<Droplet> = edition
         .and_then(|edition| {
             resolver::resolve_discovered(&found, &hardware, Some(&system), edition).ok()
         })
-        .map(|result| result.to_apply)
+        .map(|result| {
+            result
+                .copies_in_force(&found)
+                .map(|copy| copy.droplet.clone())
+                .filter(|d| result.to_apply.contains(&d.name))
+                .collect()
+        })
         .unwrap_or_default();
-    let resolved_droplets: Vec<Droplet> = found
-        .to_droplets()
-        .into_iter()
-        .filter(|d| resolved_names.contains(&d.name))
-        .collect();
 
     Ok(AppData {
         hardware,

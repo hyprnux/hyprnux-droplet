@@ -29,7 +29,16 @@
 //!   published by one rename;
 //! - [`admit`]: the admission of a fetch into the store;
 //! - [`reader`]: the store read and verified again, with the withdrawals it
-//!   keeps.
+//!   keeps;
+//! - [`load`]: what a read of the store gives the engine, droplet by droplet:
+//!   the candidates read from the store by their digests, and what else the
+//!   catalogue says (withdrawals, repair-only droplets, why a version was
+//!   passed over);
+//! - [`merge`]: which copy wins when the package and the catalogue both have
+//!   a droplet;
+//! - [`overlay`]: the read, the load and the merge as one call, for every
+//!   command and the window, with the store, the anchors and the clock of the
+//!   system.
 //!
 //! The fetch side is what runs before admission, without any privilege:
 //!
@@ -52,6 +61,9 @@ pub mod curl;
 pub mod fetch;
 pub mod index;
 pub mod layout;
+pub mod load;
+pub mod merge;
+pub mod overlay;
 pub mod reader;
 pub mod select;
 pub mod store;

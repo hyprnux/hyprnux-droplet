@@ -19,6 +19,9 @@
 //!   payload reader ([`super::payload`]): no other droplet is ever
 //!   applied, unless root sets `local_apply` in repos.yaml: then the
 //!   `local_dirs` folders keep theirs too and come first;
+//! - a droplet of the verified catalogue is never found by this walk: it is
+//!   read from the store and joined to what this walk found by
+//!   [`crate::catalog::merge`], which says which copy wins;
 //! - an invalid droplet is reported, never dropped silently;
 //! - the first source given wins (system, then local folders, then git
 //!   caches; local folders first with `local_apply`): the same name in a later one is ignored with a warning; the
@@ -44,12 +47,20 @@ use thiserror::Error;
 use super::droplet::Droplet;
 use super::payload::PayloadAccess;
 use super::types::{DropletName, RepoName};
+use crate::catalog::anchors::Signer;
+use crate::catalog::build::{
+    BuildError, WithdrawnFile, MAX_WITHDRAWN_FILE_BYTES, WITHDRAWN_FILE_NAME,
+};
 use crate::catalog::store::Retained;
 use crate::error::DropletError;
 use crate::repo::config::LocalApply;
 
 /// Where packages install droplets, relative to the system root.
 pub const SYSTEM_DROPLETS_DIR: &str = "usr/share/hyprnux/droplets";
+/// The list of withdrawals a package ships beside the droplets, relative to
+/// the system root. The walk reads only files named `droplet.yaml`, so this
+/// sibling is never taken for a droplet.
+pub const SYSTEM_WITHDRAWN_FILE: &str = "usr/share/hyprnux/droplets/withdrawn.yaml";
 /// The only file name read as a droplet.
 pub const DROPLET_FILE_NAME: &str = "droplet.yaml";
 /// A `droplet.yaml` larger than this is refused unread.
@@ -76,15 +87,22 @@ pub enum DropletSource {
     /// A folder named on the command line (`--droplets-dir`), or a
     /// `local_dirs` entry of the repository config.
     Dir,
+    /// A version of the verified catalogue, read from the store by the
+    /// digests of its manifest. It is never found by the walk of a source:
+    /// [`crate::catalog::load`] builds it and [`crate::catalog::merge`] joins
+    /// it to the droplets found.
+    Catalog,
 }
 
 impl DropletSource {
-    /// Short label for output: `system`, the repository name, or `local`.
+    /// Short label for output: `system`, the repository name, `local` or
+    /// `catalog`.
     pub fn label(&self) -> String {
         match self {
             Self::System => "system".to_string(),
             Self::Git { repo } => repo.to_string(),
             Self::Dir => "local".to_string(),
+            Self::Catalog => "catalog".to_string(),
         }
     }
 
@@ -93,6 +111,7 @@ impl DropletSource {
             Self::System => SourceClass::System,
             Self::Git { .. } => SourceClass::Git,
             Self::Dir => SourceClass::Dir,
+            Self::Catalog => SourceClass::Catalog,
         }
     }
 }
@@ -103,6 +122,7 @@ enum SourceClass {
     System,
     Git,
     Dir,
+    Catalog,
 }
 
 impl fmt::Display for SourceClass {
@@ -111,6 +131,7 @@ impl fmt::Display for SourceClass {
             Self::System => "system",
             Self::Git => "git",
             Self::Dir => "local",
+            Self::Catalog => "catalog",
         })
     }
 }
@@ -334,7 +355,8 @@ pub struct DiscoveredDroplet {
     pub source: DropletSource,
     /// The folder its `droplet.yaml` was read from, still open, for the
     /// payload reader: the system source, and a `local_dirs` folder with
-    /// `local_apply`. `None` for any other source: its
+    /// `local_apply`; or, for a droplet of the catalogue, the objects of the
+    /// store its manifest lists. `None` for any other source: its
     /// payloads can never be read, so it is never applied.
     pub access: Option<PayloadAccess>,
 }
@@ -343,6 +365,28 @@ impl DiscoveredDroplet {
     /// A droplet of a local folder that `install` applies.
     pub fn is_local_applied(&self) -> bool {
         self.source == DropletSource::Dir && self.access.is_some()
+    }
+
+    /// Whether `install` plans this droplet: one of the system source, a
+    /// local one it applies, or one of the verified catalogue, which a
+    /// loaded index only yields with the access to its payloads. A droplet of
+    /// any other source is listed and never applied. It is the one place that
+    /// says so: the resolver, the install and the inventory all ask it.
+    pub fn applies(&self) -> bool {
+        match self.source {
+            DropletSource::System => true,
+            DropletSource::Dir | DropletSource::Catalog => self.access.is_some(),
+            DropletSource::Git { .. } => false,
+        }
+    }
+
+    /// The sha256 of the catalogue manifest its payloads are read through,
+    /// lower-case hex: the pin the state records for a droplet applied from
+    /// the catalogue. `None` for a droplet of any other source.
+    pub fn source_sha256(&self) -> Option<&str> {
+        self.access
+            .as_ref()
+            .and_then(PayloadAccess::manifest_sha256)
     }
 
     /// Its source as `list` and the GUI show it: `local, applied` for a
@@ -361,11 +405,15 @@ impl DiscoveredDroplet {
     }
 
     /// Where it came from, as recorded in the state: the source label, or
-    /// `local:<folder>` for a local folder.
+    /// `local:<folder>` for a local folder. The text of a droplet of the
+    /// catalogue is `catalog`, which [`crate::engine::state::RecordOrigin`]
+    /// reads back.
     pub fn origin(&self) -> String {
         match self.source {
             DropletSource::Dir => format!("local:{}", self.folder().display()),
-            _ => self.source.label(),
+            DropletSource::System | DropletSource::Git { .. } | DropletSource::Catalog => {
+                self.source.label()
+            }
         }
     }
 }
@@ -403,6 +451,10 @@ pub enum IssueKind {
     TooManyIssues { max: usize },
     #[error("{entry}: {reason}: the whole source is refused")]
     SourceRefused { entry: String, reason: String },
+    /// The list of withdrawals a package ships beside its droplets. Only
+    /// that list is left out: the droplets are read as always.
+    #[error("{0}")]
+    WithdrawalsRefused(String),
 }
 
 /// How serious an issue is: errors fail `validate`, warnings do not.
@@ -447,8 +499,24 @@ pub struct CatalogLayer {
     /// (a stale index): it never installs or upgrades anything.
     pub repair_only: HashSet<DropletName>,
     /// Why a catalogue version of a droplet was set aside, as one of the
-    /// closed words of the selection (`needs-newer-engine`, `withdrawn`...).
+    /// closed words of the selection (`needs-newer-engine`, `withdrawn`...) or
+    /// of the loader (`mismatch-files`, `malformed`).
     pub notes: HashMap<DropletName, &'static str>,
+    /// The droplets whose catalogue copy and package copy are of the same
+    /// version but not of the same `droplet.yaml`: the package copy is the
+    /// one kept, and the difference is shown.
+    pub differs: HashSet<DropletName>,
+    /// The droplets whose catalogue copy is the very one their record was
+    /// laid down from (same version and, when the record pins one, same
+    /// manifest). The catalogue copy is the one kept for them whatever the
+    /// package ships: it is what the machine runs, and a record laid down
+    /// from the catalogue is only ever repaired from the catalogue.
+    pub laid_down: HashSet<DropletName>,
+    /// The signer of the series the store holds, when it holds one, whatever
+    /// the state of that series is: the origin of the catalogue copies and of
+    /// the records laid down from the catalogue, which decides the
+    /// withdrawals of a local signer that reach them.
+    pub signer: Option<Signer>,
 }
 
 /// Every droplet kept, and every issue met on the way.
@@ -458,6 +526,11 @@ pub struct Discovery {
     pub issues: Vec<Issue>,
     /// What the catalogue adds; empty by default.
     pub catalog: CatalogLayer,
+    /// The copies of the package that a catalogue copy took the place of in
+    /// `droplets`, kept so that the resolver can put one back when the
+    /// catalogue copy cannot be resolved with the droplets that are kept.
+    /// Empty without a catalogue.
+    pub package_copies: Vec<DiscoveredDroplet>,
 }
 
 impl Discovery {
@@ -546,6 +619,66 @@ pub fn discover(sources: &[SourceSpec]) -> Discovery {
         droplets,
         issues,
         ..Default::default()
+    }
+}
+
+/// The withdrawals a package ships beside its droplets, read from
+/// `withdrawn.yaml` in the folder of the system source among `sources`, as
+/// withdrawals of the official signer: they reach every droplet, the
+/// package's own included. The file is read with the rules of the droplets
+/// beside it: the root and the trust of that source, then the file held and
+/// checked before it is opened.
+///
+/// This never fails the engine. No system source, no folder and no file all
+/// mean an empty list. A file that is refused (a link, an owner that is not
+/// trusted, too large) or that is not a list of withdrawals gives an empty
+/// list and one issue, so that the droplets still work and the mistake is
+/// shown. A refused folder is not reported again: reading the droplets
+/// already did.
+pub fn read_shipped_withdrawals(sources: &[SourceSpec]) -> (Vec<Retained>, Option<Issue>) {
+    let Some(spec) = sources
+        .iter()
+        .find(|spec| spec.source == DropletSource::System)
+    else {
+        return (Vec::new(), None);
+    };
+    let Ok(root) = open_root(spec) else {
+        return (Vec::new(), None);
+    };
+    let name = OsStr::new(WITHDRAWN_FILE_NAME);
+    if let Err(e) = fs::symlink_metadata(at_os(&root, name)) {
+        if e.kind() == io::ErrorKind::NotFound {
+            return (Vec::new(), None);
+        }
+    }
+    let refused = |why: String| {
+        let issue = Issue {
+            path: spec.root.join(WITHDRAWN_FILE_NAME),
+            kind: IssueKind::WithdrawalsRefused(format!(
+                "the list of withdrawals is refused: {why}: the package withdraws nothing"
+            )),
+        };
+        (Vec::new(), Some(issue))
+    };
+    let bytes = match read_held(&root, name, &spec.trust, MAX_WITHDRAWN_FILE_BYTES) {
+        Ok(bytes) => bytes,
+        Err(kind) => return refused(kind.to_string()),
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return refused("not UTF-8".to_string());
+    };
+    match WithdrawnFile::parse(&text) {
+        Ok(list) => {
+            let official = Signer::Hyprnux;
+            let kept = list
+                .entries()
+                .iter()
+                .map(|withdrawal| Retained::from_index(&official, withdrawal))
+                .collect();
+            (kept, None)
+        }
+        Err(BuildError::Withdrawn(why)) => refused(why),
+        Err(other) => refused(other.to_string()),
     }
 }
 
@@ -846,7 +979,14 @@ impl Scan<'_> {
 /// Reads the `droplet.yaml` of the open folder `folder`, then parses and
 /// validates it. Returns the droplet and the sha256 of the bytes read.
 fn read_droplet(folder: &File, path: &Path, trust: &Trust) -> Result<(Droplet, String), IssueKind> {
-    let bytes = read_yaml(folder, trust)?;
+    parse_droplet(read_yaml(folder, trust)?, path)
+}
+
+/// Parses and validates the bytes of a `droplet.yaml` read from `path`.
+/// Returns the droplet and the sha256 of the bytes. A droplet of the
+/// catalogue is read from the store, and comes through here too, so that
+/// every source parses a droplet by the same rules.
+pub(crate) fn parse_droplet(bytes: Vec<u8>, path: &Path) -> Result<(Droplet, String), IssueKind> {
     let sha256 = hex::encode(Sha256::digest(&bytes));
     let content =
         String::from_utf8(bytes).map_err(|_| IssueKind::Invalid("not UTF-8".to_string()))?;
@@ -1020,12 +1160,219 @@ mod tests {
         assert!(found.catalog.withdrawn.is_empty());
         assert!(found.catalog.repair_only.is_empty());
         assert!(found.catalog.notes.is_empty());
+        assert!(found.catalog.differs.is_empty());
 
         let named = DropletName::new("cam".to_string()).unwrap();
         let mut layer = CatalogLayer::default();
         layer.repair_only.insert(named.clone());
-        layer.notes.insert(named, "needs-newer-engine");
+        layer.notes.insert(named.clone(), "needs-newer-engine");
         assert_ne!(layer, CatalogLayer::default());
+        let mut differing = CatalogLayer::default();
+        differing.differs.insert(named);
+        assert_ne!(differing, CatalogLayer::default());
+    }
+
+    // The catalogue is a source like the others for the words it gives: its
+    // label, the text the state records and the class it is compared as.
+    #[test]
+    fn test_the_catalog_source_has_its_label_and_origin() {
+        assert_eq!(DropletSource::Catalog.label(), "catalog");
+        assert_eq!(DropletSource::Catalog.class(), SourceClass::Catalog);
+        assert_eq!(SourceClass::Catalog.to_string(), "catalog");
+        let found = DiscoveredDroplet {
+            droplet: Droplet::from_yaml_str(&droplet_yaml("cam"), Path::new("cam.yaml")).unwrap(),
+            path: PathBuf::from("/store/objects/x"),
+            source: DropletSource::Catalog,
+            access: None,
+        };
+        assert_eq!(found.origin(), "catalog");
+        assert_eq!(found.list_label(), "catalog");
+        assert_eq!(
+            crate::engine::state::RecordOrigin::parse(&found.origin()),
+            crate::engine::state::RecordOrigin::Catalog
+        );
+        assert_eq!(found.source_sha256(), None);
+    }
+
+    // One predicate says which droplets `install` plans: the system source,
+    // a local folder it applies, and a catalogue copy with its access. A
+    // folder read without `local_apply`, a git cache and a catalogue copy
+    // with no access are listed only.
+    #[test]
+    fn test_applies_is_the_one_rule_for_what_install_plans() {
+        let tmp = scratch();
+        let root = source_root(&tmp, SYSTEM_DROPLETS_DIR);
+        put(&root, "sys/droplet.yaml", &droplet_yaml("sys"));
+        let dir = mkdirs(tmp.path(), "local");
+        put(&dir, "l/droplet.yaml", &droplet_yaml("l"));
+        let git = mkdirs(tmp.path(), "cache/official");
+        put(&git, "g/droplet.yaml", &droplet_yaml("g"));
+        let found = discover(&[
+            SourceSpec::system(tmp.path(), my_trust(&root)),
+            dir_spec(dir.clone()).applied(),
+            git_spec(repo("official"), git),
+        ]);
+        let applies: Vec<(String, bool)> = found
+            .droplets
+            .iter()
+            .map(|d| (d.droplet.name.to_string(), d.applies()))
+            .collect();
+        assert_eq!(
+            applies,
+            vec![
+                ("sys".to_string(), true),
+                ("l".to_string(), true),
+                ("g".to_string(), false)
+            ]
+        );
+        let preview = discover(&[dir_spec(dir)]);
+        assert!(!preview.droplets[0].applies());
+        let mut catalog = found.droplets[0].clone();
+        catalog.source = DropletSource::Catalog;
+        assert!(catalog.applies());
+        catalog.access = None;
+        assert!(!catalog.applies());
+    }
+
+    // The package puts its list of withdrawals beside the droplets, where
+    // the walk never takes it for one.
+    #[test]
+    fn test_the_shipped_withdrawals_sit_beside_the_droplets() {
+        assert_eq!(
+            Path::new(SYSTEM_WITHDRAWN_FILE),
+            Path::new(SYSTEM_DROPLETS_DIR).join(crate::catalog::build::WITHDRAWN_FILE_NAME)
+        );
+        let tmp = scratch();
+        let root = source_root(&tmp, SYSTEM_DROPLETS_DIR);
+        put(&root, "sys/droplet.yaml", &droplet_yaml("sys"));
+        put(&root, "withdrawn.yaml", "- name: old\n  reason: broken\n");
+        let found = discover(&[SourceSpec::system(tmp.path(), my_trust(&root))]);
+        assert_eq!(names(&found), vec!["sys"]);
+        assert!(found.issues.is_empty(), "{:?}", found.issues);
+    }
+
+    /// The withdrawals the package ships, read from the system source under
+    /// `tmp`, whose droplets folder is `root`.
+    fn shipped(tmp: &TempDir, root: &Path) -> (Vec<Retained>, Option<Issue>) {
+        read_shipped_withdrawals(&[SourceSpec::system(tmp.path(), my_trust(root))])
+    }
+
+    // The list is read as the official signer's: every entry reaches the
+    // droplets of the package too, whatever the origin of a droplet.
+    #[test]
+    fn test_shipped_withdrawals_are_the_official_signers() {
+        use crate::catalog::index::WithdrawalReason;
+        use crate::catalog::store::Origin;
+
+        let tmp = scratch();
+        let root = source_root(&tmp, SYSTEM_DROPLETS_DIR);
+        put(
+            &root,
+            "withdrawn.yaml",
+            "- name: old\n  reason: broken\n  note: It corrupts the file.\n\
+             - name: older\n  below: 3\n  reason: vulnerable\n",
+        );
+        let (kept, issue) = shipped(&tmp, &root);
+        assert_eq!(issue, None);
+        let seen: Vec<(String, Option<u32>, WithdrawalReason)> = kept
+            .iter()
+            .map(|r| (r.name.to_string(), r.below, r.reason))
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                ("old".to_string(), None, WithdrawalReason::Broken),
+                ("older".to_string(), Some(3), WithdrawalReason::Vulnerable)
+            ]
+        );
+        assert_eq!(kept[0].note.as_deref(), Some("It corrupts the file."));
+        assert!(kept.iter().all(|r| r.signer == Signer::Hyprnux));
+        assert!(kept.iter().all(|r| r.reaches(&Origin::Package)));
+    }
+
+    // Nothing to read is not a problem: no system source, no folder, no
+    // file, a file with only comments. No issue is made for any of them.
+    #[test]
+    fn test_no_shipped_withdrawals_is_an_empty_list_without_an_issue() {
+        let nothing = (Vec::new(), None);
+        assert_eq!(read_shipped_withdrawals(&[]), nothing);
+
+        let tmp = scratch();
+        let absent = SourceSpec::system(tmp.path(), Trust::root_only());
+        assert_eq!(read_shipped_withdrawals(&[absent]), nothing);
+
+        let root = source_root(&tmp, SYSTEM_DROPLETS_DIR);
+        assert_eq!(shipped(&tmp, &root), nothing);
+        put(&root, "withdrawn.yaml", "# none yet\n");
+        assert_eq!(shipped(&tmp, &root), nothing);
+
+        // A list beside a folder that is not the system source is not read.
+        let dir = mkdirs(tmp.path(), "local");
+        put(&dir, "withdrawn.yaml", "- name: old\n  reason: broken\n");
+        assert_eq!(read_shipped_withdrawals(&[dir_spec(dir)]), nothing);
+    }
+
+    // A list that cannot be used is one issue about its own file, and it
+    // withdraws nothing: the droplets next to it are read as always.
+    #[test]
+    fn test_a_refused_list_of_withdrawals_is_one_issue_and_withdraws_nothing() {
+        let tmp = scratch();
+        let root = source_root(&tmp, SYSTEM_DROPLETS_DIR);
+        put(&root, "sys/droplet.yaml", &droplet_yaml("sys"));
+        let list = root.join("withdrawn.yaml");
+        let refused = |why: &str| {
+            let (kept, issue) = shipped(&tmp, &root);
+            assert!(kept.is_empty());
+            let issue = issue.unwrap();
+            assert_eq!(issue.path, list);
+            assert_eq!(issue.severity(), Severity::Error);
+            let IssueKind::WithdrawalsRefused(text) = &issue.kind else {
+                panic!("{issue:?}");
+            };
+            assert!(
+                text.starts_with("the list of withdrawals is refused: ") && text.contains(why),
+                "{text}"
+            );
+            assert!(text.ends_with("the package withdraws nothing"), "{text}");
+            let found = discover(&[SourceSpec::system(tmp.path(), my_trust(&root))]);
+            assert_eq!(names(&found), vec!["sys"]);
+        };
+
+        put(&root, "withdrawn.yaml", "- name: old\n  reson: broken\n");
+        refused("reson");
+
+        put(&root, "withdrawn.yaml", "- name: old\n  reason: broken\n");
+        fs::set_permissions(&list, fs::Permissions::from_mode(0o666)).unwrap();
+        refused("writable by group or others");
+
+        fs::remove_file(&list).unwrap();
+        put(tmp.path(), "real.yaml", "- name: old\n  reason: broken\n");
+        symlink(tmp.path().join("real.yaml"), &list).unwrap();
+        refused("symbolic link");
+
+        fs::remove_file(&list).unwrap();
+        let big = "#".repeat(MAX_WITHDRAWN_FILE_BYTES as usize + 1);
+        put(&root, "withdrawn.yaml", &big);
+        refused("larger than");
+    }
+
+    // A droplet is parsed the same way whoever read its bytes, and the digest
+    // is that of the bytes.
+    #[test]
+    fn test_parse_droplet_gives_the_droplet_and_the_digest_of_its_bytes() {
+        let text = droplet_yaml("cam");
+        let path = Path::new("cam/droplet.yaml");
+        let (droplet, sha256) = parse_droplet(text.clone().into_bytes(), path).unwrap();
+        assert_eq!(droplet.name.as_str(), "cam");
+        assert_eq!(sha256, hex::encode(Sha256::digest(text.as_bytes())));
+        assert_eq!(
+            parse_droplet(vec![0xff, 0xfe], path).unwrap_err(),
+            IssueKind::Invalid("not UTF-8".to_string())
+        );
+        assert!(matches!(
+            parse_droplet(b"name: cam\n".to_vec(), path),
+            Err(IssueKind::Invalid(_))
+        ));
     }
 
     #[test]

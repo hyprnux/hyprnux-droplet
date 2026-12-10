@@ -44,19 +44,20 @@ All words in closed lists are written in snake_case.
 | `family` (device or droplet) | `camera`, `infrared`, `fingerprint`, `graphics`, `wifi`, `audio`, or `null` | As `null` (no subtitle) |
 | `bus` | `pci`, `usb`, `acpi` | Shown as is, in the report only |
 | `droplets[].source` | `system`, `local`, `catalog` | As `local` (English description) |
-| `blocked[]` | `kernel_too_old`, `no_boot_kernel`, `kernels_unreadable`, `module_index_unreadable`, `module_masked`, `module_missing`, `external_module`, `package_present`, `packages_unreadable`, `system_update_needed`; reserved for later, written by a later engine release: `withdrawn`, `requires_withdrawn`, `catalog_unresolvable`, `needs_newer_engine` | Generic "blocked for another reason" |
+| `blocked[]` | `kernel_too_old`, `no_boot_kernel`, `kernels_unreadable`, `module_index_unreadable`, `module_masked`, `module_missing`, `external_module`, `package_present`, `packages_unreadable`, `system_update_needed`, `withdrawn`, `requires_withdrawn`, `catalog_unresolvable`, `needs_newer_engine` | Generic "blocked for another reason" |
 | `withdrawn.reason` | `malicious`, `vulnerable`, `superseded`, `broken`, `other` | As `other` |
 | `last_run.reason` | `null`, `nothing`, `last_was_remove`, `last_was_resume`, `legacy_entry`, `other` | As `other` |
 | `compat[]` (optional key) | `module_not_built`, `kernel_series_not_covered`, `kernel_too_old`, `no_boot_kernel`, `kernels_unreadable`, `module_index_unreadable`, `module_masked`, `module_missing`, `external_module` | Not repairable, generic text |
-| `catalog.state` (optional block, reserved) | `verified`, `stale`, `invalid`, `absent`, `no_anchor` | As `absent` |
-| `catalog.last_check.result` (optional block, reserved) | `never_checked`, `admitted`, `unchanged`, `unreachable`, `http_error`, `too_large`, `bad_signature`, `off`, `fetch_failed`, `invalid`, `no_anchor`, `stale`, `clock`, `local_not_chosen`, `below_floor`, `bad_files`, `store_full`, `store_error` | Generic text, as for the other closed lists |
+| `catalog.state` (optional block) | `verified`, `stale`, `invalid`, `absent`, `no_anchor` | As `absent` |
+| `catalog.last_check.result` (optional block) | `never_checked`, `admitted`, `unchanged`, `unreachable`, `http_error`, `too_large`, `bad_signature`, `off`, `fetch_failed`, `invalid`, `no_anchor`, `stale`, `clock`, `local_not_chosen`, `below_floor`, `bad_files`, `store_full`, `store_error` | Generic text, as for the other closed lists |
 | Operation file `verb` | `install`, `remove`, `undo`, `sync` | Generic "operation in progress" label, no step text |
 | Operation file `step` | `queued`, `planning`, `applying`, `removing`, `fetching`, `finishing`, `null` | No text |
 | Operation file `result` | `ok`, `partial`, `busy`, `not_applicable`, `refused`, `failed`, `interrupted`, `null` | As `failed` |
 
-The `catalog.state` and `catalog.last_check.result` rows and the reserved
-values of `blocked[]` name what later versions of the engine may add without a
-new schema; the engine does not produce them yet. The words of
+The `catalog.state` and `catalog.last_check.result` rows and the catalogue
+values of `blocked[]` (`withdrawn`, `requires_withdrawn`,
+`catalog_unresolvable`, `needs_newer_engine`) are produced by the engine from
+the signed catalogue (section 4). The words of
 `catalog.last_check.result` are the `outcome` words of the catalogue status
 file (section 4) with their hyphens written as underscores, plus
 `never_checked` for a machine where no admission has run. The `sync` verb and
@@ -170,17 +171,22 @@ made-up machine is the golden file.
 | `devices` | array | The hardware Settings shows. |
 | `droplets` | array | The droplets that matter on this machine. |
 | `last_run` | object or `null` | The last install run, as the row that offers Undo. |
-| `catalog` | object | Optional, reserved: a later engine release writes it, and nothing does yet. Absent means "no catalog". See below. |
+| `catalog` | object | Optional: written when the machine has a catalogue store or a record of a look at one. Absent means "no catalog". See below. |
 
-There is no `catalog` key in this version of the engine's output. When a later
-version adds one, Settings reads its absence as "no catalog".
+A machine that never admitted a catalogue and never looked for one has no
+`catalog` key, and the rest of the output is exactly what it is without the
+feature. Settings reads the absence as "no catalog". The key is also absent
+when a read flag (`--sysroot`, `--droplets-dir`) moves the read, since the
+store belongs to the running machine, not to the tree the flag points at.
 
 ### `catalog`
 
-Optional and reserved: a later engine release writes this block, and the
-engine does not produce it yet. It is only in `inventory --json`, never in
-`status --json`. When present it has these keys, in this order; a key that has
-no value in the current state is `null`.
+Optional. It is only in `inventory --json`, never in `status --json`. When
+present it has these keys, in this order; a key that has no value in the
+current state is `null`. The signer and the series are those of the index the
+store holds, even when that index no longer verifies; `issued`, `expires` and
+`known` are the index's own and are there only while its signature checks
+(`verified` or `stale`).
 
 | Key | Type | Meaning |
 |-----|------|---------|
@@ -278,8 +284,9 @@ A droplet has a row when the state records it (then it is `partial` or
 selectors match this machine and its source is one `install` applies. The
 state is then `other_edition` when only the edition condition fails,
 `available` when `install` would apply it, and `blocked` when a system check
-refuses it, or when system updates are waiting and installing it would run
-`pacman -S`. A droplet for other hardware, or set aside by a more specific
+refuses it, when system updates are waiting and installing it would run
+`pacman -S`, or when the catalog's withdrawals or rules set it aside (see the
+codes below). A droplet for other hardware, or set aside by a more specific
 droplet, has no row.
 
 | Key | Type | Meaning |
@@ -287,11 +294,11 @@ droplet, has no row.
 | `name` | string | The identity of the droplet. |
 | `state` | string | See above. `partial` means an earlier run left something to finish or take back. |
 | `family` | string or `null` | The `family` the droplet file declares. |
-| `source` | string | `system` (shipped by the package), `local` (a local folder), `catalog` (not produced yet). Tells Settings which description to use. |
+| `source` | string | `system` (shipped by the package), `local` (a local folder), `catalog` (a droplet of the signed catalogue, offered or applied from it). Tells Settings which description to use. |
 | `shipped` | boolean | True while a source that `install` applies still ships the droplet. False when only the state knows it (the droplet was applied, then the package dropped it) or when only a source `install` never applies has it. A droplet only the state knows has a minimal row (empty `description`, `family` null, empty `targets`, all three editions); either way Settings offers Remove only. |
-| `withdrawn` | object or `null` | Always `null` until a catalog can withdraw droplets. When set: `reason` (closed list), `note` (English text or `null`), `replaced_by` (a droplet name or `null`). |
-| `catalog_unavailable` | boolean | Always `false` until a catalog can stop serving a droplet that is applied. |
-| `differs` | boolean | Optional, reserved: a later engine release writes it, and nothing does yet. Absent when false. True when the catalog and the package ship the same version of the droplet with different files. |
+| `withdrawn` | object or `null` | `null` unless a withdrawal, from the package or from the catalog, holds back the version of this row: the one applied, or else the one in force. A droplet that is withdrawn and applied stays applied and is never removed by itself; one that is withdrawn and not applied is `blocked` with the code `withdrawn`. When set: `reason` (closed list), `note` (English text or `null`), `replaced_by` (a droplet name or `null`). |
+| `catalog_unavailable` | boolean | True when the droplet was applied from the catalog and the catalog does not serve that copy now (the index is absent, invalid or without an anchor, or no longer offers that version). The plan gives it no step and leaves what is applied alone. `false` for every other droplet. |
+| `differs` | boolean | Optional: absent when false. True when the catalog and the package ship the same version of the droplet with different files; the package copy is the one kept. |
 | `description` | string | The English description of the droplet file. |
 | `blocked` | array of strings | Why a `blocked` droplet cannot be applied: closed codes only, each once, in the order the checks found them. Never the engine's free text, a module name or a path. |
 | `compat` | array of strings | Optional: absent when there is nothing to report, never an empty list. Why a `partial` or `applied` droplet may not work on this machine's kernels, from the closed list of section 2, each code once, in the order of that list. Computed at each read from the droplet file a source ships today and the bootable kernels, never from the running kernel; a droplet only the state knows has none. See below. |
@@ -317,6 +324,18 @@ requires a set-aside one stays `available`. It is never set under
 `--sysroot` or `--droplets-dir` (pacman is not asked then), and an answer
 pacman cannot give adds no code.
 `op install` of such a droplet ends `refused`, with nothing written.
+
+The four catalog codes are set the same way, for a droplet the state does not
+record, and each droplet is set aside alone: the others go on and
+`resolution_error` stays false. `withdrawn` means a withdrawal holds back the
+version in force (the row's `withdrawn` says why); `needs_newer_engine` comes
+after it when the version the catalog offers in its place asks for a newer
+engine than this one. `requires_withdrawn` means it requires a droplet that is
+withdrawn, directly or through another. `catalog_unresolvable` means a droplet
+of the catalog cannot join the droplets already kept (a requirement is not
+met, it conflicts with one, it would exclude one, or it would make a
+cycle); the copy of the package
+of the same name, when there is one, stays in its place.
 
 `compat` is placed right after `blocked`. A droplet that has it is one to
 repair, not one that works. The codes, from the engine's checks of the kernels

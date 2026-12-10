@@ -24,7 +24,7 @@ use serde::Serialize;
 
 use super::compat::{droplet_compat, runs_pacman_install, CompatCode};
 use super::devices::{clean_text, Bus, DeviceScan, PciIds, ScannedDevice};
-use super::discovery::{DiscoveredDroplet, Discovery, DropletSource};
+use super::discovery::{CatalogLayer, DiscoveredDroplet, Discovery, DropletSource};
 use super::droplet::Droplet;
 use super::edition::Edition;
 use super::family::Family;
@@ -33,9 +33,14 @@ use super::resolver::{self, ExclusionReason, ResolutionResult};
 use super::selector::Selector;
 use super::system::{BlockReason, SystemFacts, SystemUpdates};
 use super::types::DropletName;
-use crate::catalog::store::Outcome;
+use crate::catalog::config::CatalogConfig;
+use crate::catalog::index::WithdrawalReason;
+use crate::catalog::reader::CatalogRead;
+use crate::catalog::select::Skip;
+use crate::catalog::store::{CatalogStatus, Origin, Outcome};
 use crate::catalog::verify::State as IndexState;
 use crate::engine::disable::undo_plan;
+use crate::engine::plan::is_catalog_unavailable;
 use crate::engine::state::{AppliedDroplet, DropletStatus, RecordOrigin, State};
 use crate::error::DropletError;
 
@@ -44,8 +49,9 @@ use crate::error::DropletError;
 /// no fallback must raise it.
 pub const INVENTORY_SCHEMA: u32 = 1;
 
-/// The whole inventory. The `catalog` key is there only when a later release
-/// fills it in: Settings reads its absence as "no catalog".
+/// The whole inventory. The `catalog` key is there only when the machine has
+/// a catalogue store or a record of a look at one ([`catalog_block`]):
+/// Settings reads its absence as "no catalog".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Inventory {
     pub schema: u32,
@@ -59,7 +65,8 @@ pub struct Inventory {
     pub droplets: Vec<DropletRow>,
     pub last_run: Option<LastRun>,
     /// What the catalogue is and when it was last looked at. Absent from the
-    /// JSON when `None`, and nothing fills it yet.
+    /// JSON when `None`. [`assemble`] leaves it `None`: it reads nothing, so
+    /// the caller that read the store sets it (see [`catalog_block`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub catalog: Option<CatalogBlock>,
 }
@@ -153,13 +160,17 @@ pub struct DropletRow {
     /// when only the state knows it (or only a source `install` never
     /// applies): Settings then offers Remove only.
     pub shipped: bool,
-    /// Always `null` until a catalog can withdraw droplets.
+    /// The withdrawal that holds back the version of this row (the one
+    /// applied, or else the one in force), `null` when there is none. A
+    /// withdrawn droplet that is applied keeps working and is never removed
+    /// by itself.
     pub withdrawn: Option<Withdrawn>,
-    /// Always `false` until a catalog can stop serving an applied droplet.
+    /// True when the droplet was applied from the catalogue and the catalogue
+    /// does not serve that copy now: the plan gives it no step and leaves
+    /// what is applied alone.
     pub catalog_unavailable: bool,
     /// True when the catalogue and the package ship the same version of the
-    /// droplet with different files. Absent from the JSON when false, which
-    /// is always for now.
+    /// droplet with different files. Absent from the JSON when false.
     #[serde(skip_serializing_if = "is_false")]
     pub differs: bool,
     pub description: String,
@@ -187,7 +198,8 @@ pub enum SourceKind {
     System,
     /// A local folder.
     Local,
-    /// A verified catalog (only a record of the state shows it for now).
+    /// A verified catalog: a droplet read from it, or a record of the state
+    /// that was applied from it.
     Catalog,
 }
 
@@ -318,7 +330,51 @@ pub struct CatalogBlock {
     pub last_check: LastCheck,
 }
 
-/// Why a catalog withdrew a droplet (not produced yet).
+/// The `catalog` block of the inventory, from what the reader found now, the
+/// status of the last admission and the configuration. `None` when there is
+/// nothing to show: no catalogue was ever admitted and no look at one is
+/// recorded, so that a machine without a catalogue has the output it always
+/// had.
+///
+/// The signer and the series are the ones of the pointer, which names the
+/// index the store holds even when that index no longer verifies; the dates
+/// and the count are the index's own, so they are there only when its
+/// signature checked. The reason is shown only for an `invalid` state, in
+/// snake_case.
+pub fn catalog_block(
+    read: &CatalogRead,
+    last: Option<&CatalogStatus>,
+    config: &CatalogConfig,
+) -> Option<CatalogBlock> {
+    if read.state == IndexState::Absent && last.is_none() {
+        return None;
+    }
+    let held = read.pointer.as_ref();
+    let index = read.signed.as_ref().map(|signed| &signed.index);
+    let reason = match read.state {
+        IndexState::Invalid => read.reason.map(|word| word.replace('-', "_")),
+        _ => None,
+    };
+    Some(CatalogBlock {
+        state: CatalogState::of(read.state),
+        reason,
+        signer: held.map(|pointer| pointer.anchor.to_string()),
+        source: config.source.as_str().to_string(),
+        auto: config.auto,
+        serial: held.map(|pointer| pointer.serial),
+        issued: index.map(|index| index.issued.as_str().to_string()),
+        expires: index.map(|index| index.expires.as_str().to_string()),
+        known: index.map(|index| index.droplets.len()),
+        last_check: LastCheck {
+            at: last.map(|status| status.last_check.clone()),
+            result: last.map_or(CheckResult::NeverChecked, |status| {
+                CheckResult::of(status.outcome)
+            }),
+        },
+    })
+}
+
+/// Why a version of a droplet was withdrawn, by the package or by the catalog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Withdrawn {
     pub reason: WithdrawnReason,
@@ -335,6 +391,20 @@ pub enum WithdrawnReason {
     Superseded,
     Broken,
     Other,
+}
+
+impl WithdrawnReason {
+    /// The word of one reason of the index. Exhaustive on purpose, like
+    /// [`CatalogState::of`].
+    const fn of(reason: WithdrawalReason) -> Self {
+        match reason {
+            WithdrawalReason::Malicious => Self::Malicious,
+            WithdrawalReason::Vulnerable => Self::Vulnerable,
+            WithdrawalReason::Superseded => Self::Superseded,
+            WithdrawalReason::Broken => Self::Broken,
+            WithdrawalReason::Other => Self::Other,
+        }
+    }
 }
 
 /// Why a droplet that matches the machine cannot be applied: one closed code
@@ -355,14 +425,13 @@ pub enum BlockCode {
     SystemUpdateNeeded,
     /// A catalogue droplet whose requirements or conflicts cannot be met
     /// alongside the droplets already kept; set aside alone, never an error.
-    /// Not produced yet.
     CatalogUnresolvable,
-    /// It requires a droplet the catalogue withdrew. Not produced yet.
+    /// It requires a droplet that is withdrawn, directly or through another.
     RequiresWithdrawn,
-    /// The catalogue withdrew it, and it is not applied. Not produced yet.
+    /// The package or the catalogue withdrew it, and it is not applied.
     Withdrawn,
-    /// Every version the catalogue offers asks for a newer engine. Not
-    /// produced yet.
+    /// It is withdrawn and the version the catalogue offers in its place asks
+    /// for a newer engine than this one: it comes after `withdrawn`.
     NeedsNewerEngine,
 }
 
@@ -482,9 +551,8 @@ pub fn assemble(
     let mut resolution = resolver::resolve_discovered(discovery, hardware, Some(system), edition);
     let resolution_error = resolution.is_err();
     if let (Ok(result), SystemUpdates::Pending) = (&mut resolution, updates) {
-        let aside: Vec<DropletName> = discovery
-            .droplets
-            .iter()
+        let aside: Vec<DropletName> = result
+            .copies_in_force(discovery)
             .map(|found| &found.droplet)
             .filter(|d| {
                 result.to_apply.contains(&d.name)
@@ -582,19 +650,30 @@ fn droplet_entries<'a>(
     preview: bool,
     installed: Option<&BTreeSet<String>>,
 ) -> Vec<Entry<'a>> {
+    let layer = &discovery.catalog;
     let mut entries = Vec::new();
-    for found in &discovery.droplets {
+    for listed in &discovery.droplets {
+        // The copy the plan would act on: the copy of the package stands
+        // where the catalogue copy was not kept.
+        let found = match resolution {
+            Ok(result) => result
+                .copy_in_force(discovery, &listed.droplet.name)
+                .unwrap_or(listed),
+            Err(_) => listed,
+        };
         let record = state.get_droplet(&found.droplet.name);
         let (row_state, blocked) = match record {
             Some(record) => (recorded_state(record), Vec::new()),
-            None => match classify(found, preview, hardware, edition, resolution) {
+            None => match classify(found, preview, hardware, edition, resolution, layer) {
                 Some(verdict) => verdict,
                 None => continue,
             },
         };
+        let mut row = shipped_row(found, preview, record, row_state, blocked, installed);
+        catalog_marks(&mut row, Some(found), record, layer);
         entries.push(Entry {
             droplet: Some(&found.droplet),
-            row: shipped_row(found, preview, record, row_state, blocked, installed),
+            row,
         });
     }
     let shipped: BTreeSet<&str> = discovery
@@ -604,13 +683,64 @@ fn droplet_entries<'a>(
         .collect();
     for record in &state.applied_droplets {
         if !shipped.contains(record.name.as_str()) {
-            entries.push(Entry {
-                droplet: None,
-                row: state_only_row(record),
-            });
+            let mut row = state_only_row(record);
+            catalog_marks(&mut row, None, Some(record), layer);
+            entries.push(Entry { droplet: None, row });
         }
     }
     entries
+}
+
+/// What the catalogue adds to the row of a droplet: the withdrawal that holds
+/// back its version, whether a droplet laid down from the catalogue has no
+/// copy of it in force that the plan would act on, and whether the catalogue
+/// and the package ship the same version in different files. `found` is the
+/// copy in force, `None` for a droplet only the state knows.
+///
+/// A droplet applied from the catalogue shows `catalog` as its source
+/// whatever copy is in force, since that is where it came from. Without a
+/// catalogue the layer is empty and no record has that origin, so nothing is
+/// changed.
+fn catalog_marks(
+    row: &mut DropletRow,
+    found: Option<&DiscoveredDroplet>,
+    record: Option<&AppliedDroplet>,
+    layer: &CatalogLayer,
+) {
+    // The version a withdrawal is held against is the one applied, else the
+    // one in force.
+    let (name, version) = match (record, found) {
+        (Some(record), _) => (&record.name, record.version),
+        (None, Some(found)) => (&found.droplet.name, found.droplet.version.as_u32()),
+        (None, None) => return,
+    };
+    let recorded_from_catalog = record.is_some_and(|r| r.origin() == RecordOrigin::Catalog);
+    if recorded_from_catalog {
+        row.source = SourceKind::Catalog;
+    }
+    row.catalog_unavailable = match (record, found) {
+        (Some(record), Some(found)) => is_catalog_unavailable(record, found, layer),
+        (Some(_), None) => recorded_from_catalog,
+        (None, _) => false,
+    };
+    let from_catalog = match record {
+        Some(_) => recorded_from_catalog,
+        None => found.is_some_and(|f| f.source == DropletSource::Catalog),
+    };
+    let origin = match (&layer.signer, from_catalog) {
+        (Some(signer), true) => Origin::Catalog(signer.clone()),
+        _ => Origin::Package,
+    };
+    row.withdrawn = layer
+        .withdrawn
+        .iter()
+        .find(|held| held.applies_to(name, version, &origin))
+        .map(|held| Withdrawn {
+            reason: WithdrawnReason::of(held.reason),
+            note: held.note.clone(),
+            replaced_by: held.replaced_by.as_ref().map(ToString::to_string),
+        });
+    row.differs = layer.differs.contains(name);
 }
 
 /// The state of a droplet the state records.
@@ -622,12 +752,11 @@ fn recorded_state(record: &AppliedDroplet) -> DropletState {
 }
 
 /// Whether `install` plans the droplets of this source: the system folder, a
-/// local folder it applies, or a folder read alone as a preview. A droplet of
-/// any other source is listed and never applied.
+/// local folder it applies, the verified catalogue (all three by
+/// [`DiscoveredDroplet::applies`]), or a folder read alone as a preview. A
+/// droplet of any other source is listed and never applied.
 fn is_resolvable(found: &DiscoveredDroplet, preview: bool) -> bool {
-    found.source == DropletSource::System
-        || found.is_local_applied()
-        || (preview && found.source == DropletSource::Dir)
+    found.applies() || (preview && found.source == DropletSource::Dir)
 }
 
 /// The state of a droplet the state does not record: `None` when it has no
@@ -642,6 +771,7 @@ fn classify(
     hardware: &Hardware,
     edition: Edition,
     resolution: &Result<ResolutionResult, DropletError>,
+    layer: &CatalogLayer,
 ) -> Option<(DropletState, Vec<BlockCode>)> {
     let droplet = &found.droplet;
     // A droplet from a source `install` never applies has no row.
@@ -661,14 +791,39 @@ fn classify(
     if let Some(blocked) = result.blocked.iter().find(|b| &b.name == name) {
         return Some((DropletState::Blocked, block_codes(&blocked.reasons)));
     }
-    let too_old = result
+    let codes = result
         .excluded
         .iter()
-        .any(|e| &e.name == name && matches!(e.reason, ExclusionReason::KernelTooOld { .. }));
-    if too_old {
-        return Some((DropletState::Blocked, vec![BlockCode::KernelTooOld]));
+        .filter(|e| &e.name == name)
+        .find_map(|e| excluded_codes(&e.reason, name, layer));
+    codes.map(|codes| (DropletState::Blocked, codes))
+}
+
+/// The codes of a droplet the resolver set aside for a reason that blocks it:
+/// a kernel that is too old, or a withdrawal. `None` for any other reason,
+/// which gives the droplet no row.
+///
+/// A withdrawn droplet whose replacement in the catalogue asks for a newer
+/// engine says so too, since updating the engine is what would give the
+/// machine a version it may use.
+fn excluded_codes(
+    reason: &ExclusionReason,
+    name: &DropletName,
+    layer: &CatalogLayer,
+) -> Option<Vec<BlockCode>> {
+    match reason {
+        ExclusionReason::KernelTooOld { .. } => Some(vec![BlockCode::KernelTooOld]),
+        ExclusionReason::Withdrawn => {
+            let mut codes = vec![BlockCode::Withdrawn];
+            if layer.notes.get(name) == Some(&Skip::NeedsNewerEngine.as_str()) {
+                codes.push(BlockCode::NeedsNewerEngine);
+            }
+            Some(codes)
+        }
+        ExclusionReason::RequiresWithdrawn => Some(vec![BlockCode::RequiresWithdrawn]),
+        ExclusionReason::CatalogUnresolvable => Some(vec![BlockCode::CatalogUnresolvable]),
+        _ => None,
     }
-    None
 }
 
 /// The codes of `reasons`, each once, in the order they first appear.
@@ -756,6 +911,7 @@ fn source_kind(source: &DropletSource) -> SourceKind {
     match source {
         DropletSource::System => SourceKind::System,
         DropletSource::Git { .. } | DropletSource::Dir => SourceKind::Local,
+        DropletSource::Catalog => SourceKind::Catalog,
     }
 }
 
@@ -1124,10 +1280,17 @@ fn stamp(at: DateTime<Utc>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::admit::test_support::{admitted, anchors, Bench, FakeGpgv};
+    use crate::catalog::anchors::Signer;
+    use crate::catalog::build::test_support::T0;
+    use crate::catalog::index::Withdrawal;
+    use crate::catalog::reader::read_catalog;
+    use crate::catalog::store::Retained;
     use crate::core::hardware::{AcpiDevice, CpuInfo, PciDevice};
     use crate::core::system::{BootKernel, ModuleIndex};
     use crate::core::types::{AcpiHid, KernelVersion, PciClass, PciDeviceId, PciVendorId};
     use crate::engine::state::{AppliedFile, AppliedPatch, StateSnapshot};
+    use hyprnux_settings_attest::ids::{UnixTime, DAY_SECONDS};
     use std::path::{Path, PathBuf};
 
     const ADDED_AT: &str = "2026-12-07T09:30:00Z";
@@ -2759,5 +2922,261 @@ mod tests {
             assert_eq!(row.state, DropletState::Available, "{}", row.name);
             assert!(row.blocked.is_empty(), "{}", row.name);
         }
+    }
+
+    fn name_of(text: &str) -> DropletName {
+        DropletName::new(text.to_string()).unwrap()
+    }
+
+    // The package withdraws `name`: every version, or the ones under `below`.
+    fn withdrawal(name: &str, below: Option<u32>) -> Retained {
+        Retained::from_index(
+            &Signer::Hyprnux,
+            &Withdrawal {
+                name: name_of(name),
+                below,
+                reason: WithdrawalReason::Vulnerable,
+                note: Some("a fix needs a new package".to_string()),
+                replaced_by: Some(name_of("newer")),
+            },
+        )
+    }
+
+    fn withdrawing(droplets: Vec<Droplet>, held: Vec<Retained>) -> Discovery {
+        let mut found = discovery(droplets);
+        found.catalog.withdrawn = held;
+        found
+    }
+
+    fn from_catalog(name: &str, status: DropletStatus) -> AppliedDroplet {
+        let mut found = record(name, status);
+        found.repo = "catalog".to_string();
+        found
+    }
+
+    // A droplet that matches the machine and is withdrawn, and is not
+    // applied, is blocked with `withdrawn` and says why. What requires it is
+    // blocked with `requires_withdrawn`, and a droplet that has nothing to do
+    // with it stays available: no refusal, no resolution error.
+    #[test]
+    fn test_a_withdrawn_droplet_and_what_requires_it_are_blocked_alone() {
+        let found = withdrawing(
+            vec![
+                pci_droplet("base", "7d19", ""),
+                pci_droplet("user", "7d20", "requires: [base]\n"),
+                pci_droplet("free", "7d21", ""),
+            ],
+            vec![withdrawal("base", None)],
+        );
+        let hardware = pci_hardware(&["7d19", "7d20", "7d21"]);
+        let inventory = run(&hardware, &no_scan(), &found, &facts(&[]), &State::new());
+        assert!(!inventory.resolution_error);
+
+        let base = droplet_row(&inventory, "base");
+        assert_eq!(base.state, DropletState::Blocked);
+        assert_eq!(base.blocked, [BlockCode::Withdrawn]);
+        let why = base.withdrawn.as_ref().unwrap();
+        assert_eq!(why.reason, WithdrawnReason::Vulnerable);
+        assert_eq!(why.note.as_deref(), Some("a fix needs a new package"));
+        assert_eq!(why.replaced_by.as_deref(), Some("newer"));
+        let user = droplet_row(&inventory, "user");
+        assert_eq!(user.state, DropletState::Blocked);
+        assert_eq!(user.blocked, [BlockCode::RequiresWithdrawn]);
+        assert_eq!(user.withdrawn, None);
+        let free = droplet_row(&inventory, "free");
+        assert_eq!(free.state, DropletState::Available);
+        assert_eq!(free.withdrawn, None);
+    }
+
+    // A withdrawn droplet that is applied stays applied: its row carries the
+    // withdrawal and nothing else changes, and what is applied of it keeps
+    // its state. A withdrawal under a version does not reach a higher one.
+    #[test]
+    fn test_an_applied_withdrawn_droplet_keeps_its_state_and_shows_the_withdrawal() {
+        let found = withdrawing(
+            vec![
+                pci_droplet("base", "7d19", ""),
+                pci_droplet("other", "7d20", ""),
+            ],
+            vec![withdrawal("base", None), withdrawal("other", Some(1))],
+        );
+        let hardware = pci_hardware(&["7d19", "7d20"]);
+        let state = state_with(vec![record("base", DropletStatus::Applied)]);
+        let inventory = run(&hardware, &no_scan(), &found, &facts(&[]), &state);
+
+        let base = droplet_row(&inventory, "base");
+        assert_eq!(base.state, DropletState::Applied);
+        assert!(base.blocked.is_empty());
+        let why = base.withdrawn.as_ref().unwrap();
+        assert_eq!(why.reason, WithdrawnReason::Vulnerable);
+        // Version 1 is not under 1: the withdrawal of `other` misses it.
+        let other = droplet_row(&inventory, "other");
+        assert_eq!(other.state, DropletState::Available);
+        assert_eq!(other.withdrawn, None);
+    }
+
+    // A droplet applied from the catalogue whose copy in force is the
+    // package's, or that no source ships any more, says the catalogue does
+    // not serve it. Both are shown as catalogue droplets. A record of the
+    // package is never marked.
+    #[test]
+    fn test_a_record_from_the_catalog_without_its_copy_is_unavailable() {
+        let found = discovery(vec![
+            pci_droplet("shipped", "7d19", ""),
+            pci_droplet("plain", "7d20", ""),
+        ]);
+        let state = state_with(vec![
+            from_catalog("shipped", DropletStatus::Applied),
+            from_catalog("gone", DropletStatus::Partial),
+            record("plain", DropletStatus::Applied),
+        ]);
+        let hardware = pci_hardware(&["7d19", "7d20"]);
+        let inventory = run(&hardware, &no_scan(), &found, &facts(&[]), &state);
+
+        let shipped = droplet_row(&inventory, "shipped");
+        assert!(shipped.catalog_unavailable);
+        assert_eq!(shipped.source, SourceKind::Catalog);
+        assert_eq!(shipped.state, DropletState::Applied);
+        let gone = droplet_row(&inventory, "gone");
+        assert!(gone.catalog_unavailable);
+        assert_eq!(gone.source, SourceKind::Catalog);
+        let plain = droplet_row(&inventory, "plain");
+        assert!(!plain.catalog_unavailable);
+        assert_eq!(plain.source, SourceKind::System);
+    }
+
+    // The names whose catalogue and package copies differ show it, and the
+    // key is in the JSON only for them.
+    #[test]
+    fn test_a_droplet_whose_copies_differ_says_so() {
+        let mut found = discovery(vec![
+            pci_droplet("cam", "7d19", ""),
+            pci_droplet("mic", "7d20", ""),
+        ]);
+        found.catalog.differs.insert(name_of("cam"));
+        let hardware = pci_hardware(&["7d19", "7d20"]);
+        let inventory = run(&hardware, &no_scan(), &found, &facts(&[]), &State::new());
+        assert!(droplet_row(&inventory, "cam").differs);
+        assert!(!droplet_row(&inventory, "mic").differs);
+        let json = serde_json::to_value(&inventory).unwrap();
+        let keyed: Vec<bool> = json["droplets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row.get("differs").is_some())
+            .collect();
+        assert_eq!(keyed.iter().filter(|set| **set).count(), 1);
+    }
+
+    // With a layer that has nothing in it, the rows are the ones there were
+    // before the catalogue: nothing withdrawn, nothing unavailable.
+    #[test]
+    fn test_an_empty_catalog_layer_marks_no_row() {
+        let found = discovery(vec![pci_droplet("cam", "7d19", "")]);
+        let state = state_with(vec![record("old", DropletStatus::Applied)]);
+        let inventory = run(
+            &pci_hardware(&["7d19"]),
+            &no_scan(),
+            &found,
+            &facts(&[]),
+            &state,
+        );
+        for row in &inventory.droplets {
+            assert_eq!(row.withdrawn, None, "{}", row.name);
+            assert!(!row.catalog_unavailable, "{}", row.name);
+            assert!(!row.differs, "{}", row.name);
+        }
+        assert!(inventory.catalog.is_none());
+    }
+
+    fn bare_read(state: IndexState) -> CatalogRead {
+        CatalogRead {
+            state,
+            reason: None,
+            detail: None,
+            signed: None,
+            pointer: None,
+            withdrawn: Vec::new(),
+        }
+    }
+
+    fn unreachable_at(stamp: &str) -> CatalogStatus {
+        CatalogStatus {
+            schema: 1,
+            last_check: stamp.to_string(),
+            outcome: Outcome::Unreachable,
+            reason: None,
+            anchor: None,
+            serial: None,
+        }
+    }
+
+    // A machine that never admitted a catalogue and never looked for one
+    // has no block. One that looked, and found nothing, has one that says
+    // when and how it came out, with the configuration.
+    #[test]
+    fn test_the_catalog_block_is_there_only_when_there_is_something_to_say() {
+        let config = CatalogConfig::default();
+        let absent = bare_read(IndexState::Absent);
+        assert_eq!(catalog_block(&absent, None, &config), None);
+
+        let status = unreachable_at("2026-12-07T11:00:00Z");
+        let block = catalog_block(&absent, Some(&status), &config).unwrap();
+        assert_eq!(block.state, CatalogState::Absent);
+        assert_eq!(block.signer, None);
+        assert_eq!(block.serial, None);
+        assert_eq!(block.known, None);
+        assert_eq!(block.source, config.source.as_str());
+        assert!(block.auto);
+        assert_eq!(block.last_check.at.as_deref(), Some("2026-12-07T11:00:00Z"));
+        assert_eq!(block.last_check.result, CheckResult::Unreachable);
+    }
+
+    // A verified index fills the block: the signer and the series of the
+    // pointer, the dates and the count of the index, and `never_checked`
+    // while no admission has written a status. An index that does not verify
+    // keeps the signer and the series, gives the reason in snake_case, and
+    // no date.
+    #[test]
+    fn test_the_catalog_block_of_a_held_index() {
+        let bench = Bench::new("inventory-catalog-");
+        admitted(&bench, 3, 0, &[]);
+        let config = CatalogConfig::default();
+        let read = |runner: &FakeGpgv| {
+            read_catalog(&bench.store, runner, &anchors(0), UnixTime(T0 + 120))
+        };
+
+        let held = read(&FakeGpgv::official());
+        let verified = catalog_block(&held, None, &config).unwrap();
+        assert_eq!(verified.state, CatalogState::Verified);
+        assert_eq!(verified.reason, None);
+        assert_eq!(verified.signer.as_deref(), Some("hyprnux"));
+        assert_eq!(verified.serial, Some(u64::try_from(T0).unwrap()));
+        assert_eq!(verified.known, Some(1));
+        assert!(verified.issued.as_deref().unwrap().ends_with('Z'));
+        assert!(verified.expires.as_deref().unwrap().ends_with('Z'));
+        assert_eq!(verified.last_check.at, None);
+        assert_eq!(verified.last_check.result, CheckResult::NeverChecked);
+
+        let turned_down = read(&FakeGpgv::refusing());
+        let refused = catalog_block(&turned_down, None, &config).unwrap();
+        assert_eq!(refused.state, CatalogState::Invalid);
+        assert_eq!(refused.reason.as_deref(), Some("signature"));
+        assert_eq!(refused.signer.as_deref(), Some("hyprnux"));
+        assert_eq!(refused.serial, verified.serial);
+        assert_eq!(refused.issued, None);
+        assert_eq!(refused.expires, None);
+        assert_eq!(refused.known, None);
+
+        let late = read_catalog(
+            &bench.store,
+            &FakeGpgv::official(),
+            &anchors(0),
+            UnixTime(T0 + 50 * DAY_SECONDS),
+        );
+        let stale = catalog_block(&late, None, &config).unwrap();
+        assert_eq!(stale.state, CatalogState::Stale);
+        assert_eq!(stale.reason, None);
+        assert_eq!(stale.known, Some(1));
     }
 }

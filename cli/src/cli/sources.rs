@@ -7,12 +7,14 @@
 use std::path::{Component, Path, PathBuf};
 
 use colored::Colorize;
+use hyprnux_droplet_core::catalog::overlay::lay_over_system;
+use hyprnux_droplet_core::catalog::reader::CatalogRead;
 use hyprnux_droplet_core::core::discovery::{self, Discovery, Severity, SourceSpec, Trust};
 use hyprnux_droplet_core::core::edition::Edition;
 use hyprnux_droplet_core::core::hardware::Hardware;
 use hyprnux_droplet_core::core::system::{SystemFacts, SystemUpdates};
 use hyprnux_droplet_core::engine::packages::Pacman;
-use hyprnux_droplet_core::engine::state::State;
+use hyprnux_droplet_core::engine::state::{AppliedDroplet, State};
 use hyprnux_droplet_core::repo::config::{RepoConfig, CONFIG_FILE};
 
 #[derive(Debug, Clone, Default, clap::Args)]
@@ -150,6 +152,31 @@ impl ReadOptions {
     pub fn discover(&self, all_repos: bool) -> anyhow::Result<(Discovery, Vec<String>)> {
         let (specs, notes) = self.sources(all_repos)?;
         Ok((discovery::discover(&specs), notes))
+    }
+
+    /// [`ReadOptions::discover`] for the droplets a real install would plan
+    /// from, with the catalogue of the machine laid over what the sources
+    /// found, and what the store said when it was read.
+    ///
+    /// With a read flag, or without an edition (a command that could not read
+    /// one), nothing is laid over and nothing is read from the store: the
+    /// store belongs to this machine, not to the tree a flag points at, and
+    /// the catalogue only offers the droplets of an edition. Anything wrong
+    /// with the catalogue itself leaves the droplets of the package, as
+    /// [`lay_over_system`] says.
+    pub fn discover_with_catalog(
+        &self,
+        edition: Option<Edition>,
+        applied: &[AppliedDroplet],
+    ) -> anyhow::Result<(Discovery, Option<CatalogRead>)> {
+        let (found, _) = self.discover(false)?;
+        match edition {
+            Some(edition) if !self.is_set() => {
+                let laid = lay_over_system(found, edition, applied);
+                Ok((laid.discovery, Some(laid.read)))
+            }
+            _ => Ok((found, None)),
+        }
     }
 }
 

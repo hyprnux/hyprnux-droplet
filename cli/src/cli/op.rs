@@ -44,9 +44,11 @@
 use std::path::Path;
 
 use colored::Colorize;
+use hyprnux_droplet_core::catalog::overlay::lay_over_system;
 use hyprnux_droplet_core::catalog::store::{Outcome, Store};
 use hyprnux_droplet_core::catalog::units::{self, Refreshed, Systemctl};
 use hyprnux_droplet_core::core::discovery::{discover, install_sources_for, Discovery};
+use hyprnux_droplet_core::core::edition::Edition;
 use hyprnux_droplet_core::core::types::DropletName;
 use hyprnux_droplet_core::engine::atomic_write::Writer;
 use hyprnux_droplet_core::engine::disable::undo_plan;
@@ -400,7 +402,15 @@ fn remove(
     if let Some(warning) = warning {
         eprintln!("{} {}", "!".yellow(), warning);
     }
-    let discovery = discover(&install_sources_for(local.as_ref()));
+    let found = discover(&install_sources_for(local.as_ref()));
+    // What a droplet applied from the catalogue requires is written in its
+    // catalogue copy only, so that copy has to be read to keep a droplet that
+    // it needs from being taken out. Without an edition the droplets of the
+    // package are all there is, as when the catalogue cannot be used.
+    let discovery = match Edition::for_real_install() {
+        Ok(edition) => lay_over_system(found, edition, &state.applied_droplets).discovery,
+        Err(_) => found,
+    };
     print_issues(&discovery);
     let needed_by = required_by(&discovery, state, name);
     if !needed_by.is_empty() {

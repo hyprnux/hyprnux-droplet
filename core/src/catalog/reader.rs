@@ -131,8 +131,8 @@ fn attempt(
             );
         }
     };
-    let series = match store.open_series(&root, pointer.serial) {
-        Ok(Some(series)) => series,
+    let (series, folder) = match store.open_series(&root, &pointer.anchor, pointer.serial) {
+        Ok(Some(found)) => found,
         Ok(None) => {
             let read = CatalogRead::refused(REASON_SERIES, "the series is not in the store");
             return (read.with_pointer(&pointer), true);
@@ -143,7 +143,7 @@ fn attempt(
         }
     };
     let _shared = SeriesLock::shared(&series);
-    let (index, signature) = match store.read_series(&series, pointer.serial) {
+    let (index, signature) = match store.read_series(&series, &folder) {
         Ok(pair) => pair,
         Err(error) => {
             let read = CatalogRead::refused(REASON_SERIES, error.to_string());
@@ -211,7 +211,7 @@ mod tests {
     }
 
     fn serial_dir(bench: &Bench, serial: u64) -> std::path::PathBuf {
-        bench.store_path(&format!("series/{serial}"))
+        bench.store_path(&format!("series/official-{serial}"))
     }
 
     #[test]
@@ -436,6 +436,11 @@ mod tests {
         pointer.anchor = Signer::parse("local:dev").unwrap();
         pointer.floors.insert("local:dev".to_string(), first.serial);
         fs::write(bench.store_path(POINTER_FILE), pointer.to_bytes().unwrap()).unwrap();
+        fs::rename(
+            serial_dir(&bench, first.serial),
+            bench.store_path(&format!("series/local-dev-{}", first.serial)),
+        )
+        .unwrap();
         let found = read(&bench, &FakeGpgv::official(), &anchors, T0 + 100);
         assert_eq!(found.state, State::Invalid);
         assert_eq!(found.reason, Some(REASON_MISMATCH));
@@ -447,9 +452,9 @@ mod tests {
         let first = admitted(&bench, 1, 10, &[]);
         let anchors = anchors(0);
         let root = bench.store.open().unwrap().unwrap();
-        let series = bench
+        let (series, _) = bench
             .store
-            .open_series(&root, first.serial)
+            .open_series(&root, &Signer::Hyprnux, first.serial)
             .unwrap()
             .unwrap();
         // The cleanup holds the series exclusively.

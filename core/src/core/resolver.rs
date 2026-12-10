@@ -1,11 +1,12 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use super::discovery::{Discovery, DropletSource};
+use super::discovery::{DiscoveredDroplet, Discovery, DropletSource};
 use super::droplet::Droplet;
 use super::edition::Edition;
 use super::hardware::Hardware;
 use super::system::{self, BlockReason, SystemFacts, SystemVerdict};
 use super::types::{DropletName, KernelVersion};
+use crate::catalog::store::{Origin, Retained};
 use crate::error::DropletError;
 
 #[derive(Debug, Clone)]
@@ -16,6 +17,43 @@ pub struct ResolutionResult {
     pub blocked: Vec<BlockedDroplet>,
     #[allow(dead_code)]
     pub warnings: Vec<String>,
+    /// The droplets whose catalogue copy was not kept and whose copy of the
+    /// package is the one in force instead. Empty without a catalogue.
+    pub fell_back: Vec<DropletName>,
+}
+
+impl ResolutionResult {
+    /// The copy of the droplet `name` this resolution is about: the one
+    /// `discovery` lists, or, when the catalogue copy was not kept, the copy
+    /// of the package it took the place of. The plan and the install take
+    /// the droplet to apply from here, so that both act on the copy that was
+    /// resolved.
+    pub fn copy_in_force<'a>(
+        &self,
+        discovery: &'a Discovery,
+        name: &DropletName,
+    ) -> Option<&'a DiscoveredDroplet> {
+        let listed = discovery.droplets.iter().find(|d| &d.droplet.name == name)?;
+        if !self.fell_back.contains(name) {
+            return Some(listed);
+        }
+        let package = discovery
+            .package_copies
+            .iter()
+            .find(|d| &d.droplet.name == name);
+        Some(package.unwrap_or(listed))
+    }
+
+    /// The copy in force of every droplet `discovery` lists, in its order.
+    pub fn copies_in_force<'a>(
+        &'a self,
+        discovery: &'a Discovery,
+    ) -> impl Iterator<Item = &'a DiscoveredDroplet> + 'a {
+        discovery.droplets.iter().map(move |listed| {
+            let name = &listed.droplet.name;
+            self.copy_in_force(discovery, name).unwrap_or(listed)
+        })
+    }
 }
 
 /// A droplet that matches but cannot be applied, with every reason.
@@ -56,6 +94,18 @@ pub enum ExclusionReason {
     NonSystemSource {
         source: String,
     },
+    /// A droplet of the catalogue that cannot join the droplets already
+    /// kept: a requirement is not met by them, it conflicts with one, it
+    /// would exclude one, or it would make a cycle. Only that droplet is set
+    /// aside, never the resolution; the copy of the package of the same
+    /// name, if any, stays in its place.
+    CatalogUnresolvable,
+    /// It requires a droplet that is withdrawn, directly or through another.
+    /// What is applied of it keeps working; it is only never planned.
+    RequiresWithdrawn,
+    /// The package or the catalogue withdrew this version of it: it stays
+    /// known but is never planned, and what is applied of it is left alone.
+    Withdrawn,
 }
 
 /// Resolution of what discovery found, with the system-source filter first:
@@ -66,7 +116,27 @@ pub enum ExclusionReason {
 /// the only source is a preview: its droplets are resolved, and the real
 /// install never reads it ([`super::discovery::install_sources`]). A
 /// `local_dirs` folder read with `local_apply` (its folder kept
-/// open) is resolved like the system source.
+/// open) is resolved like the system source, and so is a droplet of the
+/// verified catalogue: [`super::discovery::DiscoveredDroplet::applies`]
+/// says which are.
+///
+/// The resolution is layered. The droplets of the package and of the local
+/// folders are resolved as a whole first, and that resolution alone can
+/// fail, as it always did. The droplets of the catalogue are then tried one
+/// by one, each after what it requires: one is kept only when the droplets
+/// kept already meet its requirements, it conflicts with none of them and
+/// would exclude none, and the order stays free of cycles. Any other
+/// catalogue droplet is dropped alone with
+/// [`ExclusionReason::CatalogUnresolvable`], and the copy of the package of
+/// the same name, if any, stays in its place (see
+/// [`ResolutionResult::fell_back`]). Nothing the catalogue holds can make
+/// the resolution fail.
+///
+/// A withdrawn droplet stays known but is never planned
+/// ([`ExclusionReason::Withdrawn`]); what requires it, directly or through
+/// another, is left out with [`ExclusionReason::RequiresWithdrawn`], never
+/// with an error. What is applied of either keeps working: nothing here
+/// removes it.
 pub fn resolve_discovered(
     discovery: &Discovery,
     hardware: &Hardware,
@@ -78,11 +148,22 @@ pub fn resolve_discovered(
         .iter()
         .all(|d| d.source == DropletSource::Dir);
     let mut planned = Vec::new();
+    let mut layered: Vec<&Droplet> = Vec::new();
     let mut left_out = Vec::new();
     for found in &discovery.droplets {
-        let resolved = found.source == DropletSource::System
-            || found.is_local_applied()
-            || (preview && found.source == DropletSource::Dir);
+        if found.source == DropletSource::Catalog && found.applies() {
+            // Tried after the rest. The copy of the package it took the
+            // place of stays in the first resolution, to fall back on.
+            layered.push(&found.droplet);
+            let name = &found.droplet.name;
+            let package = discovery
+                .package_copies
+                .iter()
+                .find(|c| &c.droplet.name == name && c.applies());
+            planned.extend(package.map(|c| c.droplet.clone()));
+            continue;
+        }
+        let resolved = found.applies() || (preview && found.source == DropletSource::Dir);
         if resolved {
             planned.push(found.droplet.clone());
         } else if matches(&found.droplet, hardware, edition) {
@@ -98,6 +179,35 @@ pub fn resolve_discovered(
     }
     let mut result = resolve_with(&planned, hardware, system, edition)?;
     result.excluded.extend(left_out);
+
+    let withdrawals = Withdrawals {
+        held: &discovery.catalog.withdrawn,
+        exempt: discovery
+            .droplets
+            .iter()
+            .filter(|d| d.is_local_applied())
+            .map(|d| &d.droplet.name)
+            .collect(),
+    };
+    let kept = layer_catalog(
+        &mut result,
+        &planned,
+        &layered,
+        &withdrawals,
+        hardware,
+        system,
+        edition,
+    );
+    for candidate in &layered {
+        let name = &candidate.name;
+        let has_package = discovery
+            .package_copies
+            .iter()
+            .any(|c| &c.droplet.name == name);
+        if has_package && !kept.contains(name) {
+            result.fell_back.push(name.clone());
+        }
+    }
     Ok(result)
 }
 
@@ -130,33 +240,19 @@ pub fn resolve_with(
 
     let mut matching: Vec<&Droplet> = Vec::new();
     for droplet in droplets.iter().filter(|d| matches(d, hardware, edition)) {
-        if !droplet.needs_system_check() {
-            matching.push(droplet);
-            continue;
+        match screen(droplet, system) {
+            Screened::Fit => matching.push(droplet),
+            Screened::Blocked(reasons) => blocked.push(BlockedDroplet {
+                name: droplet.name.clone(),
+                reasons,
+            }),
+            Screened::Excluded(reason) => excluded.push(ExcludedDroplet {
+                name: droplet.name.clone(),
+                reason,
+                score: 0,
+                excluded_by: None,
+            }),
         }
-        let reason = match system.map(|facts| system::check(droplet, facts)) {
-            Some(SystemVerdict::Ok) => {
-                matching.push(droplet);
-                continue;
-            }
-            Some(SystemVerdict::Blocked(reasons)) => {
-                blocked.push(BlockedDroplet {
-                    name: droplet.name.clone(),
-                    reasons,
-                });
-                continue;
-            }
-            Some(SystemVerdict::KernelTooOld { newest, min }) => {
-                ExclusionReason::KernelTooOld { newest, min }
-            }
-            None => ExclusionReason::SystemNotChecked,
-        };
-        excluded.push(ExcludedDroplet {
-            name: droplet.name.clone(),
-            reason,
-            score: 0,
-            excluded_by: None,
-        });
     }
 
     let scored: Vec<_> = matching
@@ -219,7 +315,266 @@ pub fn resolve_with(
         excluded,
         blocked,
         warnings,
+        fell_back: Vec::new(),
     })
+}
+
+/// What the system checks of a droplet that matches come to.
+enum Screened {
+    /// It needs no check, or every check passed.
+    Fit,
+    /// A check refuses it, for these reasons.
+    Blocked(Vec<BlockReason>),
+    /// It is left out of the resolution, for this reason.
+    Excluded(ExclusionReason),
+}
+
+/// Runs the system checks of `droplet` on `system`: a droplet that asks for
+/// checks and is given no facts is never applied unchecked.
+fn screen(droplet: &Droplet, system: Option<&SystemFacts>) -> Screened {
+    if !droplet.needs_system_check() {
+        return Screened::Fit;
+    }
+    match system.map(|facts| system::check(droplet, facts)) {
+        Some(SystemVerdict::Ok) => Screened::Fit,
+        Some(SystemVerdict::Blocked(reasons)) => Screened::Blocked(reasons),
+        Some(SystemVerdict::KernelTooOld { newest, min }) => {
+            Screened::Excluded(ExclusionReason::KernelTooOld { newest, min })
+        }
+        None => Screened::Excluded(ExclusionReason::SystemNotChecked),
+    }
+}
+
+/// The withdrawals in force, ready to be asked about a droplet.
+struct Withdrawals<'a> {
+    held: &'a [Retained],
+    /// The droplets of a local folder that `install` applies: the developer
+    /// chose them, so no withdrawal reaches them.
+    exempt: HashSet<&'a DropletName>,
+}
+
+impl Withdrawals<'_> {
+    /// Whether a withdrawal holds back this very version of `droplet`.
+    fn hits(&self, droplet: &Droplet) -> bool {
+        let version = droplet.version.as_u32();
+        !self.exempt.contains(&droplet.name)
+            && self
+                .held
+                .iter()
+                .any(|w| w.applies_to(&droplet.name, version, &Origin::Package))
+    }
+}
+
+/// Adds the droplets of the catalogue to the resolution `result` of the
+/// droplets of the package and of the local folders, then takes out what a
+/// withdrawal rules out. Returns the names of the catalogue droplets kept.
+///
+/// `base` holds the droplets that resolution was made of and `layered` the
+/// catalogue droplets, which replace the copy of `base` of the same name when
+/// they are kept. Nothing here can fail: a droplet that does not fit is
+/// dropped alone and the others go on.
+fn layer_catalog(
+    result: &mut ResolutionResult,
+    base: &[Droplet],
+    layered: &[&Droplet],
+    withdrawals: &Withdrawals<'_>,
+    hardware: &Hardware,
+    system: Option<&SystemFacts>,
+    edition: Edition,
+) -> HashSet<DropletName> {
+    let mut kept_candidates = HashSet::new();
+    if layered.is_empty() && withdrawals.held.is_empty() {
+        return kept_candidates;
+    }
+    let mut members: Vec<&Droplet> = Vec::new();
+    for name in &result.to_apply {
+        members.extend(base.iter().find(|d| &d.name == name));
+    }
+
+    let mut pending: Vec<&Droplet> = Vec::new();
+    for &candidate in layered {
+        if !matches(candidate, hardware, edition) {
+            continue;
+        }
+        let name = &candidate.name;
+        match screen(candidate, system) {
+            Screened::Fit => pending.push(candidate),
+            // The copy of the package, or an earlier verdict, speaks for it.
+            _ if members.iter().any(|m| &m.name == name) || is_listed(result, name) => {}
+            Screened::Blocked(reasons) => result.blocked.push(BlockedDroplet {
+                name: name.clone(),
+                reasons,
+            }),
+            Screened::Excluded(reason) => result.excluded.push(ExcludedDroplet {
+                name: name.clone(),
+                reason,
+                score: 0,
+                excluded_by: None,
+            }),
+        }
+    }
+
+    // The candidates dropped because of a withdrawal: what requires one of
+    // them is dropped for the same reason.
+    let mut lost: HashSet<DropletName> = HashSet::new();
+    while !pending.is_empty() {
+        let candidate = pending.remove(next_ready(&pending));
+        let tentative = with_candidate(&members, candidate);
+        match fits(candidate, &tentative, withdrawals, &lost, hardware) {
+            Ok(order) => {
+                members = tentative;
+                result.to_apply = order;
+                result.excluded.retain(|e| e.name != candidate.name);
+                result.blocked.retain(|b| b.name != candidate.name);
+                kept_candidates.insert(candidate.name.clone());
+            }
+            Err(dropped) => {
+                if dropped.reason == ExclusionReason::RequiresWithdrawn {
+                    lost.insert(candidate.name.clone());
+                }
+                let known = result
+                    .excluded
+                    .iter()
+                    .any(|e| e.name == dropped.name && e.reason == dropped.reason);
+                if !known {
+                    result.excluded.push(*dropped);
+                }
+            }
+        }
+    }
+
+    let ruled = ruled_out(&members, withdrawals);
+    result
+        .to_apply
+        .retain(|name| !ruled.iter().any(|(n, _)| n == name));
+    for (name, reason) in ruled {
+        result.excluded.push(ExcludedDroplet {
+            name,
+            reason,
+            score: 0,
+            excluded_by: None,
+        });
+    }
+    kept_candidates
+}
+
+/// Whether `result` already says something about `name`: it is blocked or
+/// excluded.
+fn is_listed(result: &ResolutionResult, name: &DropletName) -> bool {
+    result.blocked.iter().any(|b| &b.name == name)
+        || result.excluded.iter().any(|e| &e.name == name)
+}
+
+/// The index of the first pending candidate that requires no other pending
+/// candidate, so that each is judged after what it requires. When only a
+/// cycle is left, the first one: it cannot fit, as what it requires is not
+/// kept.
+fn next_ready(pending: &[&Droplet]) -> usize {
+    for (at, droplet) in pending.iter().enumerate() {
+        let waits = droplet
+            .requires
+            .iter()
+            .any(|r| *r != droplet.name && pending.iter().any(|other| other.name == *r));
+        if !waits {
+            return at;
+        }
+    }
+    0
+}
+
+/// `members` with `candidate` in the place of the member of its name, or
+/// after them when there is none.
+fn with_candidate<'a>(members: &[&'a Droplet], candidate: &'a Droplet) -> Vec<&'a Droplet> {
+    let mut all = members.to_vec();
+    match all.iter().position(|m| m.name == candidate.name) {
+        Some(at) => all[at] = candidate,
+        None => all.push(candidate),
+    }
+    all
+}
+
+/// Whether `candidate` can join the droplets of `tentative`, which already
+/// hold it. The order of the whole set when it can; else the droplet to
+/// list as left out, with the reason. The refusal is boxed so that the
+/// error of this function stays small.
+fn fits(
+    candidate: &Droplet,
+    tentative: &[&Droplet],
+    withdrawals: &Withdrawals<'_>,
+    lost: &HashSet<DropletName>,
+    hardware: &Hardware,
+) -> Result<Vec<DropletName>, Box<ExcludedDroplet>> {
+    let name = &candidate.name;
+    let own = calculate_score(candidate, hardware);
+    let left_out = |reason: ExclusionReason, by: Option<DropletName>| {
+        Box::new(ExcludedDroplet {
+            name: name.clone(),
+            reason,
+            score: own,
+            excluded_by: by,
+        })
+    };
+    let present = |wanted: &DropletName| tentative.iter().any(|m| &m.name == wanted);
+
+    let ruled = ruled_out(tentative, withdrawals);
+    let needs_lost = candidate
+        .requires
+        .iter()
+        .any(|r| lost.contains(r) && !present(r));
+    if needs_lost || ruled.iter().any(|(n, _)| n == name) {
+        return Err(left_out(ExclusionReason::RequiresWithdrawn, None));
+    }
+    for other in tentative.iter().filter(|m| &m.name != name) {
+        let other_score = calculate_score(other, hardware);
+        if other.excludes_when_present.contains(name) && other_score > own {
+            let reason = ExclusionReason::ExcludedByMoreSpecific;
+            return Err(left_out(reason, Some(other.name.clone())));
+        }
+        let excludes = candidate.excludes_when_present.contains(&other.name) && own > other_score;
+        let conflicts = candidate.conflicts.contains(&other.name) || other.conflicts.contains(name);
+        if excludes || conflicts {
+            return Err(left_out(ExclusionReason::CatalogUnresolvable, None));
+        }
+    }
+    if !candidate.requires.iter().all(present) {
+        return Err(left_out(ExclusionReason::CatalogUnresolvable, None));
+    }
+    let scored: Vec<(&Droplet, u32)> = tentative
+        .iter()
+        .map(|d| (*d, calculate_score(d, hardware)))
+        .collect();
+    topological_sort(&scored)
+        .map_err(|_| left_out(ExclusionReason::CatalogUnresolvable, None))
+}
+
+/// The droplets of `members` a withdrawal rules out, with why, in the order
+/// of `members`: the ones withdrawn, then, as many rounds as it takes, each
+/// one that requires a droplet already ruled out.
+fn ruled_out(
+    members: &[&Droplet],
+    withdrawals: &Withdrawals<'_>,
+) -> Vec<(DropletName, ExclusionReason)> {
+    let mut ruled: Vec<(DropletName, ExclusionReason)> = Vec::new();
+    for member in members.iter().filter(|m| withdrawals.hits(m)) {
+        ruled.push((member.name.clone(), ExclusionReason::Withdrawn));
+    }
+    loop {
+        let mut more = Vec::new();
+        for member in members {
+            let done = ruled.iter().any(|(n, _)| *n == member.name);
+            let needs = member
+                .requires
+                .iter()
+                .any(|r| ruled.iter().any(|(n, _)| n == r));
+            if !done && needs {
+                more.push((member.name.clone(), ExclusionReason::RequiresWithdrawn));
+            }
+        }
+        if more.is_empty() {
+            return ruled;
+        }
+        ruled.extend(more);
+    }
 }
 
 /// Moves `names` out of `to_apply` and into `blocked`, one entry each, alone,
@@ -933,5 +1288,420 @@ mod system_tests {
                 "{id}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod layered_tests {
+    use super::*;
+    use crate::catalog::anchors::Signer;
+    use crate::catalog::index::WithdrawalReason;
+    use crate::core::discovery::{CatalogLayer, Trust};
+    use crate::core::hardware::{CpuInfo, DmiInfo};
+    use crate::core::payload::PayloadAccess;
+    use std::fs::File;
+    use std::path::PathBuf;
+
+    fn hardware() -> Hardware {
+        Hardware {
+            pci_devices: Vec::new(),
+            acpi_devices: Vec::new(),
+            dmi: DmiInfo {
+                sys_vendor: String::new(),
+                product_name: String::new(),
+                product_version: String::new(),
+                product_family: String::new(),
+                bios_version: String::new(),
+            },
+            cpu: CpuInfo {
+                vendor_id: String::new(),
+                family: 0,
+                model: 0,
+                model_name: String::new(),
+            },
+        }
+    }
+
+    fn name_of(text: &str) -> DropletName {
+        DropletName::new(text.to_string()).unwrap()
+    }
+
+    /// A droplet that always matches here (no PCI device with vendor ffff),
+    /// with `extra` lines of YAML after its selector.
+    fn droplet(name: &str, version: u32, extra: &str) -> Droplet {
+        let yaml = format!(
+            "name: {name}\nversion: {version}\ndescription: \"test\"\n\
+             selectors:\n  - type: pci\n    vendor: \"ffff\"\n    not: true\n{extra}"
+        );
+        serde_yaml::from_str(&yaml).unwrap()
+    }
+
+    /// A copy of `droplet` from `source`, with an access that is never read.
+    fn copy(droplet: Droplet, source: DropletSource) -> DiscoveredDroplet {
+        let access = PayloadAccess::new(
+            File::open(".").unwrap(),
+            Trust::root_only(),
+            "0".repeat(64),
+            droplet.name.clone(),
+        );
+        DiscoveredDroplet {
+            path: PathBuf::from(format!("{}/droplet.yaml", droplet.name)),
+            droplet,
+            source,
+            access: Some(access),
+        }
+    }
+
+    fn package(name: &str, version: u32, extra: &str) -> DiscoveredDroplet {
+        copy(droplet(name, version, extra), DropletSource::System)
+    }
+
+    fn catalog(name: &str, version: u32, extra: &str) -> DiscoveredDroplet {
+        copy(droplet(name, version, extra), DropletSource::Catalog)
+    }
+
+    fn withdrawn(name: &str, below: Option<u32>) -> Retained {
+        Retained {
+            signer: Signer::Hyprnux,
+            name: name_of(name),
+            below,
+            reason: WithdrawalReason::Broken,
+            note: None,
+            replaced_by: None,
+        }
+    }
+
+    /// What a merge leaves: the droplets kept, the copies of the package
+    /// that gave way to a catalogue copy, and the withdrawals in force.
+    fn discovery(
+        droplets: Vec<DiscoveredDroplet>,
+        package_copies: Vec<DiscoveredDroplet>,
+        withdrawals: Vec<Retained>,
+    ) -> Discovery {
+        Discovery {
+            droplets,
+            package_copies,
+            catalog: CatalogLayer {
+                withdrawn: withdrawals,
+                ..CatalogLayer::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn resolved(found: &Discovery) -> ResolutionResult {
+        resolve_discovered(found, &hardware(), None, Edition::Community).unwrap()
+    }
+
+    fn names(list: &[DropletName]) -> Vec<&str> {
+        list.iter().map(|n| n.as_str()).collect()
+    }
+
+    fn reasons(result: &ResolutionResult, name: &str) -> Vec<ExclusionReason> {
+        let listed = result.excluded.iter().filter(|e| e.name.as_str() == name);
+        listed.map(|e| e.reason.clone()).collect()
+    }
+
+    // The catalogue droplets are added after the package ones, each after
+    // what it requires, whatever the order they were listed in.
+    #[test]
+    fn test_catalog_droplets_are_added_after_what_they_require() {
+        let found = discovery(
+            vec![
+                package("base", 1, ""),
+                catalog("top", 1, "requires: [mid]\n"),
+                catalog("mid", 1, "requires: [base]\n"),
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        let result = resolved(&found);
+        assert_eq!(names(&result.to_apply), ["base", "mid", "top"]);
+        assert!(result.excluded.is_empty() && result.fell_back.is_empty());
+    }
+
+    // A catalogue droplet whose requirement nobody meets is dropped alone,
+    // and the copy of the package of the same name stays in its place.
+    #[test]
+    fn test_an_unmet_requirement_drops_the_catalog_copy_alone() {
+        let found = discovery(
+            vec![
+                package("other", 1, ""),
+                catalog("cam", 2, "requires: [missing]\n"),
+            ],
+            vec![package("cam", 1, "")],
+            Vec::new(),
+        );
+        let result = resolved(&found);
+        assert_eq!(names(&result.to_apply), ["other", "cam"]);
+        assert_eq!(
+            reasons(&result, "cam"),
+            vec![ExclusionReason::CatalogUnresolvable]
+        );
+        assert_eq!(names(&result.fell_back), ["cam"]);
+        let cam = result.copy_in_force(&found, &name_of("cam")).unwrap();
+        assert_eq!(cam.source, DropletSource::System);
+        assert_eq!(cam.droplet.version.as_u32(), 1);
+
+        // With no copy of the package, the droplet is simply not planned.
+        let alone = discovery(
+            vec![package("other", 1, ""), catalog("cam", 2, "requires: [x]\n")],
+            Vec::new(),
+            Vec::new(),
+        );
+        let result = resolved(&alone);
+        assert_eq!(names(&result.to_apply), ["other"]);
+        assert!(result.fell_back.is_empty());
+        assert_eq!(
+            reasons(&result, "cam"),
+            vec![ExclusionReason::CatalogUnresolvable]
+        );
+    }
+
+    // A catalogue copy that is kept takes the place of the package copy,
+    // which is not the copy in force any more.
+    #[test]
+    fn test_a_kept_catalog_copy_takes_the_place_of_the_package_copy() {
+        let found = discovery(
+            vec![
+                package("base", 1, ""),
+                catalog("cam", 2, "requires: [base]\n"),
+            ],
+            vec![package("cam", 1, "")],
+            Vec::new(),
+        );
+        let result = resolved(&found);
+        assert_eq!(names(&result.to_apply), ["base", "cam"]);
+        assert!(result.excluded.is_empty() && result.fell_back.is_empty());
+        let cam = result.copy_in_force(&found, &name_of("cam")).unwrap();
+        assert_eq!(cam.source, DropletSource::Catalog);
+        assert_eq!(cam.droplet.version.as_u32(), 2);
+    }
+
+    // A conflict with a droplet that is kept, written on either side, drops
+    // the catalogue droplet alone and never fails the resolution.
+    #[test]
+    fn test_a_conflicting_catalog_droplet_is_dropped_alone() {
+        let ours = discovery(
+            vec![
+                package("base", 1, ""),
+                catalog("new", 1, "conflicts: [base]\n"),
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        let result = resolved(&ours);
+        assert_eq!(names(&result.to_apply), ["base"]);
+        assert_eq!(
+            reasons(&result, "new"),
+            vec![ExclusionReason::CatalogUnresolvable]
+        );
+
+        let theirs = discovery(
+            vec![
+                package("base", 1, "conflicts: [new]\n"),
+                catalog("new", 1, ""),
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        let result = resolved(&theirs);
+        assert_eq!(names(&result.to_apply), ["base"]);
+        assert_eq!(
+            reasons(&result, "new"),
+            vec![ExclusionReason::CatalogUnresolvable]
+        );
+    }
+
+    // A catalogue droplet that would exclude a droplet of the package is
+    // dropped; one that a more specific droplet of the package excludes is
+    // left out for that reason, as the package's own droplets are.
+    #[test]
+    fn test_exclusion_between_catalog_and_package_droplets() {
+        let found = discovery(
+            vec![
+                package("base", 1, ""),
+                catalog("special", 1, "excludes_when_present: [base]\n"),
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        let result = resolved(&found);
+        assert_eq!(names(&result.to_apply), ["base"]);
+        assert_eq!(
+            reasons(&result, "special"),
+            vec![ExclusionReason::CatalogUnresolvable]
+        );
+
+        let found = discovery(
+            vec![
+                package("strong", 1, "excludes_when_present: [new]\n"),
+                catalog("new", 1, ""),
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        let result = resolved(&found);
+        assert_eq!(names(&result.to_apply), ["strong"]);
+        assert_eq!(
+            reasons(&result, "new"),
+            vec![ExclusionReason::ExcludedByMoreSpecific]
+        );
+        assert_eq!(result.excluded[0].excluded_by, Some(name_of("strong")));
+    }
+
+    // No cycle among catalogue droplets, nor through a droplet of the
+    // package, can fail the resolution: the droplets in it are dropped.
+    #[test]
+    fn test_a_catalog_cycle_is_never_an_error() {
+        let found = discovery(
+            vec![
+                package("base", 1, ""),
+                catalog("a", 1, "requires: [b]\n"),
+                catalog("b", 1, "requires: [a]\n"),
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        let result = resolved(&found);
+        assert_eq!(names(&result.to_apply), ["base"]);
+        assert_eq!(
+            reasons(&result, "a"),
+            vec![ExclusionReason::CatalogUnresolvable]
+        );
+        assert_eq!(
+            reasons(&result, "b"),
+            vec![ExclusionReason::CatalogUnresolvable]
+        );
+
+        // The package copy of `cam` needs nothing, `d` needs `cam`, and the
+        // catalogue copy of `cam` would need `d`.
+        let found = discovery(
+            vec![
+                package("d", 1, "requires: [cam]\n"),
+                catalog("cam", 2, "requires: [d]\n"),
+            ],
+            vec![package("cam", 1, "")],
+            Vec::new(),
+        );
+        let result = resolved(&found);
+        assert_eq!(names(&result.to_apply), ["cam", "d"]);
+        assert_eq!(names(&result.fell_back), ["cam"]);
+    }
+
+    // The package and the local set can still fail whole, as before: only
+    // the catalogue is spared.
+    #[test]
+    fn test_the_package_set_alone_may_still_fail() {
+        let found = discovery(
+            vec![
+                package("x", 1, "conflicts: [y]\n"),
+                package("y", 1, ""),
+                catalog("new", 1, ""),
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        let outcome = resolve_discovered(&found, &hardware(), None, Edition::Community);
+        assert!(matches!(outcome, Err(DropletError::Conflict { .. })));
+    }
+
+    // Withdrawing a droplet that four others require leaves the unrelated
+    // ones planned and is no error; what requires one of the four, through
+    // them, is left out too, and the droplet itself is known but not planned.
+    #[test]
+    fn test_a_withdrawn_droplet_takes_only_its_requirers_with_it() {
+        let found = discovery(
+            vec![
+                package("w", 1, ""),
+                package("d1", 1, "requires: [w]\n"),
+                package("d2", 1, "requires: [w]\n"),
+                package("d3", 1, "requires: [w]\n"),
+                package("d4", 1, "requires: [w]\n"),
+                package("e", 1, "requires: [d1]\n"),
+                package("u", 1, ""),
+            ],
+            Vec::new(),
+            vec![withdrawn("w", None)],
+        );
+        let result = resolved(&found);
+        assert_eq!(names(&result.to_apply), ["u"]);
+        assert_eq!(reasons(&result, "w"), vec![ExclusionReason::Withdrawn]);
+        for name in ["d1", "d2", "d3", "d4", "e"] {
+            let why = vec![ExclusionReason::RequiresWithdrawn];
+            assert_eq!(reasons(&result, name), why, "{name}");
+        }
+        assert!(result.blocked.is_empty());
+    }
+
+    // A withdrawal holds back the versions below its limit only, and never
+    // a droplet of a local folder the machine applies.
+    #[test]
+    fn test_a_withdrawal_reaches_its_versions_and_not_a_local_folder() {
+        let found = discovery(
+            vec![package("w", 2, ""), package("v", 1, "")],
+            Vec::new(),
+            vec![withdrawn("w", Some(2)), withdrawn("v", Some(2))],
+        );
+        let result = resolved(&found);
+        assert_eq!(names(&result.to_apply), ["w"]);
+        assert_eq!(reasons(&result, "v"), vec![ExclusionReason::Withdrawn]);
+
+        let own = copy(droplet("v", 1, ""), DropletSource::Dir);
+        assert!(own.is_local_applied());
+        let found = discovery(vec![own], Vec::new(), vec![withdrawn("v", None)]);
+        let result = resolved(&found);
+        assert_eq!(names(&result.to_apply), ["v"]);
+        assert!(result.excluded.is_empty());
+    }
+
+    // A catalogue droplet that requires a withdrawn one is left out for that
+    // reason, and the copy of the package of the same name stays.
+    #[test]
+    fn test_a_catalog_droplet_requiring_a_withdrawn_one_is_left_out() {
+        let found = discovery(
+            vec![package("w", 1, ""), catalog("cam", 2, "requires: [w]\n")],
+            vec![package("cam", 1, "")],
+            vec![withdrawn("w", None)],
+        );
+        let result = resolved(&found);
+        assert_eq!(names(&result.to_apply), ["cam"]);
+        assert_eq!(
+            reasons(&result, "cam"),
+            vec![ExclusionReason::RequiresWithdrawn]
+        );
+        assert_eq!(reasons(&result, "w"), vec![ExclusionReason::Withdrawn]);
+        assert_eq!(names(&result.fell_back), ["cam"]);
+
+        // A catalogue droplet that requires that one is left out the same way.
+        let found = discovery(
+            vec![
+                package("w", 1, ""),
+                catalog("mid", 1, "requires: [w]\n"),
+                catalog("top", 1, "requires: [mid]\n"),
+            ],
+            Vec::new(),
+            vec![withdrawn("w", None)],
+        );
+        let result = resolved(&found);
+        assert!(result.to_apply.is_empty());
+        for name in ["mid", "top"] {
+            let why = vec![ExclusionReason::RequiresWithdrawn];
+            assert_eq!(reasons(&result, name), why, "{name}");
+        }
+    }
+
+    // A fixed version from the catalogue brings back what required the
+    // withdrawn one: the name is met again.
+    #[test]
+    fn test_a_fixed_catalog_version_meets_the_requirement_again() {
+        let found = discovery(
+            vec![catalog("n", 2, ""), package("d", 1, "requires: [n]\n")],
+            vec![package("n", 1, "")],
+            vec![withdrawn("n", Some(2))],
+        );
+        let result = resolved(&found);
+        assert_eq!(names(&result.to_apply), ["n", "d"]);
+        assert!(result.excluded.is_empty() && result.fell_back.is_empty());
     }
 }

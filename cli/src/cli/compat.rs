@@ -19,8 +19,10 @@
 use std::path::Path;
 
 use colored::Colorize;
+use hyprnux_droplet_core::catalog::overlay::lay_over_system;
 use hyprnux_droplet_core::core::compat::{droplet_compat, CompatCode, CompatEntry, CompatReport};
 use hyprnux_droplet_core::core::discovery::{discover, install_sources_for, Discovery};
+use hyprnux_droplet_core::core::edition::Edition;
 use hyprnux_droplet_core::core::system::SystemFacts;
 use hyprnux_droplet_core::engine::operation::{OperationWriter, COMPAT_FILE};
 use hyprnux_droplet_core::engine::state::State;
@@ -42,7 +44,14 @@ pub(super) fn check(quiet: bool, dry_run: bool) -> anyhow::Result<()> {
         }
     };
     let (local, warning) = RepoConfig::for_real_install();
-    let discovery = discover(&install_sources_for(local.as_ref()));
+    let found = discover(&install_sources_for(local.as_ref()));
+    // A droplet applied from the catalogue is read from the catalogue, as the
+    // inventory reads it. Without an edition, or with a catalogue that cannot
+    // be used, the droplets of the package are all there is.
+    let discovery = match Edition::for_real_install() {
+        Ok(edition) => lay_over_system(found, edition, &state.applied_droplets).discovery,
+        Err(_) => found,
+    };
     let facts = SystemFacts::read(Path::new("/"));
     if !quiet {
         if let Some(warning) = warning {

@@ -49,7 +49,7 @@ use super::admit::{
     FetchResult, FETCH_INDEX_FILE, FETCH_OBJECTS_DIR, FETCH_SIGNATURE_FILE, RESULT_FILE,
 };
 use super::anchors::{Anchors, Signer};
-use super::config::CatalogConfig;
+use super::config::{CatalogConfig, DeveloperMode};
 use super::curl::{Curl, Failure, Part};
 use super::index::{parse_manifest, Index, MAX_INDEX_BYTES, MAX_MANIFEST_BYTES};
 use super::layout::{parse_latest, MAX_LATEST_BYTES};
@@ -224,11 +224,11 @@ const fn stopped(failure: Failure) -> FetchResult {
 /// The series the machine already holds for the source it fetches from, or
 /// 0 when it holds none or the store cannot be read (`admit` is the one that
 /// decides then). For the official source it is the highest series ever
-/// admitted from it. For a developer's catalogue, whose signer the fetch
-/// cannot know before it checks the signature, it is the series now current
-/// when a local signer made it, and 0 otherwise: another signer has its own
-/// floor.
-fn known_series(store: &Store, developer: bool) -> u64 {
+/// admitted from it. For a developer's catalogue it is the series now
+/// current when the local anchor the administrator named made it, and 0
+/// otherwise: another signer has its own floor, and with no anchor named no
+/// local series is the one this source offers.
+fn known_series(store: &Store, developer: &DeveloperMode) -> u64 {
     let pointer = store
         .open()
         .ok()
@@ -237,12 +237,12 @@ fn known_series(store: &Store, developer: bool) -> u64 {
     let Some(pointer) = pointer else {
         return 0;
     };
-    if !developer {
+    if !developer.is_on() {
         return pointer.held_floor(&Signer::Hyprnux);
     }
-    match pointer.anchor {
-        Signer::Local(_) => pointer.serial,
-        Signer::Hyprnux => 0,
+    match (&pointer.anchor, developer.signer()) {
+        (Signer::Local(active), Some(chosen)) if active == chosen => pointer.serial,
+        _ => 0,
     }
 }
 
@@ -283,7 +283,7 @@ fn decide(request: &FetchRequest<'_>, folder: &Folder<'_>) -> Result<(), FetchRe
         .get(config, &Part::Latest, MAX_LATEST_BYTES)
         .map_err(stopped)?;
     let serial = parse_latest(&latest).map_err(|_| FetchResult::FetchFailed)?;
-    if serial <= known_series(request.store, config.developer) {
+    if serial <= known_series(request.store, &config.developer) {
         return Err(FetchResult::Unchanged);
     }
     let index = curl
@@ -319,7 +319,11 @@ fn decide(request: &FetchRequest<'_>, folder: &Folder<'_>) -> Result<(), FetchRe
     folder
         .make_objects()
         .map_err(|_| FetchResult::FetchFailed)?;
-    if matches!(signed.signer, Signer::Local(_)) && !config.developer {
+    let chosen = match &signed.signer {
+        Signer::Hyprnux => true,
+        Signer::Local(name) => config.developer.signer() == Some(name),
+    };
+    if !chosen {
         // `admit` ends with `local-not-chosen` before it reads any object:
         // there is nothing to gain by downloading them.
         return Ok(());
@@ -637,16 +641,18 @@ mod tests {
         assert_eq!(rig.fetched_objects(), digests(&rig.staged));
     }
 
-    // The series known for a developer's catalogue is the current one when a
-    // local signer made it, so a fetch of it is unchanged; for the official
-    // source it is the official floor, which a local series does not raise.
+    // The series known for a developer's catalogue is the current one when
+    // the local anchor named for it made it, so a fetch of it is unchanged;
+    // for the official source it is the official floor, which a local series
+    // does not raise.
     #[test]
     fn test_the_series_known_depends_on_the_source_chosen() {
         let _serial = serial();
         let rig = Rig::new("fetch-known-");
         let runner = FakeGpgv::developer();
+        let dev = DeveloperMode::named("dev").unwrap();
         let developer = CatalogConfig {
-            developer: true,
+            developer: dev.clone(),
             ..config()
         };
         assert_eq!(
@@ -665,11 +671,16 @@ mod tests {
         // The same series for the official source is not held: its floor is
         // 0, and `admit` decides on the signer.
         assert_eq!(rig.run(&runner, Some(&config()), false), FetchResult::Ready);
-        assert_eq!(known_series(&rig.bench.store, false), 0);
-        assert_eq!(known_series(&rig.bench.store, true), rig.staged.serial);
+        let store = &rig.bench.store;
+        assert_eq!(known_series(store, &DeveloperMode::Off), 0);
+        assert_eq!(known_series(store, &dev), rig.staged.serial);
+        // Another local anchor, or none named, is not the signer of it.
+        let other = DeveloperMode::named("other").unwrap();
+        assert_eq!(known_series(store, &other), 0);
+        assert_eq!(known_series(store, &DeveloperMode::Unnamed), 0);
         let empty = Store::new(rig.bench.tmp.path().join("none"), 0);
-        assert_eq!(known_series(&empty, false), 0);
-        assert_eq!(known_series(&empty, true), 0);
+        assert_eq!(known_series(&empty, &DeveloperMode::Off), 0);
+        assert_eq!(known_series(&empty, &dev), 0);
     }
 
     // Anything but ten digits is refused before it is made a path.
@@ -910,8 +921,18 @@ mod tests {
             .unwrap()
             .outcome;
         assert_eq!(outcome, Outcome::LocalNotChosen);
+        // Another local anchor was named: this signer is nobody's choice.
+        let named_other = CatalogConfig {
+            developer: DeveloperMode::named("other").unwrap(),
+            ..config()
+        };
+        assert_eq!(
+            rig.run(&runner, Some(&named_other), false),
+            FetchResult::Ready
+        );
+        assert!(rig.fetched_objects().is_empty());
         let chosen = CatalogConfig {
-            developer: true,
+            developer: DeveloperMode::named("dev").unwrap(),
             ..config()
         };
         assert_eq!(rig.run(&runner, Some(&chosen), false), FetchResult::Ready);
@@ -923,8 +944,9 @@ mod tests {
     }
 
     // `admit` takes the developer choice from `catalog.toml`: a source
-    // chosen without the flag never admits an index of a local signer, and
-    // one chosen with it does.
+    // chosen without the flag never admits an index of a local signer, the
+    // old form `developer = true` names none, and one chosen with the name of
+    // the signer admits that signer.
     #[test]
     fn test_admit_reads_developer_from_the_configuration() {
         let _serial = serial();
@@ -932,31 +954,55 @@ mod tests {
         let runner = FakeGpgv::developer();
         let anchors = anchors(0);
         let chosen = CatalogConfig {
-            developer: true,
+            developer: DeveloperMode::named("dev").unwrap(),
             ..config()
         };
         assert_eq!(rig.run(&runner, Some(&chosen), false), FetchResult::Ready);
         let store = config_store(rig.bench.tmp.path());
         let source = SourceUrl::parse(SOURCE).unwrap();
         // No file: the defaults, developer false.
-        let accept = store.load().unwrap().developer;
+        let accept = store.load().unwrap().developer.signer().cloned();
         let request = AdmitRequest {
             accept_local: accept,
             ..rig.bench.request(&runner, &anchors, T0 + 100, &[])
         };
         assert_eq!(admit(&request).unwrap().outcome, Outcome::LocalNotChosen);
-        // A source chosen without the flag: still false.
-        store.set_source(source.clone(), false).unwrap();
-        let accept = store.load().unwrap().developer;
+        // A source chosen without the flag: still none.
+        store
+            .set_source(source.clone(), DeveloperMode::Off)
+            .unwrap();
+        let accept = store.load().unwrap().developer.signer().cloned();
         let request = AdmitRequest {
             accept_local: accept,
             ..rig.bench.request(&runner, &anchors, T0 + 100, &[])
         };
         assert_eq!(admit(&request).unwrap().outcome, Outcome::LocalNotChosen);
-        // With the flag: the index of the local signer is admitted.
-        store.set_source(source, true).unwrap();
-        let accept = store.load().unwrap().developer;
-        assert!(accept);
+        // The old form names no signer: no local index is admitted.
+        store
+            .set_source(source.clone(), DeveloperMode::Unnamed)
+            .unwrap();
+        let accept = store.load().unwrap().developer.signer().cloned();
+        assert_eq!(accept, None);
+        let request = AdmitRequest {
+            accept_local: accept,
+            ..rig.bench.request(&runner, &anchors, T0 + 100, &[])
+        };
+        assert_eq!(admit(&request).unwrap().outcome, Outcome::LocalNotChosen);
+        // Another local anchor named: not the signer of this index.
+        let other = DeveloperMode::named("other").unwrap();
+        store.set_source(source.clone(), other).unwrap();
+        let accept = store.load().unwrap().developer.signer().cloned();
+        let request = AdmitRequest {
+            accept_local: accept,
+            ..rig.bench.request(&runner, &anchors, T0 + 100, &[])
+        };
+        assert_eq!(admit(&request).unwrap().outcome, Outcome::LocalNotChosen);
+        // With the name of the signer: its index is admitted.
+        store
+            .set_source(source, DeveloperMode::named("dev").unwrap())
+            .unwrap();
+        let accept = store.load().unwrap().developer.signer().cloned();
+        assert_eq!(accept.as_ref().map(|name| name.as_str()), Some("dev"));
         let request = AdmitRequest {
             accept_local: accept,
             ..rig.bench.request(&runner, &anchors, T0 + 100, &[])

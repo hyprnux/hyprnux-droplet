@@ -11,8 +11,13 @@
 //!   `https://host/path/`, with no credentials, query or fragment, at most
 //!   512 characters, ending with a slash;
 //! - `developer` (default `false`): the administrator chose a developer's
-//!   catalogue as the source. It is the only way an index signed by a local
-//!   anchor is admitted;
+//!   catalogue as the source, and `"local:NAME"` names the one local anchor
+//!   that signs it. It is the only way an index signed by a local anchor is
+//!   admitted, and only the anchor of that exact name counts: an index
+//!   signed by another local anchor is not admitted. The old form `true`
+//!   names no anchor, so it admits none; it is still read, and the status
+//!   says so, so that nothing an earlier version wrote stops working, and
+//!   nothing is admitted by guess;
 //! - `proxy` (optional): an `http://` or `https://` proxy, under the same
 //!   bounds, without the final slash being needed.
 //!
@@ -30,6 +35,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+use hyprnux_settings_attest::documents::LocalAnchorName;
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -246,6 +252,68 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// What the `developer` key says: whether the source is a developer's
+/// catalogue, and which local anchor signs it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum DeveloperMode {
+    /// The source is not a developer's catalogue: `false`, or no key.
+    #[default]
+    Off,
+    /// The old form `developer = true`: it says a developer's catalogue was
+    /// chosen but names no signer, so no local signature is admitted until
+    /// the administrator chooses the source again with a name.
+    Unnamed,
+    /// `developer = "local:NAME"`: the only local anchor whose index is
+    /// admitted.
+    Signer(LocalAnchorName),
+}
+
+impl DeveloperMode {
+    /// The mode for the local anchor called `name`, a name of the grammar of
+    /// the local anchors (the one `catalog source --developer` is given).
+    pub fn named(name: &str) -> Result<Self, String> {
+        LocalAnchorName::parse(name)
+            .map(Self::Signer)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Whether a developer's catalogue was chosen, with a name or not.
+    pub fn is_on(&self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    /// The one local anchor whose index may be admitted, when one is named.
+    pub fn signer(&self) -> Option<&LocalAnchorName> {
+        match self {
+            Self::Signer(name) => Some(name),
+            Self::Off | Self::Unnamed => None,
+        }
+    }
+
+    /// What the file says, as a value of the file: `false`, `true` or
+    /// `"local:NAME"`. A name holds no quote, so it needs no escaping.
+    pub fn toml_value(&self) -> String {
+        match self {
+            Self::Off => "false".to_string(),
+            Self::Unnamed => "true".to_string(),
+            Self::Signer(name) => format!("\"local:{name}\""),
+        }
+    }
+
+    fn from_raw(raw: Option<RawDeveloper>) -> Result<Self, String> {
+        match raw {
+            None | Some(RawDeveloper::Flag(false)) => Ok(Self::Off),
+            Some(RawDeveloper::Flag(true)) => Ok(Self::Unnamed),
+            Some(RawDeveloper::Signer(text)) => {
+                let Some(name) = text.strip_prefix("local:") else {
+                    return Err("developer must be false, true or \"local:NAME\"".to_string());
+                };
+                Self::named(name).map_err(|error| format!("developer: {error}"))
+            }
+        }
+    }
+}
+
 /// What `catalog.toml` holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogConfig {
@@ -253,8 +321,9 @@ pub struct CatalogConfig {
     pub auto: bool,
     /// Where the publication is fetched from.
     pub source: SourceUrl,
-    /// The administrator chose a developer's catalogue as the source.
-    pub developer: bool,
+    /// The administrator chose a developer's catalogue as the source, and
+    /// which local anchor signs it.
+    pub developer: DeveloperMode,
     /// The proxy the transfer goes through, when there is one.
     pub proxy: Option<ProxyUrl>,
 }
@@ -264,7 +333,7 @@ impl Default for CatalogConfig {
         Self {
             auto: true,
             source: SourceUrl::default(),
-            developer: false,
+            developer: DeveloperMode::Off,
             proxy: None,
         }
     }
@@ -274,6 +343,14 @@ fn default_auto() -> bool {
     true
 }
 
+/// The value of `developer` as written: the old boolean or a signer word.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawDeveloper {
+    Flag(bool),
+    Signer(String),
+}
+
 /// The file as written, before its URLs are checked.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -281,8 +358,7 @@ struct Raw {
     #[serde(default = "default_auto")]
     auto: bool,
     source: Option<String>,
-    #[serde(default)]
-    developer: bool,
+    developer: Option<RawDeveloper>,
     proxy: Option<String>,
 }
 
@@ -299,10 +375,11 @@ impl CatalogConfig {
             .map(|text| ProxyUrl::parse(&text))
             .transpose()
             .map_err(|error| error.to_string())?;
+        let developer = DeveloperMode::from_raw(raw.developer)?;
         Ok(Self {
             auto: raw.auto,
             source,
-            developer: raw.developer,
+            developer,
             proxy,
         })
     }
@@ -315,7 +392,7 @@ impl CatalogConfig {
             String::from("# The catalogue of droplets. Changed with `hyprnux-droplet catalog`.\n");
         text.push_str(&format!("auto = {}\n", self.auto));
         text.push_str(&format!("source = \"{}\"\n", self.source));
-        text.push_str(&format!("developer = {}\n", self.developer));
+        text.push_str(&format!("developer = {}\n", self.developer.toml_value()));
         if let Some(proxy) = &self.proxy {
             text.push_str(&format!("proxy = \"{proxy}\"\n"));
         }
@@ -382,15 +459,17 @@ impl ConfigStore {
         Ok(config)
     }
 
-    /// Chooses the source, and says whether it is a developer's catalogue.
-    /// A source chosen without `developer` sets it to `false`, so that an
-    /// earlier choice of a developer's catalogue never outlives the source it
-    /// was made for. Nothing here changes what is trusted: the signature of
-    /// the index is the only rule.
+    /// Chooses the source, and says whether it is a developer's catalogue
+    /// and which local anchor signs it. A source chosen with
+    /// [`DeveloperMode::Off`] sets the key to `false`, so that an earlier
+    /// choice of a developer's catalogue never outlives the source it was
+    /// made for. Nothing here changes what is trusted: the signature of the
+    /// index is the only rule, and the name only narrows which local anchor
+    /// may be believed.
     pub fn set_source(
         &self,
         source: SourceUrl,
-        developer: bool,
+        developer: DeveloperMode,
     ) -> Result<CatalogConfig, ConfigError> {
         let mut config = self.load()?;
         config.source = source;
@@ -449,7 +528,8 @@ mod tests {
     #[test]
     fn test_defaults() {
         let config = CatalogConfig::default();
-        assert!(config.auto && !config.developer);
+        assert!(config.auto && !config.developer.is_on());
+        assert_eq!(config.developer, DeveloperMode::Off);
         assert_eq!(config.proxy, None);
         assert_eq!(
             config.source.as_str(),
@@ -465,19 +545,81 @@ mod tests {
     #[test]
     fn test_a_file_gives_its_keys_and_the_defaults_for_the_rest() {
         let config = CatalogConfig::parse("auto = false\n").unwrap();
-        assert!(!config.auto && !config.developer);
+        assert!(!config.auto && !config.developer.is_on());
         assert_eq!(config.source, SourceUrl::default());
         let text = format!(
-            "# a comment\nauto = true\nsource = \"{SOURCE}\"\ndeveloper = true\n\
+            "# a comment\nauto = true\nsource = \"{SOURCE}\"\ndeveloper = \"local:dev-1\"\n\
              proxy = \"http://proxy.example.test:3128\"\n"
         );
         let config = CatalogConfig::parse(&text).unwrap();
-        assert!(config.auto && config.developer);
+        assert!(config.auto && config.developer.is_on());
+        assert_eq!(config.developer, DeveloperMode::named("dev-1").unwrap());
         assert_eq!(config.source.as_str(), SOURCE);
         assert_eq!(
             config.proxy.as_ref().map(ProxyUrl::as_str),
             Some("http://proxy.example.test:3128")
         );
+    }
+
+    // `developer` is the old boolean or the name of one local anchor. The old
+    // `true` names nobody, so it is on but admits no signer, and a file that
+    // holds it is written back as it was read.
+    #[test]
+    fn test_developer_is_false_true_or_the_name_of_a_local_anchor() {
+        let read = |value: &str| CatalogConfig::parse(&format!("developer = {value}\n"));
+        assert_eq!(read("false").unwrap().developer, DeveloperMode::Off);
+        assert_eq!(
+            CatalogConfig::parse("").unwrap().developer,
+            DeveloperMode::Off
+        );
+        let old = read("true").unwrap().developer;
+        assert_eq!(old, DeveloperMode::Unnamed);
+        assert!(old.is_on() && old.signer().is_none());
+        let named = read("\"local:dev\"").unwrap().developer;
+        assert!(named.is_on());
+        assert_eq!(named.signer().map(LocalAnchorName::as_str), Some("dev"));
+        assert_eq!(DeveloperMode::Off.signer(), None);
+        for bad in [
+            "\"no\"",
+            "\"\"",
+            "\"dev\"",
+            "\"local:\"",
+            "\"local:Dev\"",
+            "\"local:-dev\"",
+            "\"local:a b\"",
+            "\"hyprnux\"",
+            "\"local:dev\\n\"",
+            "3",
+            "[\"local:dev\"]",
+        ] {
+            let reason = read(bad).unwrap_err();
+            assert!(
+                !reason.is_empty() && !reason.contains('\n'),
+                "{bad}: {reason:?}"
+            );
+        }
+        let long = format!("\"local:{}\"", "a".repeat(33));
+        assert!(read(&long).is_err());
+        let longest = format!("\"local:{}\"", "a".repeat(32));
+        assert!(read(&longest).is_ok());
+        // What is written is what is read, for the three forms.
+        for mode in [
+            DeveloperMode::Off,
+            DeveloperMode::Unnamed,
+            DeveloperMode::named("dev").unwrap(),
+        ] {
+            let config = CatalogConfig {
+                developer: mode.clone(),
+                ..CatalogConfig::default()
+            };
+            assert_eq!(CatalogConfig::parse(&config.to_toml()), Ok(config));
+        }
+        assert_eq!(DeveloperMode::Unnamed.toml_value(), "true");
+        assert_eq!(
+            DeveloperMode::named("dev").unwrap().toml_value(),
+            "\"local:dev\""
+        );
+        assert!(DeveloperMode::named("Dev").is_err());
     }
 
     #[test]
@@ -578,6 +720,9 @@ mod tests {
             "auto = \"yes\"\n",
             "auto = 1\n",
             "developer = \"no\"\n",
+            "developer = \"local:Dev\"\n",
+            "developer = 1\n",
+            "developer = true\ndeveloper = false\n",
             "source = 3\n",
             "source = \"http://example.test/v1/\"\n",
             "source = \"https://example.test/v1\"\n",
@@ -636,7 +781,7 @@ mod tests {
         let config = CatalogConfig {
             auto: false,
             source: SourceUrl::parse(SOURCE).unwrap(),
-            developer: true,
+            developer: DeveloperMode::named("dev").unwrap(),
             proxy: Some(ProxyUrl::parse("https://proxy.example.test:8443/").unwrap()),
         };
         store.save(&config).unwrap();
@@ -648,7 +793,7 @@ mod tests {
         assert!(text.starts_with('#'), "{text}");
         assert!(text.contains("auto = false\n"), "{text}");
         assert!(text.contains(&format!("source = \"{SOURCE}\"\n")), "{text}");
-        assert!(text.contains("developer = true\n"), "{text}");
+        assert!(text.contains("developer = \"local:dev\"\n"), "{text}");
         assert!(text.contains("proxy = \"https://proxy.example.test:8443/\"\n"));
         // A second save replaces the first, and a configuration without a
         // proxy writes no `proxy` line.
@@ -684,13 +829,16 @@ mod tests {
         assert!(!config.auto);
         assert_eq!(store.load(), Ok(config));
         let source = SourceUrl::parse(SOURCE).unwrap();
-        let config = store.set_source(source.clone(), true).unwrap();
-        assert!(!config.auto && config.developer);
+        let dev = DeveloperMode::named("dev").unwrap();
+        let config = store.set_source(source.clone(), dev.clone()).unwrap();
+        assert!(!config.auto && config.developer == dev);
         assert_eq!(config.source, source);
         assert_eq!(store.load(), Ok(config));
         // A source chosen without `--developer` sets it to false again.
-        let config = store.set_source(SourceUrl::default(), false).unwrap();
-        assert!(!config.developer && !config.auto);
+        let config = store
+            .set_source(SourceUrl::default(), DeveloperMode::Off)
+            .unwrap();
+        assert!(!config.developer.is_on() && !config.auto);
         let config = store.set_auto(true).unwrap();
         assert!(config.auto && config.source == SourceUrl::default());
         // Only the one file is there, besides the folders and the staging
@@ -713,7 +861,7 @@ mod tests {
         write(root, "source = \"https://u@example.test/v1/\"\n", 0o644);
         assert!(store.set_auto(true).is_err());
         assert!(store
-            .set_source(SourceUrl::parse(SOURCE).unwrap(), false)
+            .set_source(SourceUrl::parse(SOURCE).unwrap(), DeveloperMode::Off)
             .is_err());
         assert_eq!(
             fs::read_to_string(config_path(root)).unwrap(),

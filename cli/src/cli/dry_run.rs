@@ -79,6 +79,11 @@ fn action_note(step: &DropletStep) -> String {
 /// `updates_pending` is `true` when a blocked droplet is set aside for
 /// pending system updates, and absent otherwise: the first-boot script reads
 /// it, since an empty `apply` then does not mean there is nothing to apply.
+/// The key `catalog_unavailable` lists the droplets applied from the
+/// catalogue that the plan leaves alone because the catalogue does not serve
+/// them now; it is absent when there are none, so that a machine without a
+/// catalogue has the output it always had. The first-boot script reads only
+/// `apply` and `updates_pending`.
 pub fn dry_run_json(run: &Plan) -> serde_json::Value {
     let mut output = plan_json(&run.result, &run.droplets);
     let updates_pending = run
@@ -113,6 +118,12 @@ pub fn dry_run_json(run: &Plan) -> serde_json::Value {
         );
         if updates_pending {
             map.insert("updates_pending".to_string(), serde_json::Value::Bool(true));
+        }
+        if !run.catalog_unavailable.is_empty() {
+            map.insert(
+                "catalog_unavailable".to_string(),
+                serde_json::json!(run.catalog_unavailable),
+            );
         }
     }
     output
@@ -189,6 +200,17 @@ pub fn plan_lines(run: &Plan) -> Vec<String> {
         }
     }
 
+    if !run.catalog_unavailable.is_empty() {
+        lines.push(String::new());
+        lines.push(format!(
+            "Applied from the catalog, which does not serve them now ({})",
+            run.catalog_unavailable.len()
+        ));
+        for name in &run.catalog_unavailable {
+            lines.push(format!("  {name}"));
+        }
+    }
+
     if !run.result.excluded.is_empty() {
         lines.push(String::new());
         lines.push(format!("Excluded ({})", run.result.excluded.len()));
@@ -230,7 +252,7 @@ pub fn cmd_install_dry_run(
     let system = read.system_facts();
     let state = read.state()?;
     let edition = read.edition()?;
-    let (discovery, _) = read.discover(false)?;
+    let (discovery, _) = read.discover_with_catalog(Some(edition), &state.applied_droplets)?;
     print_issues(&discovery);
     for note in &system.notes {
         eprintln!("{} {}", "!".yellow(), note);
@@ -263,6 +285,9 @@ pub fn cmd_install_dry_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hyprnux_droplet_core::catalog::anchors::Signer;
+    use hyprnux_droplet_core::catalog::index::WithdrawalReason;
+    use hyprnux_droplet_core::catalog::store::Retained;
     use hyprnux_droplet_core::core::discovery::{DiscoveredDroplet, Discovery, DropletSource};
     use hyprnux_droplet_core::core::edition::Edition;
     use hyprnux_droplet_core::core::system::{self, SystemFacts, SystemUpdates};
@@ -317,6 +342,65 @@ mod tests {
             "{}",
             serde_json::to_string_pretty(&actual).unwrap()
         );
+    }
+
+    // A droplet the catalogue withdrew is left out of the plan alone: the dry
+    // run is still made, the droplet has no step, and `excluded` says why.
+    #[test]
+    fn test_dry_run_leaves_out_a_withdrawn_droplet_and_says_why() {
+        let read = camera_options();
+        let (mut found, _) = read.discover(false).unwrap();
+        found.catalog.withdrawn = vec![Retained {
+            signer: Signer::Hyprnux,
+            name: DropletName::new("intel-ipu6-camera".to_string()).unwrap(),
+            below: None,
+            reason: WithdrawalReason::Vulnerable,
+            note: None,
+            replaced_by: None,
+        }];
+        let run = plan_with_updates(
+            &found,
+            &read.hardware().unwrap(),
+            &read.system_facts(),
+            &State::new(),
+            Edition::Community,
+            SystemUpdates::Unknown,
+        )
+        .unwrap();
+
+        assert!(run.steps.is_empty());
+        let json = dry_run_json(&run);
+        assert_eq!(json["apply"], serde_json::json!([]));
+        let excluded = &json["excluded"];
+        assert!(excluded
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "intel-ipu6-camera" && e["reason"] == "Withdrawn"));
+        assert!(json.get("catalog_unavailable").is_none());
+    }
+
+    // The key `catalog_unavailable` is there only when the plan leaves a
+    // droplet applied from the catalogue alone, and then it changes nothing
+    // the first-boot script reads: `apply` and `updates_pending`.
+    #[test]
+    fn test_dry_run_lists_catalog_unavailable_only_when_there_is_one() {
+        let read = camera_options();
+        let mut run = camera_run(&read.system_facts(), &State::new());
+        let before = dry_run_json(&run);
+        let plain = dry_run_lines(&run).join("\n");
+        assert!(before.get("catalog_unavailable").is_none());
+        assert!(!plain.contains("does not serve"), "{plain}");
+
+        run.catalog_unavailable = vec!["from-catalog".to_string()];
+        let json = dry_run_json(&run);
+        let listed = &json["catalog_unavailable"];
+        assert_eq!(listed, &serde_json::json!(["from-catalog"]));
+        assert_eq!(json["apply"], before["apply"]);
+        assert_eq!(json.get("updates_pending"), before.get("updates_pending"));
+        let text = dry_run_lines(&run).join("\n");
+        assert!(text.contains("Applied from the catalog"), "{text}");
+        assert!(text.contains("  from-catalog"), "{text}");
     }
 
     // With system updates pending, the camera droplet adds packages, so the

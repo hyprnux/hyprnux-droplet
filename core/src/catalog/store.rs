@@ -7,8 +7,12 @@
 //!   is current, with the digest of its index, the withdrawals kept from the
 //!   indexes that were admitted, and the floor of each source of indexes;
 //! - `status.json`: what the last admission did, in a closed vocabulary;
-//! - `series/<serial>/index.json` and `index.json.sig`: one folder for each
-//!   admitted index, written whole and never changed;
+//! - `series/<signer>-<serial>/index.json` and `index.json.sig`: one folder
+//!   for each admitted index, written whole and never changed. The folder is
+//!   named by the signer and the serial, because two signers may issue the
+//!   same serial: `official-<serial>`, or `local-<name>-<serial>`. The first
+//!   version named it by the serial alone, and those folders are still read
+//!   (see [`SeriesDir`]);
 //! - `objects/<sha256>`: every manifest and every file the series cite,
 //!   named by their digest and written once.
 //!
@@ -62,7 +66,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use hyprnux_settings_attest::documents::SIGNATURE_CAP;
+use hyprnux_settings_attest::documents::{LocalAnchorName, SIGNATURE_CAP};
 use hyprnux_settings_attest::Digest;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -218,19 +222,37 @@ impl Retained {
         self.name == *name && self.below.is_none_or(|below| version < below)
     }
 
-    /// Whether this withdrawal holds back `version` of `name` when the
-    /// droplet comes from `origin`.
+    /// Whether a droplet that comes from `origin` can be held back by this
+    /// withdrawal at all, whatever its name and version.
     ///
     /// A withdrawal of the official anchor reaches every droplet, the
     /// package's included. One that a local anchor published is a developer's
     /// catalogue talking: it restricts only the droplets that same local
     /// index offers, never a droplet of the package or of the official index.
-    pub fn applies_to(&self, name: &DropletName, version: u32, origin: &Origin) -> bool {
-        let reaches = match &self.signer {
+    pub fn reaches(&self, origin: &Origin) -> bool {
+        match &self.signer {
             Signer::Hyprnux => true,
             local => matches!(origin, Origin::Catalog(signer) if signer == local),
-        };
-        reaches && self.hits(name, version)
+        }
+    }
+
+    /// Whether this withdrawal holds back `version` of `name` when the
+    /// droplet comes from `origin`: it [`reaches`](Retained::reaches) that
+    /// origin and [`hits`](Retained::hits) that version.
+    pub fn applies_to(&self, name: &DropletName, version: u32, origin: &Origin) -> bool {
+        self.reaches(origin) && self.hits(name, version)
+    }
+
+    /// The same withdrawal as an index lists it, which is what the selection
+    /// of a version takes (see [`super::select`]).
+    pub fn to_withdrawal(&self) -> Withdrawal {
+        Withdrawal {
+            name: self.name.clone(),
+            below: self.below,
+            reason: self.reason,
+            note: self.note.clone(),
+            replaced_by: self.replaced_by.clone(),
+        }
     }
 }
 
@@ -414,7 +436,8 @@ pub enum Outcome {
     /// The index was issued in the future: try again later.
     Clock,
     /// The index is signed by a local anchor, a developer's catalogue, and
-    /// the administrator did not choose that catalogue as the source.
+    /// the administrator did not choose that catalogue, and that anchor, as
+    /// the source.
     LocalNotChosen,
     /// The series is not above the floor of its source.
     BelowFloor,
@@ -787,24 +810,45 @@ impl Store {
             .map_err(|error| refuse(&self.shown(STATUS_FILE), format!("not a status: {error}")))
     }
 
-    /// The folder of the series `serial`, opened and checked. `None` when
-    /// the series is not there.
-    pub fn open_series(&self, root: &File, serial: u64) -> Result<Option<File>, StoreError> {
+    /// The folder of the series `serial` of `signer`, opened and checked,
+    /// with the name it was found under. `None` when the series is not
+    /// there.
+    ///
+    /// A folder written by the first version, named by the serial alone, is
+    /// read when the one named by the signer is not there: it is the series
+    /// of whichever signer was active then, and nothing here has to know
+    /// which, because the caller checks the index against the digest of the
+    /// pointer and the signature against the signer the pointer names. It is
+    /// not migrated by a copy: the next admission publishes its series under
+    /// the new name, and the cleanup removes the old folder as it removes any
+    /// other series that is no longer needed.
+    pub fn open_series(
+        &self,
+        root: &File,
+        signer: &Signer,
+        serial: u64,
+    ) -> Result<Option<(File, SeriesDir)>, StoreError> {
         let Some(series) = self.open_sub(root, SERIES_DIR, SERIES_DIR)? else {
             return Ok(None);
         };
-        let name = series_name(serial);
-        self.open_sub(&series, &name, &format!("{SERIES_DIR}/{name}"))
+        for dir in [SeriesDir::of(signer, serial), SeriesDir::Legacy(serial)] {
+            let name = dir.name();
+            let label = format!("{SERIES_DIR}/{name}");
+            if let Some(open) = self.open_sub(&series, &name, &label)? {
+                return Ok(Some((open, dir)));
+            }
+        }
+        Ok(None)
     }
 
-    /// The index and the signature of the open series folder `series`, each
-    /// read once and bounded.
+    /// The index and the signature of the open series folder `series`, which
+    /// is `dir`, each read once and bounded.
     pub fn read_series(
         &self,
         series: &File,
-        serial: u64,
+        dir: &SeriesDir,
     ) -> Result<(Vec<u8>, Vec<u8>), StoreError> {
-        let label = format!("{SERIES_DIR}/{}", series_name(serial));
+        let label = format!("{SERIES_DIR}/{}", dir.name());
         let missing = |name: &str| refuse(&self.shown(&format!("{label}/{name}")), "missing");
         let index = self
             .read_in(series, INDEX_FILE, &label, MAX_INDEX_BYTES as u64)?
@@ -848,8 +892,8 @@ impl Store {
     /// the pointer: the objects first, then the series folder whole, then
     /// the pointer by one rename. `previous` is the pointer being replaced.
     ///
-    /// A series folder of that number that is already there and that
-    /// `previous` does not name is the leftover of a cut admission: it is
+    /// A series folder of that signer and number that is already there and
+    /// that `previous` does not name is the leftover of a cut admission: it is
     /// removed, if no reader holds it, and the publication tried again. One
     /// that `previous` names is never touched.
     pub fn publish(
@@ -860,7 +904,7 @@ impl Store {
         previous: Option<&Pointer>,
         pointer: &Pointer,
     ) -> Result<(), StoreError> {
-        let name = series_name(pointer.serial);
+        let name = SeriesDir::of(&pointer.anchor, pointer.serial).name();
         let label = format!("{SERIES_DIR}/{name}");
         let shown = self.shown(&label);
         staging
@@ -886,7 +930,9 @@ impl Store {
         match rename_noreplace(&from, &to) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                if previous.is_some_and(|held| held.serial == pointer.serial) {
+                if previous.is_some_and(|held| {
+                    held.anchor == pointer.anchor && held.serial == pointer.serial
+                }) {
                     return Err(refuse(&shown, "it is the series the pointer names"));
                 }
                 if !self.remove_series(&staging.shared_series, &name)? {
@@ -939,10 +985,15 @@ impl Store {
     /// when an index or a manifest that is there cannot be read or parsed: a
     /// store that cannot say what it needs must not remove anything on that
     /// account.
-    fn cited(&self, root: &File, series: Option<&File>, kept: &[u64]) -> Option<BTreeSet<Digest>> {
+    fn cited(
+        &self,
+        root: &File,
+        series: Option<&File>,
+        kept: &[SeriesDir],
+    ) -> Option<BTreeSet<Digest>> {
         let mut found = BTreeSet::new();
-        for serial in kept {
-            let name = series_name(*serial);
+        for dir in kept {
+            let name = dir.name();
             let dir = self.open_sub(series?, &name, &name).ok()??;
             let bytes = self
                 .read_in(&dir, INDEX_FILE, &name, MAX_INDEX_BYTES as u64)
@@ -992,31 +1043,36 @@ impl Store {
         }
         let pointer = self.read_pointer(root)?;
         let series = self.open_sub(root, SERIES_DIR, SERIES_DIR)?;
-        let mut present: Vec<u64> = Vec::new();
+        let mut present: Vec<SeriesDir> = Vec::new();
         if let Some(dir) = &series {
             let names = list_dir(dir).map_err(failed(&shown, "listing the series"))?;
             present.extend(
                 names
                     .iter()
                     .filter_map(|n| n.to_str())
-                    .filter_map(parse_series_name),
+                    .filter_map(SeriesDir::parse),
             );
         }
-        present.sort_unstable();
-        present.reverse();
-        let newest = pointer.as_ref().map(|held| held.serial);
-        let before = newest.and_then(|top| present.iter().copied().find(|s| *s < top));
-        let mut kept: Vec<u64> = Vec::new();
-        for serial in present {
-            let wanted = Some(serial) == newest || Some(serial) == before;
+        present.sort_unstable_by_key(|dir| std::cmp::Reverse(dir.serial()));
+        // The most recent series below the current one, whoever signed it.
+        let before = pointer.as_ref().and_then(|held| {
+            present
+                .iter()
+                .find(|dir| dir.serial() < held.serial)
+                .cloned()
+        });
+        let mut kept: Vec<SeriesDir> = Vec::new();
+        for dir in present {
+            let current = pointer.as_ref().is_some_and(|held| dir.is_named_by(held));
+            let wanted = current || Some(&dir) == before.as_ref();
             let removed = match &series {
-                Some(dir) if !wanted => self.remove_series(dir, &series_name(serial))?,
+                Some(parent) if !wanted => self.remove_series(parent, &dir.name())?,
                 _ => false,
             };
             if removed {
                 done.series += 1;
             } else {
-                kept.push(serial);
+                kept.push(dir);
             }
         }
 
@@ -1044,16 +1100,77 @@ impl Store {
     }
 }
 
-/// The name of the folder of a series: its serial in decimal.
-pub fn series_name(serial: u64) -> String {
-    serial.to_string()
+/// The folder of one series in the store.
+///
+/// A serial is only unique among the indexes of one signer: the official
+/// signer and a local one may each issue the same number, and a folder named
+/// by the number alone would let one replace the other. The folder is
+/// therefore named by the signer, then the serial: `official-1790000100`, or
+/// `local-dev-1790000100` for the local anchor `dev` (the name of a local
+/// anchor holds no more than lowercase letters, digits and dashes, and a
+/// serial holds no dash, so the last dash always separates them).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeriesDir {
+    /// A folder named by the serial alone, as the first version of the store
+    /// wrote it. It is read, never written, and the cleanup removes it once
+    /// it is no longer one of the two series that are kept.
+    Legacy(u64),
+    /// The series `serial` of the signer.
+    Signed(Signer, u64),
 }
 
-/// The serial a folder name stands for, when it is the canonical decimal of
-/// a number: no sign, no leading zero, nothing else.
-pub fn parse_series_name(name: &str) -> Option<u64> {
-    let serial: u64 = name.parse().ok()?;
-    (series_name(serial) == name).then_some(serial)
+impl SeriesDir {
+    /// The folder of the series `serial` of `signer`.
+    pub fn of(signer: &Signer, serial: u64) -> Self {
+        Self::Signed(signer.clone(), serial)
+    }
+
+    /// The name of the folder. A serial is written in decimal.
+    pub fn name(&self) -> String {
+        match self {
+            Self::Legacy(serial) => serial.to_string(),
+            Self::Signed(Signer::Hyprnux, serial) => format!("official-{serial}"),
+            Self::Signed(Signer::Local(name), serial) => format!("local-{name}-{serial}"),
+        }
+    }
+
+    /// The folder a name stands for, when the name is exactly what
+    /// [`SeriesDir::name`] writes: a canonical decimal serial (no sign, no
+    /// leading zero), after nothing or after a signer and a dash. Any other
+    /// name is not a series of this store.
+    pub fn parse(name: &str) -> Option<Self> {
+        let canonical = |text: &str| {
+            let serial: u64 = text.parse().ok()?;
+            (serial.to_string() == text).then_some(serial)
+        };
+        if let Some(serial) = canonical(name) {
+            return Some(Self::Legacy(serial));
+        }
+        let (signer, serial) = name.rsplit_once('-')?;
+        let serial = canonical(serial)?;
+        if signer == "official" {
+            return Some(Self::Signed(Signer::Hyprnux, serial));
+        }
+        let local = LocalAnchorName::parse(signer.strip_prefix("local-")?).ok()?;
+        Some(Self::Signed(Signer::Local(local), serial))
+    }
+
+    /// The serial of the series.
+    pub fn serial(&self) -> u64 {
+        match self {
+            Self::Legacy(serial) | Self::Signed(_, serial) => *serial,
+        }
+    }
+
+    /// Whether this folder is the one `pointer` names. A folder named by the
+    /// serial alone stands for the signer the pointer names, as
+    /// [`Store::open_series`] reads it.
+    fn is_named_by(&self, pointer: &Pointer) -> bool {
+        match self {
+            Self::Legacy(serial) => *serial == pointer.serial,
+            Self::Signed(signer, serial) => *signer == pointer.anchor && *serial == pointer.serial,
+        }
+    }
 }
 
 /// A series being built: a work area in the root of the store, with the
@@ -1298,9 +1415,30 @@ mod tests {
     }
 
     #[test]
-    fn test_series_names_are_canonical_decimals() {
-        assert_eq!(series_name(1_790_000_000), "1790000000");
-        assert_eq!(parse_series_name("1790000000"), Some(1_790_000_000));
+    fn test_series_names_say_the_signer_and_a_canonical_decimal() {
+        let official = SeriesDir::of(&Signer::Hyprnux, 1_790_000_000);
+        assert_eq!(official.name(), "official-1790000000");
+        let dev = SeriesDir::of(&local("dev-1"), 1_790_000_000);
+        assert_eq!(dev.name(), "local-dev-1-1790000000");
+        for dir in [
+            official,
+            dev,
+            SeriesDir::of(&local("official"), 0),
+            SeriesDir::Legacy(1_790_000_000),
+        ] {
+            assert_eq!(SeriesDir::parse(&dir.name()), Some(dir.clone()), "{dir:?}");
+        }
+        // Two signers with the same serial never share a folder.
+        let first = SeriesDir::of(&Signer::Hyprnux, 7);
+        let second = SeriesDir::of(&local("dev"), 7);
+        assert_ne!(first.name(), second.name());
+        assert_ne!(first.name(), SeriesDir::Legacy(7).name());
+        // The name of the first version, the serial alone, is still read.
+        assert_eq!(
+            SeriesDir::parse("1790000000"),
+            Some(SeriesDir::Legacy(1_790_000_000))
+        );
+        assert_eq!(SeriesDir::parse("0"), Some(SeriesDir::Legacy(0)));
         for bad in [
             "",
             "01",
@@ -1310,10 +1448,24 @@ mod tests {
             "0x1",
             "1e3",
             "99999999999999999999",
+            "official",
+            "official-",
+            "official-01",
+            "official--1",
+            "official-+1",
+            "official-1-1",
+            "hyprnux-1",
+            "local-1",
+            "local--1",
+            "local-Dev-1",
+            "local-dev",
+            "local-dev-",
+            "local-dev-01",
+            "local-a b-1",
+            "dev-1",
         ] {
-            assert_eq!(parse_series_name(bad), None, "{bad:?}");
+            assert_eq!(SeriesDir::parse(bad), None, "{bad:?}");
         }
-        assert_eq!(parse_series_name("0"), Some(0));
     }
 
     #[test]
@@ -1443,6 +1595,26 @@ mod tests {
         let other_name = DropletName::new("other".to_string()).unwrap();
         assert!(!dev.applies_to(&other_name, 1, &from_dev));
         assert!(dev.hits(&name, 9) && !dev.hits(&other_name, 9));
+    }
+
+    #[test]
+    fn test_reaches_ignores_the_droplet_and_the_withdrawal_converts_back() {
+        let official = retained(Signer::Hyprnux, "thing", Some(3));
+        let dev = retained(local("dev"), "thing", None);
+        let from_dev = Origin::Catalog(local("dev"));
+        assert!(official.reaches(&Origin::Package));
+        assert!(official.reaches(&from_dev));
+        assert!(dev.reaches(&from_dev));
+        assert!(!dev.reaches(&Origin::Package));
+        assert!(!dev.reaches(&Origin::Catalog(Signer::Hyprnux)));
+        // What an index would list: same droplet, bound, reason and text.
+        let listed = official.to_withdrawal();
+        assert_eq!(listed.name, official.name);
+        assert_eq!(listed.below, Some(3));
+        assert_eq!(listed.reason, official.reason);
+        assert_eq!(listed.note, official.note);
+        assert_eq!(listed.replaced_by, official.replaced_by);
+        assert_eq!(Retained::from_index(&Signer::Hyprnux, &listed), official);
     }
 
     #[test]
@@ -1588,7 +1760,7 @@ mod tests {
             .unwrap();
         // The work area is gone; the store holds the new state only.
         assert!(!area.exists());
-        let series = bench.store.root().join("series/1790000100");
+        let series = bench.store.root().join("series/official-1790000100");
         assert_eq!(fs::read(series.join("index.json")).unwrap(), b"index");
         assert_eq!(
             fs::read(series.join("index.json.sig")).unwrap(),
@@ -1597,7 +1769,7 @@ mod tests {
         let stored = bench.store.root().join(format!("objects/{object}"));
         assert_eq!(fs::read(stored).unwrap(), b"object");
         assert_eq!(bench.store.read_pointer(&root).unwrap(), Some(next));
-        for entry in ["pointer.json", "series/1790000100/index.json"] {
+        for entry in ["pointer.json", "series/official-1790000100/index.json"] {
             let mode = fs::metadata(bench.store.root().join(entry)).unwrap().mode();
             assert_eq!(mode & 0o7777, 0o644, "{entry}");
         }
@@ -1621,7 +1793,10 @@ mod tests {
             bench.store.publish(&root, &lock, staging, previous, &next)
         };
         publish(b"first", None).unwrap();
-        let series = bench.store.root().join("series/1790000100/index.json");
+        let series = bench
+            .store
+            .root()
+            .join("series/official-1790000100/index.json");
         // The pointer names the series: it is never replaced.
         match publish(b"second", Some(&next)) {
             Err(StoreError::Refused { why, .. }) => assert!(why.contains("names"), "{why}"),
@@ -1632,9 +1807,9 @@ mod tests {
         publish(b"third", None).unwrap();
         assert_eq!(fs::read(&series).unwrap(), b"third");
         // A leftover that a reader holds is not touched.
-        let held = bench
+        let (held, _) = bench
             .store
-            .open_series(&root, 1_790_000_100)
+            .open_series(&root, &Signer::Hyprnux, 1_790_000_100)
             .unwrap()
             .unwrap();
         let reader = SeriesLock::shared(&held).unwrap();
@@ -1646,6 +1821,99 @@ mod tests {
         drop(reader);
         publish(b"fifth", None).unwrap();
         assert_eq!(fs::read(&series).unwrap(), b"fifth");
+    }
+
+    // A serial is only unique among the indexes of one signer: a local
+    // anchor that issues the serial the official signer issued has a folder of
+    // its own, and the folder of the other is never replaced nor read for it.
+    #[test]
+    fn test_two_signers_with_one_serial_have_two_folders() {
+        let bench = bench();
+        let root = bench.store.ensure().unwrap();
+        let lock = bench.store.lock(&root).unwrap();
+        let publish = |bytes: &[u8], next: &Pointer, previous: Option<&Pointer>| {
+            let mut staging = bench.store.begin(&root, &lock).unwrap();
+            staging.put_index(bytes, b"signature").unwrap();
+            bench.store.publish(&root, &lock, staging, previous, next)
+        };
+        let serial = 1_790_000_100;
+        let official_pointer = pointer(Signer::Hyprnux, serial);
+        publish(b"official", &official_pointer, None).unwrap();
+        let dev_pointer = pointer(local("dev"), serial);
+        publish(b"dev", &dev_pointer, Some(&official_pointer)).unwrap();
+        let series = bench.store.root().join("series");
+        assert_eq!(
+            names(&series),
+            ["local-dev-1790000100", "official-1790000100"]
+        );
+        for (signer, text) in [(Signer::Hyprnux, "official"), (local("dev"), "dev")] {
+            let (dir, found) = bench
+                .store
+                .open_series(&root, &signer, serial)
+                .unwrap()
+                .unwrap();
+            assert_eq!(found, SeriesDir::of(&signer, serial));
+            let (index, _) = bench.store.read_series(&dir, &found).unwrap();
+            assert_eq!(index, text.as_bytes());
+        }
+        assert!(bench
+            .store
+            .open_series(&root, &local("other"), serial)
+            .unwrap()
+            .is_none());
+        // The pointer names the series of the local signer: the folder of the
+        // official one with the same serial is not the one it names.
+        match publish(b"again", &dev_pointer, Some(&dev_pointer)) {
+            Err(StoreError::Refused { why, .. }) => assert!(why.contains("names"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        let done = bench.store.cleanup(&root, &lock, &[]).unwrap();
+        assert_eq!(done.series, 1);
+        assert_eq!(names(&series), ["local-dev-1790000100"]);
+    }
+
+    // The first version named a folder by the serial alone. Such a folder is
+    // still read, and the series that replace it are named by the signer: the
+    // old folder is kept as the series before the current one, then removed.
+    #[test]
+    fn test_a_folder_named_by_the_serial_alone_is_still_read() {
+        let bench = bench();
+        let root = bench.store.ensure().unwrap();
+        let lock = bench.store.lock(&root).unwrap();
+        let publish = |bytes: &[u8], next: &Pointer, previous: Option<&Pointer>| {
+            let mut staging = bench.store.begin(&root, &lock).unwrap();
+            staging.put_index(bytes, b"signature").unwrap();
+            bench.store.publish(&root, &lock, staging, previous, next)
+        };
+        let old = pointer(Signer::Hyprnux, 1_790_000_100);
+        publish(b"legacy", &old, None).unwrap();
+        let series = bench.store.root().join("series");
+        fs::rename(
+            series.join("official-1790000100"),
+            series.join("1790000100"),
+        )
+        .unwrap();
+        let (dir, found) = bench
+            .store
+            .open_series(&root, &Signer::Hyprnux, 1_790_000_100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found, SeriesDir::Legacy(1_790_000_100));
+        assert_eq!(bench.store.read_series(&dir, &found).unwrap().0, b"legacy");
+        drop(dir);
+        assert_eq!(bench.store.cleanup(&root, &lock, &[]).unwrap().series, 0);
+        assert_eq!(names(&series), ["1790000100"]);
+        let next = pointer(Signer::Hyprnux, 1_790_000_200);
+        publish(b"next", &next, Some(&old)).unwrap();
+        assert_eq!(bench.store.cleanup(&root, &lock, &[]).unwrap().series, 0);
+        assert_eq!(names(&series), ["1790000100", "official-1790000200"]);
+        let last = pointer(Signer::Hyprnux, 1_790_000_300);
+        publish(b"last", &last, Some(&next)).unwrap();
+        assert_eq!(bench.store.cleanup(&root, &lock, &[]).unwrap().series, 1);
+        assert_eq!(
+            names(&series),
+            ["official-1790000200", "official-1790000300"]
+        );
     }
 
     #[test]
@@ -1841,7 +2109,7 @@ mod tests {
         let root = bench.store.open().unwrap().unwrap();
         assert_eq!(
             names(&bench.store.root().join("series")),
-            [(admit_serial(30)).to_string(), admit_serial(40).to_string()]
+            [official(admit_serial(30)), official(admit_serial(40))]
         );
         let pointer = bench.store.read_pointer(&root).unwrap().unwrap();
         assert_eq!(pointer.serial, admit_serial(40));
@@ -1863,6 +2131,11 @@ mod tests {
 
     fn admit_serial(at: i64) -> u64 {
         u64::try_from(crate::catalog::build::test_support::T0 + at).unwrap()
+    }
+
+    /// The folder the official signer's series `serial` is published under.
+    fn official(serial: u64) -> String {
+        SeriesDir::of(&Signer::Hyprnux, serial).name()
     }
 
     #[test]
@@ -1891,9 +2164,9 @@ mod tests {
         let first = admitted(&bench, 1, 10, &[]);
         admitted(&bench, 2, 20, &[]);
         let root = bench.store.open().unwrap().unwrap();
-        let old = bench
+        let (old, _) = bench
             .store
-            .open_series(&root, admit_serial(10))
+            .open_series(&root, &Signer::Hyprnux, admit_serial(10))
             .unwrap()
             .unwrap();
         let reader = SeriesLock::shared(&old).unwrap();
@@ -1903,9 +2176,9 @@ mod tests {
         assert_eq!(
             series,
             [
-                admit_serial(10).to_string(),
-                admit_serial(30).to_string(),
-                admit_serial(40).to_string()
+                official(admit_serial(10)),
+                official(admit_serial(30)),
+                official(admit_serial(40))
             ]
         );
         // What the held series cites stays with it.
@@ -1941,7 +2214,7 @@ mod tests {
         let index = bench
             .store
             .root()
-            .join(format!("series/{}/index.json", admit_serial(10)));
+            .join(format!("series/{}/index.json", official(admit_serial(10))));
         fs::write(&index, b"broken").unwrap();
         let lock = bench.store.lock(&root).unwrap();
         let before = names(&bench.store.root().join("objects"));

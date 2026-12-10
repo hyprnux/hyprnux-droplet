@@ -348,6 +348,7 @@ pub fn execute(command: Commands, dry_run: bool, json: bool) -> anyhow::Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hyprnux_droplet_core::catalog::config::DeveloperMode;
     use std::path::PathBuf;
 
     // `install --dry-run` needs no root; a real `install` does.
@@ -488,19 +489,21 @@ mod tests {
             "source",
             "https://example.test/c/",
             "--developer",
+            "dev-1",
         ]) {
             Ok(Commands::Catalog {
                 action: CatalogCommands::Source(args),
             }) => {
                 assert_eq!(args.url.as_str(), "https://example.test/c/");
-                assert!(args.developer);
+                let signer = args.developer.as_ref().and_then(DeveloperMode::signer);
+                assert_eq!(signer.map(ToString::to_string), Some("dev-1".to_string()));
             }
             _ => panic!("source not parsed"),
         }
         match parse(&["catalog", "source", "https://example.test/c/"]) {
             Ok(Commands::Catalog {
                 action: CatalogCommands::Source(args),
-            }) => assert!(!args.developer),
+            }) => assert_eq!(args.developer, None),
             _ => panic!("source not parsed"),
         }
         match parse(&["catalog", "fetch", "--force"]) {
@@ -544,6 +547,14 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad:?} accepted");
         }
+        // `--developer` takes the name of a local anchor, and only that.
+        let url = "https://example.test/c/";
+        assert!(parse(&["catalog", "source", url, "--developer"]).is_err());
+        for bad in ["", "Dev", "a b", "-dev", "local:dev", "dev\n"] {
+            let line = ["catalog", "source", url, "--developer", bad];
+            assert!(parse(&line).is_err(), "{bad:?} accepted");
+        }
+        assert!(parse(&["catalog", "source", url, "--developer", "dev"]).is_ok());
     }
 
     // A second admission exits with its own code, and only that failure does.

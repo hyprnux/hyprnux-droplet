@@ -12,6 +12,8 @@
 use std::path::Path;
 
 use colored::Colorize;
+use hyprnux_droplet_core::catalog::overlay::{lay_over_system, system_block};
+use hyprnux_droplet_core::catalog::reader::CatalogRead;
 use hyprnux_droplet_core::core::devices;
 use hyprnux_droplet_core::core::discovery::{
     discover, install_sources_for, Discovery, DropletSource,
@@ -56,14 +58,17 @@ pub(super) fn collect(
     // updates shows the same code here.
     let updates = read.updates();
     let scan = devices::scan(root);
-    let found = discover_droplets(read)?;
+    let (found, catalog) = discover_droplets(read, edition, state)?;
     print_issues(&found);
     for note in &system.notes {
         eprintln!("{} {}", "!".yellow(), note);
     }
-    Ok(inventory::assemble(
-        edition, &hardware, &scan, &found, &system, state, updates,
-    ))
+    let mut inventory =
+        inventory::assemble(edition, &hardware, &scan, &found, &system, state, updates);
+    // The block of the catalogue is a view of the store as it was read just
+    // now, so it is set here, where the read is, and not by the assembly.
+    inventory.catalog = catalog.as_ref().and_then(system_block);
+    Ok(inventory)
 }
 
 /// The droplets the inventory talks about. A read flag moves the read, as for
@@ -73,17 +78,28 @@ pub(super) fn collect(
 /// repos.yaml), so a droplet the inventory calls available is one `install`
 /// would apply. A git cache is never read: the engine no longer installs from
 /// one.
-fn discover_droplets(read: &ReadOptions) -> anyhow::Result<Discovery> {
+///
+/// With no read flag the catalogue of the machine is laid over what the
+/// sources found, as it is for an install, and what the store said comes
+/// back for the `catalog` block. With a read flag there is none: the store
+/// is the machine's, not the tree's.
+fn discover_droplets(
+    read: &ReadOptions,
+    edition: Edition,
+    state: &State,
+) -> anyhow::Result<(Discovery, Option<CatalogRead>)> {
     if read.is_set() {
         let (mut specs, _) = read.sources(false)?;
         specs.retain(|spec| !matches!(spec.source, DropletSource::Git { .. }));
-        return Ok(discover(&specs));
+        return Ok((discover(&specs), None));
     }
     let (local, warning) = RepoConfig::for_real_install();
     if let Some(warning) = warning {
         eprintln!("{} {}", "!".yellow(), warning);
     }
-    Ok(discover(&install_sources_for(local.as_ref())))
+    let found = discover(&install_sources_for(local.as_ref()));
+    let laid = lay_over_system(found, edition, &state.applied_droplets);
+    Ok((laid.discovery, Some(laid.read)))
 }
 
 /// The word of a closed value as the JSON spells it.

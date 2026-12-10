@@ -51,10 +51,12 @@
 //! never allowed to speak for the project:
 //!
 //! - it becomes the active series only when the administrator chose that
-//!   catalogue as the source ([`AdmitRequest::accept_local`]), never by a
-//!   plain fetch. Once its signature is verified and its signer is a local
-//!   anchor, an admission that was not told so ends with `local-not-chosen`:
-//!   nothing is written but the status, and no floor is touched;
+//!   catalogue as the source and named its signer
+//!   ([`AdmitRequest::accept_local`]), never by a plain fetch. Only the local
+//!   anchor of that exact name counts: once its signature is verified and
+//!   its signer is any other local anchor, or none was named, an admission
+//!   ends with `local-not-chosen`: nothing is written but the status, and no
+//!   floor is touched;
 //! - its withdrawals restrict only the droplets that same local index
 //!   offers. They never touch a droplet of the package, nor one of the
 //!   official index;
@@ -85,7 +87,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use hyprnux_policy::attestation::GpgvRunner;
-use hyprnux_settings_attest::documents::SIGNATURE_CAP;
+use hyprnux_settings_attest::documents::{LocalAnchorName, SIGNATURE_CAP};
 use hyprnux_settings_attest::ids::UnixTime;
 use hyprnux_settings_attest::{Digest, Timestamp};
 use thiserror::Error;
@@ -273,7 +275,7 @@ impl Fetched {
 }
 
 /// What one admission is given.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct AdmitRequest<'a> {
     /// The store to fill.
     pub store: &'a Store,
@@ -293,12 +295,14 @@ pub struct AdmitRequest<'a> {
     pub pinned: &'a [Digest],
     /// Where the copy of the status goes, when it goes anywhere.
     pub status_copy: Option<&'a OperationWriter>,
-    /// `true` only when the administrator chose a developer catalogue as the
-    /// source: an index signed by a local anchor may then become the active
-    /// series. The command reads it from `catalog.toml`, where only
-    /// `catalog source --developer` writes it, so that a plain fetch never
-    /// admits such an index.
-    pub accept_local: bool,
+    /// The one local anchor whose index may become the active series, set
+    /// only when the administrator chose a developer catalogue as the source
+    /// and named its signer. The command reads it from `catalog.toml`, where
+    /// only `catalog source --developer NAME` writes it, so that a plain
+    /// fetch never admits such an index. An index signed by any other local
+    /// anchor is `local-not-chosen`, and so is every one when this is
+    /// `None`.
+    pub accept_local: Option<LocalAnchorName>,
 }
 
 /// What one admission did. The texts here are for the journal: none of them
@@ -501,7 +505,11 @@ fn proceed(
         } => return Err(Ended::new(Outcome::Stale, "the index is expired")),
         Checked::Verified(signed) => signed,
     };
-    if matches!(signed.signer, Signer::Local(_)) && !request.accept_local {
+    let chosen = match &signed.signer {
+        Signer::Hyprnux => true,
+        Signer::Local(name) => request.accept_local.as_ref() == Some(name),
+    };
+    if !chosen {
         return Err(Ended::new(
             Outcome::LocalNotChosen,
             format!(
@@ -705,7 +713,7 @@ pub(crate) mod test_support {
     use crate::catalog::build::test_support::{build_in, put, ship, T0};
     use crate::catalog::layout::{index_path, OBJECTS_DIR};
     use hyprnux_policy::attestation::{GpgvError, GpgvOutput, GpgvRequest};
-    use hyprnux_settings_attest::documents::{AnchorKey, LocalAnchorName};
+    use hyprnux_settings_attest::documents::AnchorKey;
     use hyprnux_settings_attest::ids::Fingerprint;
     use std::cell::Cell;
     use std::fs::{self, Permissions};
@@ -748,6 +756,17 @@ pub(crate) mod test_support {
         }
     }
 
+    /// [`anchors`], and a second local anchor, `other`, with the pair (E, F).
+    pub fn anchors_with_other(floor: u64) -> Anchors {
+        let mut found = anchors(floor);
+        found.anchors.push(Anchor {
+            signer: Signer::Local(LocalAnchorName::parse("other").unwrap()),
+            keyring: b"other-keyring".to_vec(),
+            keys: vec![key('E', 'F')],
+        });
+        found
+    }
+
     /// A `gpgv` that gives a fixed answer.
     pub struct FakeGpgv(pub Result<GpgvOutput, GpgvError>);
 
@@ -774,6 +793,11 @@ pub(crate) mod test_support {
         /// The developer's local signer, `local:dev`.
         pub fn developer() -> Self {
             Self::signed_by('C', 'D')
+        }
+
+        /// The second local signer, `local:other`.
+        pub fn other_developer() -> Self {
+            Self::signed_by('E', 'F')
         }
 
         /// A signature that does not verify.
@@ -928,13 +952,13 @@ pub(crate) mod test_support {
                 now: UnixTime(now),
                 pinned,
                 status_copy: Some(&self.run),
-                accept_local: false,
+                accept_local: None,
             }
         }
 
-        /// [`Bench::request`] once the administrator chose a developer
-        /// catalogue as the source: an index signed by a local anchor may
-        /// be admitted.
+        /// [`Bench::request`] once the administrator chose the developer
+        /// catalogue of the local anchor `dev` as the source: an index it
+        /// signed may be admitted.
         pub fn request_local<'a>(
             &'a self,
             runner: &'a dyn GpgvRunner,
@@ -943,7 +967,7 @@ pub(crate) mod test_support {
             pinned: &'a [Digest],
         ) -> AdmitRequest<'a> {
             AdmitRequest {
-                accept_local: true,
+                accept_local: Some(LocalAnchorName::parse("dev").unwrap()),
                 ..self.request(runner, anchors, now, pinned)
             }
         }
@@ -965,7 +989,9 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{admitted, anchors, Bench, FakeGpgv, Staged, SIGNATURE};
+    use super::test_support::{
+        admitted, anchors, anchors_with_other, Bench, FakeGpgv, Staged, SIGNATURE,
+    };
     use super::*;
     use crate::catalog::build::test_support::{put, T0};
     use crate::catalog::store::{Origin, POINTER_FILE, STATUS_FILE};
@@ -1066,7 +1092,7 @@ mod tests {
         assert_eq!(report.reason, None);
         assert!(report.notes.is_empty(), "{:?}", report.notes);
 
-        let series = format!("series/{}", staged.serial);
+        let series = format!("series/official-{}", staged.serial);
         let index = fs::read(bench.store_path(&format!("{series}/index.json"))).unwrap();
         assert_eq!(index, staged.index);
         let signature = fs::read(bench.store_path(&format!("{series}/index.json.sig"))).unwrap();
@@ -1396,6 +1422,39 @@ mod tests {
         assert_eq!(pointer.withdrawn.len(), 1);
         assert_eq!(pointer.withdrawn[0].signer, dev());
         assert_eq!(status_of(&bench).outcome, Outcome::Admitted);
+    }
+
+    // The administrator names the one local anchor that signs the catalogue
+    // chosen as the source. Another local anchor that signed an index the
+    // source serves is a signer nobody chose: nothing is written but the
+    // status, and the floor of that anchor stays where it was.
+    #[test]
+    fn test_a_local_index_is_admitted_only_from_the_anchor_that_was_named() {
+        let bench = Bench::new("admit-");
+        let anchors = anchors_with_other(0);
+        let first = admitted(&bench, 1, 10, &[]);
+        let before = pointer_of(&bench).unwrap();
+        let objects = Bench::names(&bench.store_path("objects"));
+        bench.stage(2, 20, "");
+        let other = FakeGpgv::other_developer();
+        let report = run_local(&bench, &other, &anchors, T0 + 80);
+        assert_eq!(report.outcome, Outcome::LocalNotChosen, "{report:?}");
+        assert_eq!(pointer_of(&bench).unwrap(), before);
+        assert_eq!(before.floors.get("local:other"), None);
+        assert_eq!(Bench::names(&bench.store_path("objects")), objects);
+        assert_eq!(status_of(&bench).serial, Some(first.serial));
+        // With no signer named, no local anchor goes in.
+        let report = run(&bench, &other, &anchors, T0 + 80);
+        assert_eq!(report.outcome, Outcome::LocalNotChosen, "{report:?}");
+        let report = run(&bench, &FakeGpgv::developer(), &anchors, T0 + 80);
+        assert_eq!(report.outcome, Outcome::LocalNotChosen, "{report:?}");
+        assert_eq!(pointer_of(&bench).unwrap(), before);
+        // The named anchor still goes in, and only its floor is raised.
+        let report = run_local(&bench, &FakeGpgv::developer(), &anchors, T0 + 80);
+        assert_eq!(report.outcome, Outcome::Admitted, "{report:?}");
+        let pointer = pointer_of(&bench).unwrap();
+        assert_eq!(pointer.anchor, dev());
+        assert_eq!(pointer.floors.get("local:other"), None);
     }
 
     #[test]
@@ -1806,7 +1865,7 @@ mod tests {
         let work = format!(".new-{}", "a".repeat(32));
         fs::create_dir(bench.store_path(&work)).unwrap();
         fs::write(bench.store_path(&format!("{work}/half")), b"half").unwrap();
-        let orphan = bench.store_path("series/1790009999");
+        let orphan = bench.store_path("series/official-1790009999");
         fs::create_dir(&orphan).unwrap();
         fs::write(orphan.join("index.json"), b"half").unwrap();
         let second = bench.stage(2, 20, "");
@@ -1819,7 +1878,10 @@ mod tests {
         assert!(!orphan.exists());
         assert_eq!(
             Bench::names(&bench.store_path("series")),
-            [(second.serial - 10).to_string(), second.serial.to_string()]
+            [
+                format!("official-{}", second.serial - 10),
+                format!("official-{}", second.serial)
+            ]
         );
     }
 

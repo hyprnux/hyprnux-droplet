@@ -9,17 +9,19 @@
 //!   signature, then every digest. Both follow intermediate links without
 //!   checking their owners, so they are for the user who publishes and
 //!   refuse to run as root;
-//! - `catalog fetch` (no root, never asks for it) asks the source for the
-//!   files of the current publication and leaves them in the fetch folder,
-//!   then prints one word: the result. It always exits 0 once the word is
+//! - `catalog fetch` (no root, never asks for it, and refuses to run as root
+//!   like the two above: its unit runs as a user of its own) asks the source
+//!   for the files of the current publication and leaves them in the fetch
+//!   folder, then prints one word: the result. It always exits 0 once the word is
 //!   written, because a day without network is a result, not a failure of
 //!   the unit. It starts nothing but `gpgv`, and `curl` through the core;
 //! - `catalog admit` (root) takes what the unprivileged fetch left behind
 //!   into the store: it checks everything again, writes the series and the
 //!   status, and prints the outcome as one word. A second run while one is
 //!   going exits with code 21 and changes nothing. It takes an index of a
-//!   local signer only when `catalog.toml` says `developer = true`;
-//! - `catalog auto on|off` and `catalog source URL [--developer]` (root)
+//!   local signer only when `catalog.toml` says `developer = "local:NAME"`
+//!   and the index is signed by the local anchor of that name;
+//! - `catalog auto on|off` and `catalog source URL [--developer NAME]` (root)
 //!   write `/etc/hyprnux/droplets/catalog.toml`, and nothing else;
 //! - `catalog refresh` (root) is what "Check now" does without the Settings
 //!   app: it starts the fetch unit and waits for it, starts the admission
@@ -50,14 +52,16 @@ use hyprnux_droplet_core::catalog::build::{
     self, BuildRequest, Promotion, UnixTime, WITHDRAWN_FILE_NAME,
 };
 use hyprnux_droplet_core::catalog::check::{self, AnchorSource, CheckRequest, SystemGpgv};
-use hyprnux_droplet_core::catalog::config::{CatalogConfig, ConfigStore, SourceUrl};
+use hyprnux_droplet_core::catalog::config::{CatalogConfig, ConfigStore, DeveloperMode, SourceUrl};
 use hyprnux_droplet_core::catalog::curl::Curl;
 use hyprnux_droplet_core::catalog::fetch::{self, FetchRequest};
+use hyprnux_droplet_core::catalog::load::pinned_objects;
 use hyprnux_droplet_core::catalog::store::{CatalogStatus, Outcome, Store, StoreError};
 use hyprnux_droplet_core::catalog::units::{self, Systemctl};
 use hyprnux_droplet_core::core::discovery::Trust;
 use hyprnux_droplet_core::core::edition::Edition;
 use hyprnux_droplet_core::engine::operation::OperationWriter;
+use hyprnux_droplet_core::engine::state::State;
 use hyprnux_droplet_core::DropletError;
 
 use super::{CatalogBusy, CatalogCommands};
@@ -129,10 +133,11 @@ pub struct SourceArgs {
     /// The base URL of a publication: https, a host, a path ending with a slash
     #[arg(value_name = "URL")]
     pub url: SourceUrl,
-    /// The source is a developer's catalogue: an index signed by a local
-    /// anchor may be admitted. The signature stays the only rule
-    #[arg(long)]
-    pub developer: bool,
+    /// The source is a developer's catalogue, signed by the local anchor
+    /// called NAME: an index signed by that anchor, and by no other local
+    /// one, may be admitted. The signature stays the only rule
+    #[arg(long, value_name = "NAME", value_parser = DeveloperMode::named)]
+    pub developer: Option<DeveloperMode>,
 }
 
 pub fn cmd_catalog(action: CatalogCommands, json: bool) -> anyhow::Result<()> {
@@ -140,7 +145,7 @@ pub fn cmd_catalog(action: CatalogCommands, json: bool) -> anyhow::Result<()> {
         CatalogCommands::Build(args) => cmd_build(&args, crate::is_root()),
         CatalogCommands::Check(args) => cmd_check(&args, crate::is_root()),
         CatalogCommands::Admit => cmd_admit(),
-        CatalogCommands::Fetch(args) => cmd_fetch(&args),
+        CatalogCommands::Fetch(args) => cmd_fetch(&args, crate::is_root()),
         CatalogCommands::Auto { state } => cmd_auto(state),
         CatalogCommands::Source(args) => cmd_source(&args),
         CatalogCommands::Refresh => cmd_refresh(),
@@ -159,9 +164,12 @@ fn now() -> anyhow::Result<UnixTime> {
 
 /// The publisher's verbs (`build`, `check`) follow intermediate links without
 /// checking who owns them: they are tools for the release person running as
-/// themselves, never for root. With an effective uid of 0 they refuse on one
-/// line, before anything is read or written. `as_root` is that test, given by
-/// the caller so that the tests need not run as root.
+/// themselves, never for root. The fetch is the same, since it only refuses a
+/// link as the last part of a name: it belongs to the user of its unit, whose
+/// folder is theirs alone, and run by hand as root over a folder that someone
+/// else changed it could write outside it. With an effective uid of 0 they
+/// refuse on one line, before anything is read or written. `as_root` is that
+/// test, given by the caller so that the tests need not run as root.
 fn refuse_root(verb: &str, as_root: bool) -> anyhow::Result<()> {
     if as_root {
         return Err(anyhow!(
@@ -241,6 +249,20 @@ fn cmd_admit() -> anyhow::Result<()> {
     let anchors = check::load_anchors(&AnchorSource::System);
     let edition = machine_edition()?;
     let writer = OperationWriter::system();
+    // What is applied from the catalogue keeps its manifest and its files
+    // through the cleanup of this pass, so that a droplet left partial can
+    // still be repaired from its own copy. A state that cannot be read keeps
+    // nothing more than the series the store holds anyway.
+    let pinned = match State::load() {
+        Ok(state) => pinned_objects(&store, &state.applied_droplets),
+        Err(error) => {
+            eprintln!(
+                "warning: the applied droplets could not be read, so the cleanup keeps \
+                 no object for them: {error}"
+            );
+            Vec::new()
+        }
+    };
     let report = admit::admit(&AdmitRequest {
         store: &store,
         fetch: &fetch,
@@ -248,12 +270,12 @@ fn cmd_admit() -> anyhow::Result<()> {
         anchors: &anchors,
         edition,
         now: now()?,
-        pinned: &[],
+        pinned: &pinned,
         status_copy: Some(&writer),
-        // Only a source chosen with `--developer` says true; with no file,
-        // or one that cannot be read, an index of a local signer is never
-        // taken.
-        accept_local: config.developer,
+        // Only a source chosen with `--developer NAME` names a signer; with
+        // no file, or one that cannot be read, or the old form that names
+        // nobody, an index of a local signer is never taken.
+        accept_local: config.developer.signer().cloned(),
     });
     let report = match report {
         Ok(report) => report,
@@ -295,8 +317,10 @@ fn config_or_default(store: &ConfigStore) -> CatalogConfig {
 /// printed and written in the fetch folder, and the exit code is 0 whatever
 /// the word: only a folder that cannot be written fails. A configuration that
 /// cannot be read makes the pass say `off`, with its one line on the error
-/// stream; so does an automatic search that is off, unless `--force`.
-fn cmd_fetch(args: &FetchArgs) -> anyhow::Result<()> {
+/// stream; so does an automatic search that is off, unless `--force`. Run as
+/// root it refuses first, before anything is read.
+fn cmd_fetch(args: &FetchArgs, as_root: bool) -> anyhow::Result<()> {
+    refuse_root("fetch", as_root)?;
     let config = match ConfigStore::system().load() {
         Ok(config) => Some(config),
         Err(error) => {
@@ -378,20 +402,26 @@ fn cmd_auto(state: AutoState) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `catalog source URL [--developer]`: writes the two keys and keeps the
-/// rest. The URL was checked by clap, as a `SourceUrl`.
+/// `catalog source URL [--developer NAME]`: writes the two keys and keeps the
+/// rest. The URL and the name were checked by clap, as a `SourceUrl` and the
+/// name of a local anchor; without `--developer` the key is written `false`.
 fn cmd_source(args: &SourceArgs) -> anyhow::Result<()> {
-    let config = ConfigStore::system().set_source(args.url.clone(), args.developer)?;
+    let developer = args.developer.clone().unwrap_or_default();
+    let config = ConfigStore::system().set_source(args.url.clone(), developer)?;
     println!("{}", source_line(&config));
     Ok(())
 }
 
-/// The line `catalog source` prints, and the status shows.
+/// The line `catalog source` prints, and the status shows. The old form of
+/// the key, `developer = true`, names no signer, and the line says that no
+/// local index is admitted for it.
 fn source_line(config: &CatalogConfig) -> String {
-    let kind = if config.developer {
-        " (developer's catalogue)"
-    } else {
-        ""
+    let kind = match &config.developer {
+        DeveloperMode::Off => String::new(),
+        DeveloperMode::Unnamed => {
+            " (developer's catalogue, no signer named: no local index is admitted)".to_string()
+        }
+        DeveloperMode::Signer(name) => format!(" (developer's catalogue, signer local:{name})"),
     };
     format!("source {}{kind}", config.source)
 }
@@ -498,7 +528,8 @@ fn status_json(
         "config": {
             "auto": config.auto,
             "source": config.source.as_str(),
-            "developer": config.developer,
+            "developer": config.developer.is_on(),
+            "developer_signer": config.developer.signer().map(|name| format!("local:{name}")),
             "proxy": config.proxy.as_ref().map(|proxy| proxy.as_str().to_string()),
         },
     }))
@@ -656,10 +687,10 @@ mod tests {
         assert!(error.contains("v1/latest"), "{error}");
     }
 
-    // The publisher's verbs follow links without owner checks: with an
-    // effective uid of 0 they refuse on one line, before anything is read or
-    // written. The flag is the one the command passes, so the test needs no
-    // root.
+    // The publisher's verbs follow links without owner checks, and the fetch
+    // is run by the user of its unit: with an effective uid of 0 they refuse
+    // on one line, before anything is read or written. The flag is the one
+    // the command passes, so the test needs no root.
     #[test]
     fn test_build_and_check_refuse_to_run_as_root() {
         let tmp = scratch("catalog-cli-");
@@ -688,6 +719,21 @@ mod tests {
         assert!(!error.contains("v1/latest"), "{error}");
         let error = cmd_check(&missing, false).unwrap_err().to_string();
         assert!(error.contains("v1/latest"), "{error}");
+        // The fetch refuses the same way, before it reads the configuration
+        // or the store of the system (the test could not run as a user
+        // otherwise).
+        let error = cmd_fetch(&FetchArgs { force: true }, true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("fetch"), "{error}");
+        assert!(error.contains("root"), "{error}");
+        assert!(!error.contains('\n'), "{error:?}");
+        let source = include_str!("catalog.rs");
+        let code = source.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+        let body = code.split("fn cmd_fetch(").nth(1).unwrap();
+        let refused = body.find("refuse_root(\"fetch\", as_root)?;").unwrap();
+        assert!(refused < body.find("ConfigStore::system()").unwrap());
+        assert!(code.contains("cmd_fetch(&args, crate::is_root())"));
     }
 
     // The fetch and the admission read the edition of the machine in one
@@ -755,7 +801,7 @@ mod tests {
         // refresh alone.
         assert_eq!(code.matches("units::refresh(").count(), 1);
         assert!(code.contains("units::refresh(&Systemctl::system(), &Store::system())"));
-        assert!(code.contains("accept_local: config.developer,"));
+        assert!(code.contains("accept_local: config.developer.signer().cloned(),"));
         assert!(!code.contains("accept_local: true"));
     }
 
@@ -808,7 +854,7 @@ mod tests {
         let custom = CatalogConfig {
             auto: false,
             source: "https://example.test/c/".parse().unwrap(),
-            developer: true,
+            developer: DeveloperMode::named("dev").unwrap(),
             proxy: Some(ProxyUrl::parse("http://proxy.example.test:3128/").unwrap()),
         };
         let invalid = last(Outcome::Invalid, Some("malformed"));
@@ -816,9 +862,19 @@ mod tests {
         assert_eq!(lines[0], "Catalogue: invalid");
         assert_eq!(lines[1], "Reason: malformed");
         assert!(lines.contains(&"Automatic search: off".to_string()));
-        assert!(
-            lines.contains(&"source https://example.test/c/ (developer's catalogue)".to_string())
-        );
+        assert!(lines.contains(&format!(
+            "source {} (developer's catalogue, signer local:dev)",
+            custom.source
+        )));
+        // The old form of the key names nobody, and the status says so.
+        let old = CatalogConfig {
+            developer: DeveloperMode::Unnamed,
+            ..custom
+        };
+        let said = source_line(&old);
+        assert!(said.contains("developer's catalogue"), "{said}");
+        assert!(said.contains("no signer named"), "{said}");
+        assert!(said.contains("no local index is admitted"), "{said}");
         assert_eq!(
             lines.last().map(String::as_str),
             Some("Proxy: http://proxy.example.test:3128/")
@@ -839,9 +895,24 @@ mod tests {
         assert_eq!(known["last_status"]["outcome"], "admitted");
         assert_eq!(known["config"]["auto"], true);
         assert_eq!(known["config"]["developer"], false);
+        assert!(known["config"]["developer_signer"].is_null());
         assert_eq!(known["config"]["source"], config.source.as_str());
         assert!(known["config"]["proxy"].is_null());
         assert!(known["reason"].is_null());
+        let named = CatalogConfig {
+            developer: DeveloperMode::named("dev").unwrap(),
+            ..CatalogConfig::default()
+        };
+        let named = status_json(&named, None, None).unwrap();
+        assert_eq!(named["config"]["developer"], true);
+        assert_eq!(named["config"]["developer_signer"], "local:dev");
+        let old = CatalogConfig {
+            developer: DeveloperMode::Unnamed,
+            ..CatalogConfig::default()
+        };
+        let old = status_json(&old, None, None).unwrap();
+        assert_eq!(old["config"]["developer"], true);
+        assert!(old["config"]["developer_signer"].is_null());
         let unknown = status_json(&config, None, None).unwrap();
         assert_eq!(unknown["state"], "never-checked");
         for key in [
