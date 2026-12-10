@@ -3142,8 +3142,9 @@ mod tests {
         let bench = Bench::new("inventory-catalog-");
         admitted(&bench, 3, 0, &[]);
         let config = CatalogConfig::default();
-        let read =
-            |runner: &FakeGpgv| read_catalog(&bench.store, runner, &anchors(0), UnixTime(T0 + 120));
+        let read = |runner: &FakeGpgv| {
+            read_catalog(&bench.store, runner, &anchors(0), UnixTime(T0 + 120), None)
+        };
 
         let held = read(&FakeGpgv::official());
         let verified = catalog_block(&held, None, &config).unwrap();
@@ -3172,6 +3173,7 @@ mod tests {
             &FakeGpgv::official(),
             &anchors(0),
             UnixTime(T0 + 50 * DAY_SECONDS),
+            None,
         );
         let stale = catalog_block(&late, None, &config).unwrap();
         assert_eq!(stale.state, CatalogState::Stale);

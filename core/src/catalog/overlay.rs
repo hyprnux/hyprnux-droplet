@@ -7,10 +7,10 @@
 //! is that one call, so that no command has a variant of its own.
 //!
 //! [`overlay`] reads nothing it is not given: the store, the runner of the
-//! signature check, the anchors, the clock, the edition, the records of what
-//! is applied and the withdrawals the package ships all come from the
-//! caller, which is how the tests give their own. [`lay_over_system`] gives
-//! it the ones of the running system.
+//! signature check, the anchors, the local anchor the configuration chooses,
+//! the clock, the edition, the records of what is applied and the withdrawals
+//! the package ships all come from the caller, which is how the tests give
+//! their own. [`lay_over_system`] gives it the ones of the running system.
 //!
 //! Nothing here fails. A store that is absent, unreadable, stale, invalid or
 //! without an anchor, and a droplet that cannot be read from it, each leave
@@ -23,6 +23,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hyprnux_policy::attestation::GpgvRunner;
+use hyprnux_settings_attest::documents::LocalAnchorName;
 use hyprnux_settings_attest::ids::UnixTime;
 
 use super::anchors::Anchors;
@@ -47,6 +48,11 @@ pub struct OverlayRequest<'a> {
     pub runner: &'a dyn GpgvRunner,
     /// The anchors the index is checked against, read now.
     pub anchors: &'a Anchors,
+    /// The local anchor the configuration chooses for a developer's
+    /// catalogue, when it names one: a series signed by any other local
+    /// anchor is not read, so that a series admitted while the developer's
+    /// catalogue was on stops serving once it is turned off or renamed.
+    pub chosen: Option<&'a LocalAnchorName>,
     /// The time now: the core reads no clock of its own here.
     pub now: UnixTime,
     /// The edition of the machine.
@@ -72,7 +78,13 @@ pub struct Overlaid {
 /// the store the droplets found come back as they were, but for the
 /// withdrawals the package ships, which hold whatever the store says.
 pub fn overlay(found: Discovery, request: &OverlayRequest<'_>) -> Overlaid {
-    let read = read_catalog(request.store, request.runner, request.anchors, request.now);
+    let read = read_catalog(
+        request.store,
+        request.runner,
+        request.anchors,
+        request.now,
+        request.chosen,
+    );
     let loaded = load(&LoadRequest {
         store: request.store,
         read: &read,
@@ -92,7 +104,9 @@ pub fn overlay(found: Discovery, request: &OverlayRequest<'_>) -> Overlaid {
 /// on the discovery and no withdrawal.
 ///
 /// A clock that cannot be read is the time zero: an index issued after it is
-/// then stale, which keeps the repairs and refuses everything new.
+/// then stale, which keeps the repairs and refuses everything new. A
+/// configuration that cannot be read chooses no local anchor, so that a
+/// series of the developer's is not believed on a guess.
 pub fn lay_over_system(
     mut found: Discovery,
     edition: Edition,
@@ -108,12 +122,14 @@ pub fn lay_over_system(
     found.issues.extend(issue);
     let store = Store::system();
     let anchors = load_anchors(&AnchorSource::System);
+    let config = ConfigStore::system().load().unwrap_or_default();
     overlay(
         found,
         &OverlayRequest {
             store: &store,
             runner: &SystemGpgv,
             anchors: &anchors,
+            chosen: config.developer.signer(),
             now: clock(),
             edition,
             applied,
@@ -252,6 +268,7 @@ mod tests {
             &FakeGpgv::official(),
             &anchors(0),
             UnixTime(T0 + 120),
+            None,
         );
         let signed = read.signed.unwrap();
         let listed = signed.index.droplet(&thing()).unwrap();
@@ -292,6 +309,7 @@ mod tests {
                 store: &bench.store,
                 runner: &runner,
                 anchors: &held,
+                chosen: None,
                 now: UnixTime(now),
                 edition: Edition::Community,
                 applied: &state.applied_droplets,
@@ -413,6 +431,159 @@ mod tests {
         }
     }
 
+    // A droplet laid down from a series that a local anchor signed is
+    // repaired from it only while the configuration chooses that anchor. With
+    // the developer's catalogue off, or naming another anchor, the series is
+    // not read, the droplet has no candidate and no step, and the plan lists
+    // it as unavailable.
+    #[test]
+    fn test_a_local_series_serves_only_while_its_anchor_is_chosen() {
+        let bench = Bench::new("catalog-overlay-");
+        bench.stage(3, 0, "");
+        let runner = FakeGpgv::developer();
+        let held = anchors(0);
+        let request = bench.request_local(&runner, &held, T0 + 60, &[]);
+        crate::catalog::admit::admit(&request).unwrap();
+        let dev = LocalAnchorName::parse("dev").unwrap();
+        let other = LocalAnchorName::parse("other").unwrap();
+        let now = UnixTime(T0 + 120);
+        let read = read_catalog(&bench.store, &runner, &held, now, Some(&dev));
+        let signed = read.signed.unwrap();
+        let listed = signed.index.droplet(&thing()).unwrap();
+        let pin = listed.versions[0].manifest.as_str().to_string();
+
+        for (chosen, serves) in [(Some(&dev), true), (None, false), (Some(&other), false)] {
+            let mut state = State::new();
+            state.add_droplet(record(DropletStatus::Partial, Some(pin.as_str())));
+            let found = Discovery {
+                droplets: vec![packaged(2)],
+                ..Discovery::default()
+            };
+            let overlaid = overlay(
+                found,
+                &OverlayRequest {
+                    store: &bench.store,
+                    runner: &runner,
+                    anchors: &held,
+                    chosen,
+                    now,
+                    edition: Edition::Community,
+                    applied: &state.applied_droplets,
+                    shipped: &[],
+                },
+            );
+            let run = plan(
+                &overlaid.discovery,
+                &machine(),
+                &facts(),
+                &state,
+                Edition::Community,
+            )
+            .unwrap();
+            let case = format!("{chosen:?}");
+            if serves {
+                assert_eq!(overlaid.read.state, IndexState::Verified, "{case}");
+                let repair = (DropletAction::Repair, "catalog".to_string(), 3, Some(3));
+                assert_eq!(steps_of(&run), [repair], "{case}");
+                assert!(run.catalog_unavailable.is_empty(), "{case}");
+            } else {
+                assert_eq!(overlaid.read.state, IndexState::Invalid, "{case}");
+                assert_eq!(overlaid.read.reason, Some("local-not-chosen"), "{case}");
+                assert!(overlaid.discovery.catalog.laid_down.is_empty(), "{case}");
+                assert!(run.steps.is_empty(), "{case}: {:?}", run.steps);
+                assert_eq!(run.catalog_unavailable, ["thing"], "{case}");
+            }
+        }
+    }
+
+    // An index that no longer lists the version applied, only an older one,
+    // never takes a record laid down from the catalogue down to it, whatever
+    // the package ships next to it: no step, and the plan says the droplet is
+    // unavailable.
+    #[test]
+    fn test_an_index_that_lost_the_version_applied_gives_no_downgrade() {
+        let record_at_4 = |pin: &str| {
+            let mut found = record(DropletStatus::Applied, Some(pin));
+            found.version = 4;
+            found
+        };
+        for index in [Index::Verified, Index::Stale] {
+            for package in [2, 4, 5] {
+                let (run, _) = planned(index, record_at_4, package);
+                let case = format!("{index:?} package v{package}");
+                assert!(run.steps.is_empty(), "{case}: {:?}", run.steps);
+                assert!(run.already_applied.is_empty(), "{case}");
+                assert_eq!(run.catalog_unavailable, ["thing"], "{case}");
+            }
+        }
+    }
+
+    // A copy of the same version as the whole record but of another manifest
+    // than the one it pins is not the copy it came from: it repairs nothing,
+    // and the plan lists the droplet as unavailable.
+    #[test]
+    fn test_a_copy_of_another_manifest_is_not_the_one_the_record_came_from() {
+        let other_pin = "1".repeat(64);
+        let record_of_other = |_: &str| record(DropletStatus::Applied, Some(other_pin.as_str()));
+        let (run, overlaid) = planned(Index::Verified, record_of_other, 2);
+        assert_eq!(overlaid.read.state, IndexState::Verified);
+        assert!(overlaid.discovery.catalog.laid_down.is_empty());
+        assert!(run.steps.is_empty(), "{:?}", run.steps);
+        assert!(run.already_applied.is_empty());
+        assert_eq!(run.catalog_unavailable, ["thing"]);
+    }
+
+    // A withdrawal in force that names the version applied is the one way
+    // down: the index offers no copy of that version, the package copy is
+    // held back as well, and the droplet is neither lowered nor listed as
+    // unavailable, since it never reaches the plan.
+    #[test]
+    fn test_a_withdrawal_of_the_version_applied_leaves_the_droplet_out() {
+        let bench = Bench::new("catalog-overlay-");
+        bench.stage(3, 0, "- name: thing\n  below: 5\n  reason: broken\n");
+        let runner = FakeGpgv::official();
+        let held = anchors(0);
+        let request = bench.request(&runner, &held, T0 + 60, &[]);
+        crate::catalog::admit::admit(&request).unwrap();
+        let pin = manifest_pin(&bench);
+        let mut state = State::new();
+        let mut applied = record(DropletStatus::Applied, Some(pin.as_str()));
+        applied.version = 4;
+        state.add_droplet(applied);
+        let found = Discovery {
+            droplets: vec![packaged(2)],
+            ..Discovery::default()
+        };
+        let overlaid = overlay(
+            found,
+            &OverlayRequest {
+                store: &bench.store,
+                runner: &runner,
+                anchors: &held,
+                chosen: None,
+                now: UnixTime(T0 + 120),
+                edition: Edition::Community,
+                applied: &state.applied_droplets,
+                shipped: &[],
+            },
+        );
+        let run = plan(
+            &overlaid.discovery,
+            &machine(),
+            &facts(),
+            &state,
+            Edition::Community,
+        )
+        .unwrap();
+
+        assert_eq!(overlaid.read.state, IndexState::Verified);
+        assert_eq!(overlaid.discovery.catalog.withdrawn.len(), 1);
+        assert_eq!(overlaid.discovery.catalog.notes[&thing()], "withdrawn");
+        assert!(run.steps.is_empty(), "{:?}", run.steps);
+        assert!(run.already_applied.is_empty());
+        assert!(run.catalog_unavailable.is_empty());
+    }
+
     // With nothing usable in the store, the discovery comes back as it was
     // and the read says why.
     #[test]
@@ -428,6 +599,7 @@ mod tests {
                 store: &bench.store,
                 runner: &FakeGpgv::official(),
                 anchors: &anchors(0),
+                chosen: None,
                 now: UnixTime(T0 + 120),
                 edition: Edition::Community,
                 applied: &[],

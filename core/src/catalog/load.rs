@@ -354,6 +354,7 @@ mod tests {
     use crate::catalog::store::Outcome;
     use crate::core::droplet::DROPLET_FORMAT;
     use crate::engine::install::prepare;
+    use hyprnux_settings_attest::documents::LocalAnchorName;
     use hyprnux_settings_attest::ids::{UnixTime, DAY_SECONDS};
     use hyprnux_settings_attest::{to_canonical, Timestamp};
     use serde_json::json;
@@ -600,7 +601,7 @@ mod tests {
 
     fn read_at(bench: &Bench, now: i64) -> CatalogRead {
         let runner = FakeGpgv::official();
-        read_catalog(&bench.store, &runner, &anchors(0), UnixTime(now))
+        read_catalog(&bench.store, &runner, &anchors(0), UnixTime(now), None)
     }
 
     fn load_with(
@@ -726,7 +727,14 @@ mod tests {
         let runner = FakeGpgv::developer();
         let request = bench.request_local(&runner, &anchors, T0 + 60, &[]);
         assert_eq!(admit(&request).unwrap().outcome, Outcome::Admitted);
-        let read = read_catalog(&bench.store, &runner, &anchors, UnixTime(T0 + 120));
+        let dev = LocalAnchorName::parse("dev").unwrap();
+        let read = read_catalog(
+            &bench.store,
+            &runner,
+            &anchors,
+            UnixTime(T0 + 120),
+            Some(&dev),
+        );
         assert_eq!(read.state, State::Verified);
         let signer = |text: &str| Signer::parse(text).unwrap();
 
@@ -792,7 +800,7 @@ mod tests {
 
         admit_official(&bench, 3, "- name: thing\n  reason: broken\n");
         let runner = FakeGpgv::refusing();
-        let invalid = read_catalog(&bench.store, &runner, &anchors(0), UnixTime(T0 + 120));
+        let invalid = read_catalog(&bench.store, &runner, &anchors(0), UnixTime(T0 + 120), None);
         assert_eq!(invalid.state, State::Invalid);
         let found = load_with(&bench, &invalid, &[], &shipped);
         assert!(found.droplets.is_empty());
@@ -805,7 +813,7 @@ mod tests {
             ignored: Vec::new(),
         };
         let runner = FakeGpgv::official();
-        let unanchored = read_catalog(&bench.store, &runner, &none, UnixTime(T0 + 120));
+        let unanchored = read_catalog(&bench.store, &runner, &none, UnixTime(T0 + 120), None);
         assert_eq!(unanchored.state, State::NoAnchor);
         assert!(load_with(&bench, &unanchored, &[], &[]).droplets.is_empty());
 

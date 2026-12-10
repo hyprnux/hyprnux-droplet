@@ -14,11 +14,16 @@
 //! A record laid down from the catalogue is only ever moved by the catalogue:
 //! when the copy in force is not a catalogue copy, the droplet has no step
 //! and is listed in [`Plan::catalog_unavailable`], and a catalogue copy that
-//! is not the one the record came from repairs nothing. A withdrawn droplet
-//! never reaches the plan, so it is never installed, upgraded or removed by it.
+//! is not the one the record came from repairs nothing. A catalogue copy
+//! older than the record does not take it down either: a step down needs a
+//! withdrawal in force that names the version applied, never just an index
+//! that no longer lists it. A withdrawn droplet never reaches the plan, so it
+//! is never installed, upgraded or removed by it.
 
+use std::cmp::Ordering;
 use std::collections::HashSet;
 
+use crate::catalog::store::Origin;
 use crate::core::compat::{repair_packages, runs_pacman_install};
 use crate::core::discovery::{CatalogLayer, DiscoveredDroplet, Discovery, DropletSource};
 use crate::core::droplet::Droplet;
@@ -53,10 +58,13 @@ pub struct FileStep {
 /// nothing recorded is an install; a record that is not whole is a repair;
 /// a whole record of another version than the copy shipped is an upgrade or
 /// a downgrade, whichever way the versions go (the shipped copy is the one
-/// that counts). A whole record of the same version has no step, unless its
-/// DKMS module is not built for a bootable kernel of its series and one of its
-/// `*-dkms` packages is installed: that is a repair which installs those
-/// packages again and touches nothing else (no patch, file or record).
+/// that counts; for a record laid down from the catalogue, the plan lets a
+/// copy lower than the record through only when a withdrawal names the
+/// version applied, see [`Plan::catalog_unavailable`]). A whole record of the
+/// same version has no step, unless its DKMS module is not built for a
+/// bootable kernel of its series and one of its `*-dkms` packages is
+/// installed: that is a repair which installs those packages again and
+/// touches nothing else (no patch, file or record).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropletAction {
     Install,
@@ -138,9 +146,10 @@ pub struct Plan {
     /// with packages.
     pub packages_known: bool,
     /// Droplets recorded as laid down from the catalogue whose copy in force
-    /// is not a catalogue copy, or not the one the record came from: they
-    /// have no step, whatever the copy in force would call for, and are
-    /// never removed. Empty without a catalogue.
+    /// is not a catalogue copy, or not the one the record came from, or is a
+    /// catalogue copy older than the record that no withdrawal in force
+    /// explains: they have no step, whatever the copy in force would call
+    /// for, and are never removed. Empty without a catalogue.
     pub catalog_unavailable: Vec<String>,
 }
 
@@ -164,9 +173,11 @@ enum Gate {
 /// any other source gets no step from it (no downgrade, no repair, no
 /// upgrade). A partial one is repaired only from the catalogue copy of the
 /// same version and of the same manifest it pins; with no pin, only under a
-/// verified index (not a stale one) at an equal version. A record of another
-/// origin is moved by any copy, as always, and a stale index lets the
-/// catalogue copy repair and nothing else.
+/// verified index (not a stale one) at an equal version. A whole one is moved
+/// up by a newer catalogue copy, and by none that is older: an index that
+/// stopped listing the version applied does not take the machine down (see
+/// [`moves_whole`]). A record of another origin is moved by any copy, as
+/// always, and a stale index lets the catalogue copy repair and nothing else.
 fn catalog_gate(
     recorded: Option<&AppliedDroplet>,
     found: &DiscoveredDroplet,
@@ -181,12 +192,12 @@ fn catalog_gate(
         };
     }
     let repair_only = layer.repair_only.contains(&found.droplet.name);
-    if let Some(record) = from_catalog.filter(|r| r.status == DropletStatus::Partial) {
-        let same_copy = match record.source_sha256.as_deref() {
-            Some(pin) => found.source_sha256() == Some(pin),
-            None => !repair_only,
+    if let Some(record) = from_catalog {
+        let held = match record.status {
+            DropletStatus::Partial => mends_partial(record, found, repair_only),
+            DropletStatus::Applied => moves_whole(record, found, layer),
         };
-        if !same_copy || record.version != found.droplet.version.as_u32() {
+        if !held {
             return Gate::Closed;
         }
     }
@@ -195,6 +206,52 @@ fn catalog_gate(
     } else {
         Gate::Open
     }
+}
+
+/// Whether the copy `found` is the one `record` pins: the same manifest. A
+/// record that pins none, which an older engine wrote, is matched by
+/// `unpinned`.
+fn is_pinned_copy(record: &AppliedDroplet, found: &DiscoveredDroplet, unpinned: bool) -> bool {
+    match record.source_sha256.as_deref() {
+        Some(pin) => found.source_sha256() == Some(pin),
+        None => unpinned,
+    }
+}
+
+/// Whether the catalogue copy `found` may repair the partial `record`: it is
+/// the same copy (the manifest the record pins, or with no pin a verified
+/// index, not a stale one) and the same version.
+fn mends_partial(record: &AppliedDroplet, found: &DiscoveredDroplet, repair_only: bool) -> bool {
+    is_pinned_copy(record, found, !repair_only) && record.version == found.droplet.version.as_u32()
+}
+
+/// Whether the catalogue copy `found` may move the whole `record` that was
+/// laid down from the catalogue. A newer copy may, which is an upgrade. A copy
+/// of the same version may only as the copy the record pins, so that nothing
+/// is repaired from a manifest the record does not come from. An older copy
+/// may not: the catalogue not offering the version applied any more says
+/// nothing against it, and a step down comes only from a withdrawal in force
+/// that names that version, never from the index alone.
+fn moves_whole(record: &AppliedDroplet, found: &DiscoveredDroplet, layer: &CatalogLayer) -> bool {
+    match found.droplet.version.as_u32().cmp(&record.version) {
+        Ordering::Greater => true,
+        Ordering::Equal => is_pinned_copy(record, found, true),
+        Ordering::Less => applied_is_withdrawn(record, layer),
+    }
+}
+
+/// Whether a withdrawal in force holds back the version `record` applied. The
+/// record came from the catalogue, so a withdrawal of the signer of the
+/// series the store holds reaches it, like the official ones do.
+fn applied_is_withdrawn(record: &AppliedDroplet, layer: &CatalogLayer) -> bool {
+    let origin = match &layer.signer {
+        Some(signer) => Origin::Catalog(signer.clone()),
+        None => Origin::Package,
+    };
+    layer
+        .withdrawn
+        .iter()
+        .any(|held| held.applies_to(&record.name, record.version, &origin))
 }
 
 /// Whether the plan gives the droplet `found`, the copy in force, no step
@@ -1703,5 +1760,122 @@ mod tests {
 
         assert_eq!(catalog_gate(None, &pkg, &fresh), Gate::Open);
         assert_eq!(catalog_gate(None, &cat, &stale), Gate::RepairOnly);
+    }
+
+    // A whole record laid down from the catalogue is not taken down by a
+    // catalogue copy older than it, whether the index is fresh or stale and
+    // whether the record pins a manifest or not: the gate is closed. Only a
+    // withdrawal in force that names the version applied lets that copy
+    // through. A newer copy is an upgrade, and a copy of the same version is
+    // trusted only as the one the record pins.
+    #[test]
+    fn test_the_gate_of_a_whole_record_never_steps_down_without_a_withdrawal() {
+        let cat = |version| from_catalog(pkg_droplet("thing", version, ""));
+        let fresh = CatalogLayer::default();
+        let mut stale = CatalogLayer::default();
+        stale.repair_only.insert(dn("thing"));
+        let digits = "0".repeat(64);
+        let pin = Some(digits.as_str());
+        let rec = |version, pin| catalog_record("thing", version, pin, DropletStatus::Applied);
+        let withdrawing = |below| CatalogLayer {
+            withdrawn: vec![Retained {
+                below,
+                ..withdrawn("thing")
+            }],
+            ..CatalogLayer::default()
+        };
+
+        // Older than the record: closed, with a pin or without, stale or not.
+        check_gate(rec(4, None), &cat(3), &fresh, Gate::Closed);
+        check_gate(rec(4, pin), &cat(3), &fresh, Gate::Closed);
+        check_gate(rec(4, None), &cat(3), &stale, Gate::Closed);
+        // A newer copy is an upgrade, and a stale index only repairs.
+        check_gate(rec(4, None), &cat(5), &fresh, Gate::Open);
+        check_gate(rec(4, pin), &cat(5), &fresh, Gate::Open);
+        check_gate(rec(4, None), &cat(5), &stale, Gate::RepairOnly);
+        // The same version: any copy for a record that pins none, and the
+        // copy that has the pin otherwise (this one has no manifest at all).
+        check_gate(rec(4, None), &cat(4), &fresh, Gate::Open);
+        check_gate(rec(4, None), &cat(4), &stale, Gate::RepairOnly);
+        check_gate(rec(4, pin), &cat(4), &fresh, Gate::Closed);
+        // A withdrawal in force that names the version applied lets the
+        // older copy through, as before; one that stops below it does not.
+        check_gate(rec(4, None), &cat(3), &withdrawing(None), Gate::Open);
+        check_gate(rec(4, None), &cat(3), &withdrawing(Some(5)), Gate::Open);
+        check_gate(rec(4, None), &cat(3), &withdrawing(Some(4)), Gate::Closed);
+    }
+
+    // A catalogue that no longer offers the version applied, only an older
+    // one, gives the plan no downgrade: the droplet has no step, is not said
+    // to be applied, and is listed as unavailable.
+    #[test]
+    fn test_a_catalog_series_without_the_version_applied_gives_no_downgrade() {
+        let found = Discovery {
+            droplets: vec![from_catalog(pkg_droplet("thing", 3, ""))],
+            ..Default::default()
+        };
+        let mut state = State::new();
+        state.add_droplet(catalog_record("thing", 4, None, DropletStatus::Applied));
+        let planned = plan_of_discovery(&found, &state);
+
+        assert!(planned.steps.is_empty(), "{:?}", planned.steps);
+        assert!(planned.already_applied.is_empty());
+        assert_eq!(planned.catalog_unavailable, ["thing"]);
+    }
+
+    // A whole record whose DKMS module is not built is repaired only from the
+    // copy it pins: a catalogue copy of the same version that is another
+    // manifest gets no repair step and the droplet is listed as unavailable,
+    // while a record that pins nothing, which an older engine wrote, keeps its
+    // repair.
+    #[test]
+    fn test_a_whole_record_is_repaired_only_from_the_copy_it_pins() {
+        let found = Discovery {
+            droplets: vec![from_catalog(dkms_droplet())],
+            ..Default::default()
+        };
+        let system = kernel_facts("7.3.6-arch1-2", "");
+        let digits = "1".repeat(64);
+        let run_with = |pin| {
+            let mut state = State::new();
+            state.add_droplet(catalog_record("cam", 1, pin, DropletStatus::Applied));
+            plan(&found, &no_hardware(), &system, &state, Edition::Community).unwrap()
+        };
+
+        let other_copy = run_with(Some(digits.as_str()));
+        assert!(other_copy.steps.is_empty(), "{:?}", other_copy.steps);
+        assert!(other_copy.already_applied.is_empty());
+        assert_eq!(other_copy.catalog_unavailable, ["cam"]);
+
+        let unpinned = run_with(None);
+        assert_eq!(steps(&unpinned), vec!["cam"]);
+        assert_eq!(unpinned.steps[0].action, DropletAction::Repair);
+        assert!(unpinned.catalog_unavailable.is_empty());
+    }
+
+    // The same index with a withdrawal of the version applied, below a bound
+    // that names it: the withdrawal path, in which the droplet is left out of
+    // the plan, so that nothing is lowered, applied or listed as unavailable.
+    #[test]
+    fn test_a_withdrawal_of_the_version_applied_takes_the_withdrawal_path() {
+        let found = Discovery {
+            droplets: vec![from_catalog(pkg_droplet("thing", 3, ""))],
+            catalog: CatalogLayer {
+                withdrawn: vec![Retained {
+                    below: Some(5),
+                    ..withdrawn("thing")
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut state = State::new();
+        state.add_droplet(catalog_record("thing", 4, None, DropletStatus::Applied));
+        let planned = plan_of_discovery(&found, &state);
+
+        assert!(planned.steps.is_empty(), "{:?}", planned.steps);
+        assert!(planned.already_applied.is_empty());
+        assert!(planned.catalog_unavailable.is_empty());
+        assert!(excluded_for(&planned, "thing").is_some());
     }
 }

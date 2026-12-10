@@ -191,7 +191,7 @@ store holds, even when that index no longer verifies; `issued`, `expires` and
 | Key | Type | Meaning |
 |-----|------|---------|
 | `state` | string | `verified`, `stale`, `invalid`, `absent` or `no_anchor` (section 2). `stale` is worked out at each read from `expires`. |
-| `reason` | string or `null` | Only with `invalid`: why the index was refused, from the closed list of the verification, in snake_case. |
+| `reason` | string or `null` | Only with `invalid`: why the index was refused, from the closed list of the verification, in snake_case. `local_not_chosen`: the series is signed by a local anchor that the configuration does not choose now (the developer's catalog is off, or names another anchor); the droplets laid down from it are then `catalog_unavailable`. |
 | `signer` | string or `null` | Who signed the index held: `hyprnux` or `local:<name>`. |
 | `source` | string | Where the catalogue is fetched from, as configured. |
 | `auto` | boolean | Whether the automatic search is on. |
@@ -297,7 +297,7 @@ droplet, has no row.
 | `source` | string | `system` (shipped by the package), `local` (a local folder), `catalog` (a droplet of the signed catalogue, offered or applied from it). Tells Settings which description to use. |
 | `shipped` | boolean | True while a source that `install` applies still ships the droplet. False when only the state knows it (the droplet was applied, then the package dropped it) or when only a source `install` never applies has it. A droplet only the state knows has a minimal row (empty `description`, `family` null, empty `targets`, all three editions); either way Settings offers Remove only. |
 | `withdrawn` | object or `null` | `null` unless a withdrawal, from the package or from the catalog, holds back the version of this row: the one applied, or else the one in force. A droplet that is withdrawn and applied stays applied and is never removed by itself; one that is withdrawn and not applied is `blocked` with the code `withdrawn`. When set: `reason` (closed list), `note` (English text or `null`), `replaced_by` (a droplet name or `null`). |
-| `catalog_unavailable` | boolean | True when the droplet was applied from the catalog and the catalog does not serve that copy now (the index is absent, invalid or without an anchor, or no longer offers that version). The plan gives it no step and leaves what is applied alone. `false` for every other droplet. |
+| `catalog_unavailable` | boolean | True when the droplet was applied from the catalog and the catalog does not serve that copy now (the index is absent, invalid or without an anchor, or no longer offers that version, or offers only an older one, or a copy of the same version that is not the manifest the record pins). The plan gives it no step and leaves what is applied alone: an older copy never takes the droplet down unless a withdrawal in force names the version applied. `false` for every other droplet. |
 | `differs` | boolean | Optional: absent when false. True when the catalog and the package ship the same version of the droplet with different files; the package copy is the one kept. |
 | `description` | string | The English description of the droplet file. |
 | `blocked` | array of strings | Why a `blocked` droplet cannot be applied: closed codes only, each once, in the order the checks found them. Never the engine's free text, a module name or a path. |

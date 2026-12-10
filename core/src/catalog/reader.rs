@@ -13,6 +13,13 @@
 //!    the admission closes the catalogue at once;
 //! 5. the signer and the series of the index must be the pointer's.
 //!
+//! A series signed by a local anchor is read only while the administrator
+//! still chooses that anchor, which the caller says: the choice is made again
+//! at every read, not once at the admission, so that turning the developer's
+//! catalogue off, or naming another anchor, ends what the series offers at
+//! once. A series whose signer is not chosen reads as `invalid` with the
+//! reason `local-not-chosen`, before anything of it is opened.
+//!
 //! The result is a state with its reason, and the withdrawals the pointer
 //! keeps. Those hold in every state, whatever the other steps found, since
 //! they can only hold something back: the engine takes them with the ones of
@@ -25,10 +32,11 @@
 //! `invalid` catalogue with the reason `series`.
 
 use hyprnux_policy::attestation::GpgvRunner;
+use hyprnux_settings_attest::documents::LocalAnchorName;
 use hyprnux_settings_attest::ids::UnixTime;
 use hyprnux_settings_attest::Digest;
 
-use super::anchors::Anchors;
+use super::anchors::{Anchors, Signer};
 use super::store::{Pointer, Retained, SeriesLock, Store, READ_ATTEMPTS};
 use super::verify::{verify_index, Checked, SignedIndex, State};
 
@@ -42,6 +50,9 @@ pub const REASON_SERIES: &str = "series";
 pub const REASON_DIGEST: &str = "digest";
 /// The index is not the series or not the signer the pointer names.
 pub const REASON_MISMATCH: &str = "mismatch";
+/// The series is signed by a local anchor that the configuration does not
+/// choose now: the developer's catalogue is off, or names another anchor.
+pub const REASON_LOCAL_NOT_CHOSEN: &str = "local-not-chosen";
 
 /// What the store holds, as a command sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,16 +100,19 @@ impl CatalogRead {
     }
 }
 
-/// Reads the catalogue as of `now`, with `runner` for the signature.
+/// Reads the catalogue as of `now`, with `runner` for the signature. `chosen`
+/// is the local anchor the configuration chooses for a developer's catalogue,
+/// when it names one: a series signed by any other local anchor is refused.
 pub fn read_catalog(
     store: &Store,
     runner: &dyn GpgvRunner,
     anchors: &Anchors,
     now: UnixTime,
+    chosen: Option<&LocalAnchorName>,
 ) -> CatalogRead {
     let mut tries = 1;
     loop {
-        let (read, moved) = attempt(store, runner, anchors, now);
+        let (read, moved) = attempt(store, runner, anchors, now, chosen);
         if !moved || tries >= READ_ATTEMPTS {
             return read;
         }
@@ -113,6 +127,7 @@ fn attempt(
     runner: &dyn GpgvRunner,
     anchors: &Anchors,
     now: UnixTime,
+    chosen: Option<&LocalAnchorName>,
 ) -> (CatalogRead, bool) {
     let root = match store.open() {
         Ok(Some(root)) => root,
@@ -131,6 +146,13 @@ fn attempt(
             );
         }
     };
+    if !is_chosen(&pointer.anchor, chosen) {
+        let read = CatalogRead::refused(
+            REASON_LOCAL_NOT_CHOSEN,
+            "the series is signed by a local anchor that is not the one chosen",
+        );
+        return (read.with_pointer(&pointer), false);
+    }
     let (series, folder) = match store.open_series(&root, &pointer.anchor, pointer.serial) {
         Ok(Some(found)) => found,
         Ok(None) => {
@@ -159,6 +181,17 @@ fn attempt(
         &pointer,
     );
     (read.with_pointer(&pointer), false)
+}
+
+/// Whether the signer the pointer names may be believed now: the official
+/// anchor always, and a local one only when it is the anchor chosen. A pointer
+/// that names a signer other than the one that signed its index is refused
+/// later for that, so the signer the pointer names is the one that counts.
+fn is_chosen(signer: &Signer, chosen: Option<&LocalAnchorName>) -> bool {
+    match signer {
+        Signer::Hyprnux => true,
+        Signer::Local(name) => chosen == Some(name),
+    }
 }
 
 /// The state of `checked`, once the pointer's own claims are checked against
@@ -193,14 +226,29 @@ fn judge(checked: Checked, pointer: &Pointer) -> CatalogRead {
 mod tests {
     use super::*;
     use crate::catalog::admit::test_support::{admitted, anchors, Bench, FakeGpgv};
-    use crate::catalog::anchors::Signer;
     use crate::catalog::build::test_support::T0;
     use crate::catalog::store::POINTER_FILE;
     use std::fs::{self, Permissions};
     use std::os::unix::fs::PermissionsExt;
 
     fn read(bench: &Bench, runner: &FakeGpgv, anchors: &Anchors, now: i64) -> CatalogRead {
-        read_catalog(&bench.store, runner, anchors, UnixTime(now))
+        read_catalog(&bench.store, runner, anchors, UnixTime(now), None)
+    }
+
+    fn named(word: &str) -> LocalAnchorName {
+        LocalAnchorName::parse(word).unwrap()
+    }
+
+    /// [`read`] when the configuration chooses the local anchor `chosen`.
+    fn read_as(bench: &Bench, runner: &FakeGpgv, chosen: &str, now: i64) -> CatalogRead {
+        let chosen = named(chosen);
+        read_catalog(
+            &bench.store,
+            runner,
+            &anchors(0),
+            UnixTime(now),
+            Some(&chosen),
+        )
     }
 
     const OLD_THING: &str = "- name: old-thing\n  reason: broken\n  note: \"Corrupts data.\"\n";
@@ -251,14 +299,62 @@ mod tests {
         let runner = FakeGpgv::developer();
         let report = admit(&bench.request_local(&runner, &anchors, T0 + 70, &[])).unwrap();
         assert_eq!(report.anchor.as_deref(), Some("local:dev"));
-        let found = read(&bench, &runner, &anchors, T0 + 100);
+        let found = read_as(&bench, &runner, "dev", T0 + 100);
         assert_eq!(found.state, State::Verified, "{found:?}");
         assert_eq!(found.signed.unwrap().signer.to_string(), "local:dev");
         // The reader checks again against the anchors it is given: an index
         // that the official signature did not make is not read as official.
-        let found = read(&bench, &FakeGpgv::official(), &anchors, T0 + 100);
+        let found = read_as(&bench, &FakeGpgv::official(), "dev", T0 + 100);
         assert_eq!(found.state, State::Invalid);
         assert_eq!(found.reason, Some(REASON_MISMATCH));
+    }
+
+    // The choice of the local anchor is made at every read: a series that
+    // was admitted while the developer's catalogue named its anchor is
+    // refused once the catalogue is off or names another anchor, and it
+    // reads again when its anchor is chosen again. The pointer and its
+    // withdrawals are kept: they hold in every state.
+    #[test]
+    fn test_a_local_series_is_read_only_while_its_anchor_is_chosen() {
+        let bench = Bench::new("reader-");
+        let anchors = anchors(0);
+        bench.stage(1, 10, OLD_THING);
+        let runner = FakeGpgv::developer();
+        let request = bench.request_local(&runner, &anchors, T0 + 70, &[]);
+        crate::catalog::admit::admit(&request).unwrap();
+
+        let found = read_as(&bench, &runner, "dev", T0 + 100);
+        assert_eq!(found.state, State::Verified, "{found:?}");
+
+        let cases = [
+            ("off", read(&bench, &runner, &anchors, T0 + 100)),
+            ("renamed", read_as(&bench, &runner, "other", T0 + 100)),
+        ];
+        for (word, found) in cases {
+            assert_eq!(found.state, State::Invalid, "{word}");
+            assert_eq!(found.reason, Some(REASON_LOCAL_NOT_CHOSEN), "{word}");
+            assert!(found.signed.is_none(), "{word}");
+            assert_eq!(found.withdrawn.len(), 1, "{word}");
+            let pointer = found.pointer.as_ref().unwrap();
+            assert_eq!(pointer.anchor.to_string(), "local:dev", "{word}");
+        }
+
+        let again = read_as(&bench, &runner, "dev", T0 + 100);
+        assert_eq!(again.state, State::Verified, "{again:?}");
+    }
+
+    // The official series does not depend on the choice: it reads the same
+    // with no local anchor chosen and with one.
+    #[test]
+    fn test_the_official_series_is_read_whatever_anchor_is_chosen() {
+        let bench = Bench::new("reader-");
+        admitted(&bench, 1, 10, &[]);
+        let runner = FakeGpgv::official();
+        let none = read(&bench, &runner, &anchors(0), T0 + 100);
+        let some = read_as(&bench, &runner, "dev", T0 + 100);
+        assert_eq!(none.state, State::Verified, "{none:?}");
+        assert_eq!(some.state, State::Verified, "{some:?}");
+        assert_eq!(none.signed, some.signed);
     }
 
     #[test]
@@ -420,6 +516,7 @@ mod tests {
             &FakeGpgv::official(),
             &anchors,
             UnixTime(T0 + 100),
+            None,
         );
         assert_eq!(found.reason, Some(REASON_STORE));
     }
@@ -428,7 +525,6 @@ mod tests {
     fn test_the_pointer_and_the_index_must_agree_on_series_and_signer() {
         let bench = Bench::new("reader-");
         let first = admitted(&bench, 1, 10, &[]);
-        let anchors = anchors(0);
         let root = bench.store.open().unwrap().unwrap();
         let mut pointer = bench.store.read_pointer(&root).unwrap().unwrap();
         // The pointer says the developer signed it; the signature says the
@@ -441,7 +537,7 @@ mod tests {
             bench.store_path(&format!("series/local-dev-{}", first.serial)),
         )
         .unwrap();
-        let found = read(&bench, &FakeGpgv::official(), &anchors, T0 + 100);
+        let found = read_as(&bench, &FakeGpgv::official(), "dev", T0 + 100);
         assert_eq!(found.state, State::Invalid);
         assert_eq!(found.reason, Some(REASON_MISMATCH));
     }
