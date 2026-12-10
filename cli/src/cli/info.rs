@@ -968,8 +968,7 @@ mod tests {
     // Read through local_dirs: the OV08X40
     // with its CVS bridge gets camera-ipu6 then camera-ov08x40-cvs, the Rust
     // camera stack with the fixed drivers (camera-ipu6-stack excluded); the
-    // OV02E10 behind the IVSC bridge gets camera-ov02e10-ivsc, the same stack
-    // (camera-ipu6-stack excluded); another sensor on the same IPU6, the
+    // OV02E10 behind the IVSC bridge, another sensor on the same IPU6, the
     // OV08X40 without its bridge, and another IPU6 ID get camera-ipu6 with
     // camera-ipu6-stack, the same stack; Arch's libcamera is excluded on every
     // IPU6, so no libcamera of any kind is planned there; a machine without
@@ -986,16 +985,14 @@ mod tests {
     // - camera-ov08x40-cvs: 50 + 3 * 10 + 20 = 100, its PCI selector is an
     //   `or` of the six IPU6 IDs, so no device-ID bonus; it excludes
     //   camera-ipu6-stack;
-    // - camera-ov02e10-ivsc: 50 + 3 * 10 + 20 + 5 = 105, it excludes
-    //   camera-ipu6-stack;
     // - camera-hm1092-ir and face-ipu6-hm1092: 50 + 2 * 10 = 70, no
     //   exclusion list.
-    // So camera-ipu6 (80) drops camera-libcamera (60) on every IPU6, and a
-    // sensor droplet (100 or 105) drops camera-ipu6-stack (60) where it
-    // matches. The excluded list follows the order in which the resolver
-    // visits the droplets that exclude: camera-ipu6 before the sensor
-    // droplets. The OV08X40 behind the CVS bridge on the five other IPU6 IDs
-    // is planned in the resolver tests.
+    // So camera-ipu6 (80) drops camera-libcamera (60) on every IPU6, and the
+    // sensor droplet (100) drops camera-ipu6-stack (60) where it matches. The
+    // excluded list follows the order in which the resolver visits the
+    // droplets that exclude: camera-ipu6 before the sensor droplet. The
+    // OV08X40 behind the CVS bridge on the five other IPU6 IDs is planned in
+    // the resolver tests.
     #[test]
     fn test_shipped_camera_plans_by_machine() {
         let fallback_out = vec!["camera-libcamera ExcludedByMoreSpecific".to_string()];
@@ -1067,13 +1064,10 @@ mod tests {
                 strings(&[
                     "camera-ipu6",
                     "camera-hm1092-ir",
-                    "camera-ov02e10-ivsc",
+                    "camera-ipu6-stack",
                     "face-ipu6-hm1092",
                 ]),
-                strings(&[
-                    "camera-libcamera ExcludedByMoreSpecific",
-                    "camera-ipu6-stack ExcludedByMoreSpecific",
-                ])
+                fallback_out.clone()
             )
         );
         // The Rust camera stack, and no libcamera of any kind.
@@ -1154,7 +1148,7 @@ mod tests {
             "6.18.9-arch1-1",
         );
         let (selected, excluded) = plan_on(&old);
-        assert_eq!(selected, strings(&["camera-ipu6", "camera-ov02e10-ivsc"]));
+        assert_eq!(selected, strings(&["camera-ipu6", "camera-ipu6-stack"]));
         assert!(
             excluded
                 .iter()
@@ -1190,8 +1184,8 @@ mod tests {
     // installed, never in the plan, so on a machine with a 7.4 kernel only it
     // is still planned (it stops at apply time, exit 20) and the stack stays
     // out. The scores are those of test_shipped_camera_plans_by_machine:
-    // 100 and 105 for the sensor droplets (see there) against 50 + 10 = 60 for
-    // the stack, so the exclusion wins wherever the sensor droplet matches.
+    // 100 for the sensor droplet (see there) against 50 + 10 = 60 for the
+    // stack, so the exclusion wins wherever the sensor droplet matches.
     #[test]
     fn test_the_excluder_of_the_stack_is_never_held_back_in_the_plan() {
         use hyprnux_droplet_core::core::system::series_not_covered;
@@ -1222,7 +1216,7 @@ mod tests {
             .collect();
         let mut names: Vec<&str> = excluders.iter().map(|d| d.name.as_str()).collect();
         names.sort();
-        assert_eq!(names, ["camera-ov02e10-ivsc", "camera-ov08x40-cvs"]);
+        assert_eq!(names, ["camera-ov08x40-cvs"]);
         for droplet in &excluders {
             assert!(!droplet.needs_system_check(), "{}", droplet.name);
         }

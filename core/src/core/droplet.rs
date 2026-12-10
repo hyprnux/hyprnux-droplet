@@ -1221,6 +1221,47 @@ mod family_tests {
             assert!(droplet.family.is_some(), "{}", droplet.name.as_str());
             seen += 1;
         }
-        assert!(seen >= 7, "only {seen} shipped droplets found");
+        assert!(seen >= 6, "only {seen} shipped droplets found");
+    }
+
+    // The list of withdrawals ships beside the droplets and is read by the
+    // engine's own parser, so a typo in it would leave a withdrawal off. It
+    // must agree with the folders: a replacement that does not ship would be
+    // refused when the catalogue is built, and a droplet that is withdrawn and
+    // still ships would be offered and held back in the same breath.
+    #[test]
+    fn test_shipped_withdrawals_agree_with_the_droplet_folders() {
+        use crate::catalog::build::{WithdrawnFile, WITHDRAWN_FILE_NAME};
+        use crate::catalog::index::note_is_valid;
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../droplets");
+        let file = dir.join(WITHDRAWN_FILE_NAME);
+        let text = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{file:?}: {e}"));
+        let list = WithdrawnFile::parse(&text).unwrap_or_else(|e| panic!("{file:?}: {e}"));
+        let ships = |name: &DropletName| dir.join(name.as_str()).join("droplet.yaml").is_file();
+        let entries = list.entries();
+        for entry in entries {
+            let name = entry.name.as_str();
+            assert!(!ships(&entry.name), "{name} is withdrawn and still ships");
+            if let Some(better) = &entry.replaced_by {
+                assert!(
+                    ships(better),
+                    "{name} is replaced by {better}, which does not ship"
+                );
+                assert!(
+                    entries.iter().all(|other| other.name != *better),
+                    "{name} is replaced by {better}, which is withdrawn too"
+                );
+            }
+            if let Some(note) = &entry.note {
+                assert!(
+                    note_is_valid(note),
+                    "the note of {name} is not a valid note"
+                );
+            }
+        }
+        // A droplet has one withdrawal: the index refuses a name listed twice.
+        list.into_sorted()
+            .unwrap_or_else(|e| panic!("{file:?}: {e}"));
     }
 }

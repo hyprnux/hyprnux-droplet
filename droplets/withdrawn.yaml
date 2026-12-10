@@ -1,0 +1,29 @@
+# Droplets this package no longer ships, and what takes their place.
+#
+# The package installs this file beside the droplets, and the catalogue build
+# puts the same entries in the signed index. A withdrawn droplet is never
+# planned, installed or upgraded again. On a machine that already has it
+# applied, nothing is removed or undone: the record stays, with the
+# withdrawal and its replacement shown beside it, until its owner removes it.
+#
+# Each entry names the droplet (`name`), why it went (`reason`: malicious,
+# vulnerable, superseded, broken or other), the droplet that takes its place
+# (`replacedBy`, which must ship), and a short English `note` of 1 to 200
+# characters. Without `below`, every version of the droplet is withdrawn;
+# with it, only the versions under that number. An entry stays for as long as
+# a machine may still hold the droplet.
+
+# The patched libcamera route (version 1, the only one ever shipped). Every
+# IPU6 now gets the Hyprnux camera stack, and the patched libcamera package
+# is not in our repositories any more.
+- name: camera-ipu6-libcamera
+  reason: superseded
+  replacedBy: camera-ipu6-stack
+  note: "Replaced by the Hyprnux camera."
+
+# The OV02E10 behind the IVSC bridge (versions 2 and 3, the ones ever shipped).
+# It installed the same two packages as camera-ipu6-stack and added nothing.
+- name: camera-ov02e10-ivsc
+  reason: superseded
+  replacedBy: camera-ipu6-stack
+  note: "Replaced by the Hyprnux camera."

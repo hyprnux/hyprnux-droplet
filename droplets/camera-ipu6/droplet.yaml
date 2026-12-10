@@ -2,11 +2,10 @@
 # hyprnux-camera-tuning holds the rule that hides the raw IPU6 video nodes,
 # the camera through PipeWire in browsers, and the camera I2C rule.
 # The picture itself comes from the Hyprnux camera stack in Rust, which
-# camera-ipu6-stack installs on every IPU6. Two droplets take its place on
-# their machines, each with what its sensor needs besides the stack:
+# camera-ipu6-stack installs on every IPU6. One droplet takes its place on
+# its machines, with what its sensor needs besides the stack:
 # - camera-ov08x40-cvs: the OV08X40 behind the CVS bridge, with its patched
-#   drivers;
-# - camera-ov02e10-ivsc: the OV02E10 behind the IVSC bridge.
+#   drivers.
 # One selector, `or` of the PCI IDs the kernel driver intel_ipu6 binds
 # (modinfo -F alias intel_ipu6, kernel 7.3.4): any one of them matches.
 # Only 8086:7d19 has been measured.

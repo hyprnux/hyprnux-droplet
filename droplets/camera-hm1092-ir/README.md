@@ -20,7 +20,6 @@ this driver stays. The shared camera settings come from
 `requires: [camera-ipu6]`, so the resolver refuses a plan without
 camera-ipu6 and applies camera-ipu6 first. The color camera's picture
 route ([camera-ipu6-stack](../camera-ipu6-stack/README.md), or
-[camera-ov02e10-ivsc](../camera-ov02e10-ivsc/README.md) or
 [camera-ov08x40-cvs](../camera-ov08x40-cvs/README.md) in its place) does
 not change this droplet: the stack never takes the infrared sensor for the
 color camera. It has no patch, no `files:`
@@ -66,7 +65,7 @@ Linux 7.3.4 has no HM1092 driver: without it the infrared sensor is not
 in the media graph, so no infrared stream and no face authentication.
 
 On the machines with the OV02E10 colour sensor behind the IVSC bridge
-([camera-ov02e10-ivsc](../camera-ov02e10-ivsc/README.md)), the colour
+(served by [camera-ipu6-stack](../camera-ipu6-stack/README.md)), the colour
 sensor also waits for this driver: the IPU6 creates the missing
 `v4l-subdev` nodes only when the HM1092 sensor binds, so the colour node
 comes with it.

@@ -64,9 +64,9 @@ measured one: on any of the six IDs the stack is never planned alone on
 that sensor and that bridge.
 
 Measured: the OV08X40 behind the CVS bridge on `8086:7d19`. The OV02E10
-behind the IVSC bridge was tried on one machine, with no figure measured
-([camera-ov02e10-ivsc](../camera-ov02e10-ivsc/README.md)). Every other
-sensor and every other IPU6 ID is untried here.
+behind the IVSC bridge was tried on one machine with this stack, with no
+figure measured. Every other sensor and every other IPU6 ID is untried
+here.
 
 ## Why libcamera is not offered on an IPU6
 
@@ -81,13 +81,11 @@ Arch's libcamera is planned on no IPU6.
 | Droplet | Why it takes the place |
 |---|---|
 | [camera-ov08x40-cvs](../camera-ov08x40-cvs/README.md) | The OV08X40 behind the CVS bridge needs the patched drivers of `hyprnux-camera-dkms`: on the kernel's own drivers it records with the light off. It installs this droplet's two packages and the drivers, and lists this droplet in `excludes_when_present` |
-| [camera-ov02e10-ivsc](../camera-ov02e10-ivsc/README.md) | The OV02E10 behind the IVSC bridge, tried on one machine. It installs the same two packages, so it adds nothing to this droplet; it stays for the record of that trial until a later change retires it |
 
 camera-ov08x40-cvs scores 100 (three selectors, one of them an `or` of the
-six IPU6 IDs that earns no device-ID bonus, and an exclusion list);
-camera-ov02e10-ivsc scores 105 (three selectors, one with a device ID, and
-an exclusion list). This droplet scores 60 (50 and one selector), so the
-resolver drops it with `ExcludedByMoreSpecific` on their machines.
+six IPU6 IDs that earns no device-ID bonus, and an exclusion list). This
+droplet scores 60 (50 and one selector), so the resolver drops it with
+`ExcludedByMoreSpecific` on its machines.
 
 The exclusion of camera-ov08x40-cvs holds when that droplet cannot apply
 itself. Its DKMS check (`kernel.dkms_built`) runs once its packages are
@@ -115,15 +113,15 @@ Three tests of the command-line crate read the shipped droplets.
 `sysfs-ipu6` (the OV08X40 without the CVS bridge) and `sysfs-ipu6-cvs`:
 this droplet is planned on the first and excluded on the second.
 `test_shipped_camera_plans_by_machine` plans each machine: the OV08X40
-with its bridge, the OV02E10 behind the IVSC bridge, the OV08X40 without
-bridge, another IPU6 ID, an old kernel, no camera, and an imaging unit
-outside this list. It checks the packages each one gets.
+with its bridge, the OV02E10 behind the IVSC bridge (this droplet), the
+OV08X40 without bridge, another IPU6 ID, an old kernel, no camera, and an
+imaging unit outside this list. It checks the packages each one gets.
 `test_the_excluder_of_the_stack_is_never_held_back_in_the_plan` keeps
 camera-ov08x40-cvs in the plan on a machine with no 7.3 kernel, so that it
 still excludes this droplet.
 
 Two tests of the core crate read them too. One pins the scores (60 here,
-100 and 105 for the sensor droplets). The other,
+100 for the sensor droplet). The other,
 `test_the_cvs_sensor_on_any_ipu6_id_never_gets_the_stack_alone`, plans the
 OV08X40 behind the CVS bridge on each of the six IPU6 IDs, built in memory:
 camera-ov08x40-cvs is planned and this droplet is excluded every time.
@@ -139,11 +137,13 @@ camera-ov08x40-cvs is planned and this droplet is excluded every time.
   droplet asks for no kernel headers. A machine without them has no virtual
   camera; the camera is still shown in PipeWire.
 - A machine that has the earlier libcamera route applied
-  (camera-ipu6-libcamera, which no longer ships) keeps its record, shown in
-  Settings as a droplet nothing ships any more, and keeps the packages that
-  route installed: the engine never removes a package it did not add. For a
-  sensor the stack does not measure, such a machine may show two camera
-  nodes until that record is removed in Settings.
+  (camera-ipu6-libcamera, which no longer ships) keeps its record, which
+  `droplets/withdrawn.yaml` marks as withdrawn and replaced by this droplet,
+  and keeps the packages that route installed: the engine removes nothing by
+  itself. For a sensor the stack does not measure, such a machine may show
+  two camera nodes until that record is removed. The same list withdraws
+  camera-ov02e10-ivsc, which installed this droplet's two packages and added
+  nothing; this droplet is planned on those machines now.
 - A new `version` of this file reaches a machine where it is applied at
   its next install or upgrade run, and at first boot while the first-boot
   marker is not written. A machine whose marker is already written does not

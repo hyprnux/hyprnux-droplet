@@ -944,8 +944,6 @@ mod tests {
     // - camera-ov08x40-cvs: 50 + 3 * 10 + 20 = 100, its PCI selector is an
     //   `or` of the six IPU6 IDs, so no device-ID bonus; it excludes
     //   camera-ipu6-stack;
-    // - camera-ov02e10-ivsc: 50 + 3 * 10 + 20 + 5 = 105, it excludes
-    //   camera-ipu6-stack;
     // - camera-hm1092-ir and face-ipu6-hm1092: 50 + 2 * 10 = 70.
     // An exclusion needs a strictly higher score, so each excluder must beat
     // what it names, or the exclusion is lost without a word.
@@ -964,7 +962,6 @@ mod tests {
             ("camera-ipu6-stack", 60),
             ("camera-libcamera", 60),
             ("camera-ov08x40-cvs", 100),
-            ("camera-ov02e10-ivsc", 105),
             ("camera-hm1092-ir", 70),
             ("face-ipu6-hm1092", 70),
         ] {
@@ -973,7 +970,6 @@ mod tests {
         for (excluder, excluded) in [
             ("camera-ipu6", "camera-libcamera"),
             ("camera-ov08x40-cvs", "camera-ipu6-stack"),
-            ("camera-ov02e10-ivsc", "camera-ipu6-stack"),
         ] {
             let file = dir.join(excluder).join("droplet.yaml");
             let droplet = Droplet::from_yaml(&file).unwrap();

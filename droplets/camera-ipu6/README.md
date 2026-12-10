@@ -24,7 +24,6 @@ sensor. Each machine gets one of these droplets, on top of this one:
 |---|---|
 | Any IPU6 machine | [camera-ipu6-stack](../camera-ipu6-stack/README.md): the stack and its virtual camera |
 | OV08X40 behind the CVS bridge on any of the six IDs | [camera-ov08x40-cvs](../camera-ov08x40-cvs/README.md): the same two packages and the fixed drivers; it takes the place of camera-ipu6-stack |
-| OV02E10 behind the IVSC bridge on `8086:7d19` | [camera-ov02e10-ivsc](../camera-ov02e10-ivsc/README.md): the same two packages; it takes the place of camera-ipu6-stack |
 
 ## Machines it selects
 
@@ -44,7 +43,6 @@ No ACPI selector: every camera sensor on an IPU6 needs these settings.
 | [camera-libcamera](../camera-libcamera/README.md) | The fallback for the other Intel imaging units. It also matches an IPU6 (vendor `8086`, class `0480`), so this droplet lists it in `excludes_when_present`: the resolver drops it because this droplet scores higher (80 against 60). The libcamera route is not offered on an IPU6 (two PipeWire nodes for one sensor) |
 | [camera-ipu6-stack](../camera-ipu6-stack/README.md) | The picture route: the stack and its virtual camera. Same selector as this droplet, `requires: [camera-ipu6]` |
 | [camera-ov08x40-cvs](../camera-ov08x40-cvs/README.md) | The stack and the fixed drivers on one sensor and bridge. It has `requires: [camera-ipu6]` and excludes camera-ipu6-stack |
-| [camera-ov02e10-ivsc](../camera-ov02e10-ivsc/README.md) | The stack on one sensor and bridge. It has `requires: [camera-ipu6]` and excludes camera-ipu6-stack |
 | [camera-hm1092-ir](../camera-hm1092-ir/README.md) | The infrared sensor driver, `requires: [camera-ipu6]` |
 
 A droplet for one sensor or bridge adds only its own part and

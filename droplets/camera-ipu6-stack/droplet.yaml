@@ -30,10 +30,9 @@
 # Where a sensor needs more than the stack, its own droplet takes this one's
 # place: camera-ov08x40-cvs (the patched drivers of the OV08X40 behind the
 # CVS bridge, whose kernel drivers alone record with the light off, on any of
-# the six IPU6 IDs below) and camera-ov02e10-ivsc list this droplet in
-# excludes_when_present. They score 100 and 105 against 60 here (50, one
-# selector and no exclusion list), and install the same two packages,
-# camera-ov08x40-cvs with its drivers added.
+# the six IPU6 IDs below) lists this droplet in excludes_when_present. It
+# scores 100 against 60 here (50, one selector and no exclusion list), and
+# installs the same two packages with its drivers added.
 # One selector, `or` of the PCI IDs the kernel driver intel_ipu6 binds
 # (modinfo -F alias intel_ipu6, kernel 7.3.4), the same six as camera-ipu6:
 # any one of them matches. Only 8086:7d19 has been measured.
