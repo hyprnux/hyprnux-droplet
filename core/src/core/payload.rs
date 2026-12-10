@@ -103,7 +103,9 @@ impl StoreFiles {
             ));
         }
         if ObjectDigest::of(&bytes) != *digest {
-            return Err(format!("{path} is not the file the manifest lists: refused"));
+            return Err(format!(
+                "{path} is not the file the manifest lists: refused"
+            ));
         }
         Ok(bytes)
     }

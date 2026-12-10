@@ -441,8 +441,10 @@ mod tests {
     }
 
     // `auto` and `source` write `catalog.toml`, and `refresh` starts the two
-    // units: they need root, dry run or not. `fetch` runs as the user of its
-    // unit and `status` only reads: they never ask for root.
+    // units: they need root, dry run or not. `--developer` takes the name of a
+    // local anchor. `fetch` runs as the user of its unit and `status` only
+    // reads: they never ask for root (`fetch` even refuses to run as root, which
+    // its own command checks, not this function).
     #[test]
     fn test_catalog_config_verbs_need_root_and_fetch_and_status_do_not() {
         for line in [
@@ -454,6 +456,7 @@ mod tests {
                 "source",
                 "https://example.test/c/",
                 "--developer",
+                "dev-1",
             ],
             &["catalog", "refresh"],
         ] {

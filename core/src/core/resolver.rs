@@ -33,7 +33,10 @@ impl ResolutionResult {
         discovery: &'a Discovery,
         name: &DropletName,
     ) -> Option<&'a DiscoveredDroplet> {
-        let listed = discovery.droplets.iter().find(|d| &d.droplet.name == name)?;
+        let listed = discovery
+            .droplets
+            .iter()
+            .find(|d| &d.droplet.name == name)?;
         if !self.fell_back.contains(name) {
             return Some(listed);
         }
@@ -543,8 +546,7 @@ fn fits(
         .iter()
         .map(|d| (*d, calculate_score(d, hardware)))
         .collect();
-    topological_sort(&scored)
-        .map_err(|_| left_out(ExclusionReason::CatalogUnresolvable, None))
+    topological_sort(&scored).map_err(|_| left_out(ExclusionReason::CatalogUnresolvable, None))
 }
 
 /// The droplets of `members` a withdrawal rules out, with why, in the order
@@ -1445,7 +1447,10 @@ mod layered_tests {
 
         // With no copy of the package, the droplet is simply not planned.
         let alone = discovery(
-            vec![package("other", 1, ""), catalog("cam", 2, "requires: [x]\n")],
+            vec![
+                package("other", 1, ""),
+                catalog("cam", 2, "requires: [x]\n"),
+            ],
             Vec::new(),
             Vec::new(),
         );

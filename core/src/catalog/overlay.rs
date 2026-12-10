@@ -407,7 +407,7 @@ mod tests {
         ];
         for index in indexes {
             let (run, overlaid) = planned(index, of_package, 3);
-            assert_eq!(steps_of(&run), [upgrade.clone()], "{index:?}");
+            assert_eq!(steps_of(&run), std::slice::from_ref(&upgrade), "{index:?}");
             assert!(run.catalog_unavailable.is_empty(), "{index:?}");
             assert!(overlaid.discovery.package_copies.is_empty(), "{index:?}");
         }
