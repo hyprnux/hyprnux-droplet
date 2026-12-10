@@ -14,6 +14,7 @@
 //! path, environment, folder and input; its standard output is captured with
 //! a bound ([`PENDING_MAX_BYTES`]) and its standard error is dropped. It reads
 //! the sync databases already on disk, never the network, and changes nothing.
+//! It is also the one start with a time limit ([`PENDING_LIMIT`]).
 //!
 //! Which packages an install added is read from the pacman local database
 //! before and after it, never by asking pacman: only those are recorded as
@@ -28,6 +29,8 @@ use std::io::Read;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use crate::core::system::{self, SystemUpdates};
 use crate::core::types::PackageName;
@@ -51,6 +54,12 @@ pub const REMOVE_ARGS: [&str; 3] = ["-R", "--noconfirm", "--"];
 pub const PENDING_ARGS: [&str; 1] = ["-Qu"];
 /// The most of the listing of [`PENDING_ARGS`] that is read, in bytes.
 pub const PENDING_MAX_BYTES: u64 = 1024 * 1024;
+/// The longest the listing of [`PENDING_ARGS`] may take, from the start of
+/// pacman to its exit. The query runs under the run lock and in the first
+/// boot, so a pacman that hangs must not hold them for ever.
+pub const PENDING_LIMIT: Duration = Duration::from_secs(30);
+/// How often a pacman that closed its output is checked for its exit.
+const PENDING_POLL: Duration = Duration::from_millis(10);
 
 /// The package manager of a root.
 #[derive(Debug, Clone)]
@@ -224,11 +233,20 @@ impl Pacman {
     /// starts the same way as every other pacman call, except that its
     /// standard output is captured and its standard error dropped. At most
     /// [`PENDING_MAX_BYTES`] are read; a longer listing is cut after its last
-    /// whole line and pacman is stopped, since one counted line is enough to
-    /// say `Pending`. A pacman that cannot start, is killed or answers in a
-    /// way that means nothing is `Unknown`, never an error. There is no time
-    /// limit, like every other start of pacman.
+    /// whole line and pacman is stopped. A cut listing that holds a counted
+    /// line is `Pending`, since one is enough; one that holds only held-back
+    /// lines is `Unknown`, since the part not read may hold more. A pacman
+    /// that cannot start, is killed, answers in a way that means nothing or
+    /// does not finish within [`PENDING_LIMIT`] is `Unknown` too, never an
+    /// error. The other starts of pacman have no time limit.
     pub fn pending(&self) -> SystemUpdates {
+        self.pending_within(PENDING_LIMIT)
+    }
+
+    /// [`Pacman::pending`] with the time limit `limit`, so that a test need
+    /// not wait for the real one.
+    fn pending_within(&self, limit: Duration) -> SystemUpdates {
+        let deadline = Instant::now() + limit;
         let mut command = self.command(&PENDING_ARGS, &[]);
         command.stdout(Stdio::piped()).stderr(Stdio::null());
         let Ok(mut child) = command.spawn() else {
@@ -238,15 +256,20 @@ impl Pacman {
             stop(&mut child);
             return SystemUpdates::Unknown;
         };
-        let mut listing = Vec::new();
-        if out
-            .take(PENDING_MAX_BYTES + 1)
-            .read_to_end(&mut listing)
-            .is_err()
-        {
+        // A read cannot be given a time limit, so another thread reads and
+        // this one waits for it. Stopping pacman closes the pipe, which ends
+        // a reader that is still blocked, so it is never waited for.
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut listing = Vec::new();
+            let read = out.take(PENDING_MAX_BYTES + 1).read_to_end(&mut listing);
+            let _ = sender.send(read.map(|_| listing));
+        });
+        let wait = deadline.saturating_duration_since(Instant::now());
+        let Ok(Ok(mut listing)) = receiver.recv_timeout(wait) else {
             stop(&mut child);
             return SystemUpdates::Unknown;
-        }
+        };
         if listing.len() as u64 > PENDING_MAX_BYTES {
             stop(&mut child);
             // A half line could hide an ignored marker at its end.
@@ -256,14 +279,25 @@ impl Pacman {
                 .map_or(0, |at| at + 1);
             listing.truncate(whole);
             let text = String::from_utf8_lossy(&listing);
-            return SystemUpdates::from_query(Some(0), &text);
+            // Held-back lines in the part read say nothing about the rest:
+            // only a counted line can still be said.
+            return match SystemUpdates::from_query(Some(0), &text) {
+                SystemUpdates::Pending => SystemUpdates::Pending,
+                _ => SystemUpdates::Unknown,
+            };
         }
-        match child.wait() {
-            Ok(status) => {
-                let text = String::from_utf8_lossy(&listing);
-                SystemUpdates::from_query(status.code(), &text)
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let text = String::from_utf8_lossy(&listing);
+                    return SystemUpdates::from_query(status.code(), &text);
+                }
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(PENDING_POLL),
+                _ => {
+                    stop(&mut child);
+                    return SystemUpdates::Unknown;
+                }
             }
-            Err(_) => SystemUpdates::Unknown,
         }
     }
 
@@ -1874,5 +1908,63 @@ mod tests {
         let listing = "pkg 1-1 -> 2-1\n".repeat(150_000);
         assert!(listing.len() as u64 > 2 * PENDING_MAX_BYTES);
         assert_eq!(pending_with(&fake, &listing, 0), SystemUpdates::Pending);
+    }
+
+    // A listing cut at the bound that holds held-back lines only says
+    // nothing: the part not read may hold a real update.
+    #[test]
+    fn test_pending_cut_listing_of_held_lines_only_is_unknown() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-q-big-held-", 0, 0, "");
+        let listing = HELD.repeat(40_000);
+        assert!(listing.len() as u64 > PENDING_MAX_BYTES);
+        assert_eq!(pending_with(&fake, &listing, 0), SystemUpdates::Unknown);
+        // The same lines, read whole, are held back and nothing else.
+        let whole = HELD.repeat(1_000);
+        assert_eq!(pending_with(&fake, &whole, 0), SystemUpdates::UpToDate);
+    }
+
+    /// A pacman that is the script `body`, in the folder of `fake`.
+    fn pacman_script(fake: &Fake, body: &str) -> Pacman {
+        let script = fake.path("bin/pacman-slow");
+        fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&script, Permissions::from_mode(0o755)).unwrap();
+        Pacman::with_program(&script, &fake.root())
+    }
+
+    // A pacman that never ends is stopped at the limit: `Unknown`, and the
+    // call returns long before the pacman would have.
+    #[test]
+    fn test_pending_pacman_that_hangs_is_unknown_at_the_limit() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-q-hang-", 0, 0, "");
+        let pacman = pacman_script(&fake, "exec sleep 60");
+        let started = Instant::now();
+        let answer = pacman.pending_within(Duration::from_millis(300));
+        assert_eq!(answer, SystemUpdates::Unknown);
+        assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    // The same when pacman closes its output and then does not exit: the
+    // listing is read to its end, the wait for the exit is bound too.
+    #[test]
+    fn test_pending_pacman_that_closes_its_output_and_hangs_is_unknown() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-q-hang-closed-", 0, 0, "");
+        let pacman = pacman_script(&fake, "echo one\nexec >&-\nexec sleep 60");
+        let started = Instant::now();
+        let answer = pacman.pending_within(Duration::from_millis(300));
+        assert_eq!(answer, SystemUpdates::Unknown);
+        assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    // A pacman that answers in time is not affected by the limit.
+    #[test]
+    fn test_pending_answer_within_the_limit_is_kept() {
+        let _serial = serial();
+        let fake = Fake::new("pacman-q-in-time-", 0, 0, "");
+        let pacman = pacman_script(&fake, "echo 'linux 6.1-1 -> 6.2-1'");
+        let answer = pacman.pending_within(PENDING_LIMIT);
+        assert_eq!(answer, SystemUpdates::Pending);
     }
 }

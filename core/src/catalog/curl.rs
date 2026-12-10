@@ -11,7 +11,8 @@
 //!   proxy variable of the caller reaches it;
 //! - with a fixed argument list ([`argv`]): `-q` first, https only, no
 //!   redirect, an error for an error status, no globbing, quiet but for
-//!   errors, a size bound as a second barrier, and bounded times;
+//!   errors, the status printed after the body, a size bound as a second
+//!   barrier, and bounded times;
 //! - with no proxy unless the configuration names one, and then only through
 //!   a configuration read on its standard input: an argument list is public
 //!   to every user of the machine, a pipe is not;
@@ -20,7 +21,10 @@
 //!   leave unknown (a chunked answer) is no bound.
 //!
 //! What came back is the bytes, or one of a closed list of failures built
-//! from the exit code alone: no text of the program or of the server is kept.
+//! from the exit code and the three digits of the status alone: no text of
+//! the program or of the server is kept. The status is what the program
+//! prints after the body (`--write-out`), so a redirect, which the program
+//! does not follow and does not call an error, is a failure here.
 //! Nothing else in the crate starts this program (a test reads the sources to
 //! check it), and the only way to change the program in a build that ships is
 //! none: the constructor that takes another path exists in tests only.
@@ -51,7 +55,7 @@ pub const EXIT_TOO_LARGE: i32 = 63;
 
 /// The arguments before the size bound. `-q` has to come first or the
 /// program reads a configuration file of the user it runs as.
-const HEAD: [&str; 9] = [
+const HEAD: [&str; 11] = [
     "-q",
     "--proto",
     "=https",
@@ -61,7 +65,12 @@ const HEAD: [&str; 9] = [
     "--globoff",
     "--silent",
     "--show-error",
+    "--write-out",
+    "%{http_code}",
 ];
+
+/// The bytes the program adds after the body: the status, three digits.
+const STATUS_BYTES: usize = 3;
 
 /// The argument list for `url`: the fixed head, the size bound, the bounded
 /// times, then either `--noproxy *` or `-K -` (a configuration on the
@@ -123,7 +132,9 @@ impl Part<'_> {
 /// result word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
-    /// The server answered with an error status (exit code 22).
+    /// The server answered with an error status (exit code 22), or with a
+    /// status that is not a success, a redirect for one, that the program
+    /// does not call an error.
     HttpError,
     /// The answer was longer than the bound.
     TooLarge,
@@ -211,24 +222,40 @@ impl Curl {
             stop(&mut child);
             return Err(Failure::Unreachable);
         };
+        // The status the program prints after the body is no part of the
+        // bound, so the bound is that many bytes wider.
+        let cap = max_bytes.saturating_add(STATUS_BYTES as u64);
+        let limit = cap.saturating_add(1);
         let mut body = Vec::new();
-        if out
-            .take(max_bytes.saturating_add(1))
-            .read_to_end(&mut body)
-            .is_err()
-        {
+        if out.take(limit).read_to_end(&mut body).is_err() {
             stop(&mut child);
             return Err(Failure::Unreachable);
         }
-        if body.len() as u64 > max_bytes {
+        if body.len() as u64 > cap {
             stop(&mut child);
             return Err(Failure::TooLarge);
         }
         match child.wait() {
-            Ok(status) if status.success() => Ok(body),
+            Ok(status) if status.success() => split_status(body),
             Ok(status) => Err(Failure::from_exit(status.code())),
             Err(_) => Err(Failure::Unreachable),
         }
+    }
+}
+
+/// The body, taken from what the program wrote when it succeeded: the body
+/// and then the three digits of the status. A status that is a success (2xx)
+/// gives the body. Any other, a redirect among them, is an error status; a
+/// report that is missing or is not three digits is no usable answer.
+fn split_status(mut written: Vec<u8>) -> Result<Vec<u8>, Failure> {
+    let Some(at) = written.len().checked_sub(STATUS_BYTES) else {
+        return Err(Failure::Unreachable);
+    };
+    let status = written.split_off(at);
+    match status.as_slice() {
+        [b'2', b'0'..=b'9', b'0'..=b'9'] => Ok(written),
+        [b'1' | b'3'..=b'5', b'0'..=b'9', b'0'..=b'9'] => Err(Failure::HttpError),
+        _ => Err(Failure::Unreachable),
     }
 }
 
@@ -310,7 +337,7 @@ mod tests {
     #[test]
     fn test_argv_and_environment_are_exact() {
         let _serial = serial();
-        let fake = Fake::new("printf 'hello'");
+        let fake = Fake::new("printf 'hello200'");
         let body = fake.curl().get(&config(), &Part::Latest, 32).unwrap();
         assert_eq!(body, b"hello");
         assert_eq!(
@@ -325,6 +352,8 @@ mod tests {
                 "--globoff",
                 "--silent",
                 "--show-error",
+                "--write-out",
+                "%{http_code}",
                 "--max-filesize",
                 "32",
                 "--connect-timeout",
@@ -351,7 +380,7 @@ mod tests {
     #[test]
     fn test_a_proxy_is_read_on_the_standard_input_never_in_the_arguments() {
         let _serial = serial();
-        let fake = Fake::new("printf 'x'");
+        let fake = Fake::new("printf 'x200'");
         fake.curl()
             .get(&proxied(), &Part::Index(1_790_000_000), 64)
             .unwrap();
@@ -370,7 +399,7 @@ mod tests {
         let mut env = fake.lines("env");
         env.sort();
         assert_eq!(env, ["LC_ALL=C", "PATH=/usr/bin"]);
-        assert_eq!(argv("https://x/", 1, true)[15..], ["-K", "-", "https://x/"]);
+        assert_eq!(argv("https://x/", 1, true)[17..], ["-K", "-", "https://x/"]);
     }
 
     // The URL is the source and a relative part built from a number or a
@@ -392,7 +421,7 @@ mod tests {
             (Part::Object(&digest), format!("objects/{digest}")),
         ] {
             assert_eq!(part.relative(), tail);
-            let fake = Fake::new("printf 'x'");
+            let fake = Fake::new("printf 'x200'");
             fake.curl().get(&config(), &part, 8).unwrap();
             let args = fake.lines("arg");
             assert_eq!(
@@ -408,10 +437,10 @@ mod tests {
     #[test]
     fn test_the_cap_kills_the_program_at_the_first_byte_over() {
         let _serial = serial();
-        let exact = Fake::new("head -c 100 /dev/zero");
+        let exact = Fake::new("head -c 100 /dev/zero; printf 200");
         let body = exact.curl().get(&config(), &Part::Latest, 100).unwrap();
         assert_eq!(body.len(), 100);
-        let over = Fake::new("head -c 101 /dev/zero");
+        let over = Fake::new("head -c 101 /dev/zero; printf 200");
         assert_eq!(
             over.curl().get(&config(), &Part::Latest, 100),
             Err(Failure::TooLarge)
@@ -457,6 +486,26 @@ mod tests {
             killed.curl().get(&config(), &Part::Latest, 100),
             Err(Failure::Unreachable)
         );
+    }
+
+    // The program does not call a redirect an error, so the status it prints
+    // after the body decides: only 2xx gives the body, any other status is an
+    // error status, and a report that is not three digits is no answer.
+    #[test]
+    fn test_a_status_that_is_not_a_success_is_a_failure() {
+        let _serial = serial();
+        let get = |body: &str| Fake::new(body).curl().get(&config(), &Part::Latest, 100);
+        assert_eq!(get("printf 'ok200'"), Ok(b"ok".to_vec()));
+        assert_eq!(get("printf 204"), Ok(Vec::new()));
+        for status in ["301", "302", "307", "308", "404", "503"] {
+            let got = get(&format!("printf 'moved{status}'"));
+            assert_eq!(got, Err(Failure::HttpError), "{status}");
+        }
+        assert_eq!(get("printf 'moved'"), Err(Failure::Unreachable));
+        assert_eq!(get("printf 'ok20'"), Err(Failure::Unreachable));
+        assert_eq!(get("printf '2'"), Err(Failure::Unreachable));
+        assert_eq!(get("printf 000"), Err(Failure::Unreachable));
+        assert_eq!(get(":"), Err(Failure::Unreachable));
     }
 
     // A program that is not there is its own failure, not a network one.

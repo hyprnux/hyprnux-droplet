@@ -224,10 +224,11 @@ const fn stopped(failure: Failure) -> FetchResult {
 /// The series the machine already holds for the source it fetches from, or
 /// 0 when it holds none or the store cannot be read (`admit` is the one that
 /// decides then). For the official source it is the highest series ever
-/// admitted from it. For a developer's catalogue it is the series now
-/// current when the local anchor the administrator named made it, and 0
-/// otherwise: another signer has its own floor, and with no anchor named no
-/// local series is the one this source offers.
+/// admitted from it. For a developer's catalogue it is the highest series
+/// ever admitted from the local anchor the administrator named, whether it
+/// is the series now current or a floor kept while another signer is, and 0
+/// when no anchor is named: no local series is the one this source offers
+/// then. Each signer has its own floor, the same one `admit` holds.
 fn known_series(store: &Store, developer: &DeveloperMode) -> u64 {
     let pointer = store
         .open()
@@ -240,9 +241,9 @@ fn known_series(store: &Store, developer: &DeveloperMode) -> u64 {
     if !developer.is_on() {
         return pointer.held_floor(&Signer::Hyprnux);
     }
-    match (&pointer.anchor, developer.signer()) {
-        (Signer::Local(active), Some(chosen)) if active == chosen => pointer.serial,
-        _ => 0,
+    match developer.signer() {
+        Some(chosen) => pointer.held_floor(&Signer::Local(chosen.clone())),
+        None => 0,
     }
 }
 
@@ -379,7 +380,9 @@ fn fetch_objects(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::admit::test_support::{anchors, Bench, FakeGpgv, Staged, SIGNATURE};
+    use crate::catalog::admit::test_support::{
+        admitted, anchors, Bench, FakeGpgv, Staged, SIGNATURE,
+    };
     use crate::catalog::admit::{admit, AdmitRequest};
     use crate::catalog::build::test_support::{put, ship, T0};
     use crate::catalog::config::test_support::config_store;
@@ -453,7 +456,8 @@ mod tests {
                  rel=${{url#{PREFIX}}}\n\
                  case \"$rel\" in v1/*) ;; *) exit 22 ;; esac\n\
                  [ -f '{served}'/\"$rel\" ] || exit 22\n\
-                 exec cat '{served}'/\"$rel\"",
+                 cat '{served}'/\"$rel\"\n\
+                 printf 200",
                 log = self.log().display()
             ));
         }
@@ -681,6 +685,12 @@ mod tests {
         let empty = Store::new(rig.bench.tmp.path().join("none"), 0);
         assert_eq!(known_series(&empty, &DeveloperMode::Off), 0);
         assert_eq!(known_series(&empty, &dev), 0);
+        // An official series admitted after it makes the local one no longer
+        // current, but the floor kept for the local anchor holds.
+        let held = rig.staged.serial;
+        admitted(&rig.bench, 2, 100, &[]);
+        assert_eq!(known_series(store, &dev), held);
+        assert_eq!(known_series(store, &other), 0);
     }
 
     // Anything but ten digits is refused before it is made a path.
@@ -837,6 +847,9 @@ mod tests {
             ("exit 28", FetchResult::Unreachable, "unreachable\n"),
             ("exit 22", FetchResult::HttpError, "http-error\n"),
             ("exit 63", FetchResult::TooLarge, "too-large\n"),
+            // A redirect is not followed, and the program ends well with its
+            // body: the status it prints says what the server answered.
+            ("printf 'moved302'", FetchResult::HttpError, "http-error\n"),
         ] {
             let program = rig.script(body);
             let got = rig.run_with(

@@ -88,12 +88,33 @@ fn rule(why: impl Into<String>) -> IndexError {
     IndexError::Malformed(why.into())
 }
 
+/// The marks that set the direction of the text around them, outside the
+/// two ranges of [`is_direction_mark`].
+const DIRECTION_MARKS: [char; 3] = ['\u{61c}', '\u{200e}', '\u{200f}'];
+
+/// Whether `c` is a mark that sets the direction of the text around it: the
+/// Arabic letter mark, the left-to-right and right-to-left marks, the
+/// embeddings and overrides (U+202A to U+202E) and the isolates (U+2066 to
+/// U+2069). They are not control characters, yet one of them can make a
+/// terminal show a line backwards.
+fn is_direction_mark(c: char) -> bool {
+    DIRECTION_MARKS.contains(&c)
+        || ('\u{202a}'..='\u{202e}').contains(&c)
+        || ('\u{2066}'..='\u{2069}').contains(&c)
+}
+
+/// Whether `c` may not be in a note: a control character or a direction mark.
+fn is_unsafe_char(c: char) -> bool {
+    c.is_control() || is_direction_mark(c)
+}
+
 /// Whether `note` is a text a withdrawal may carry: 1 to [`MAX_NOTE_CHARS`]
-/// characters, none of them a control character. A note is shown on a
-/// terminal, where an escape sequence or a line break in it would move the
-/// cursor or hide what the lines around it say.
+/// characters, none of them a control character or a direction mark. A note
+/// is shown on a terminal, where an escape sequence or a line break in it
+/// would move the cursor or hide what the lines around it say, and a
+/// direction mark would turn the text around.
 pub(crate) fn note_is_valid(note: &str) -> bool {
-    (1..=MAX_NOTE_CHARS).contains(&note.chars().count()) && !note.chars().any(char::is_control)
+    (1..=MAX_NOTE_CHARS).contains(&note.chars().count()) && !note.chars().any(is_unsafe_char)
 }
 
 /// Why a version was withdrawn: the closed list.
@@ -795,6 +816,27 @@ mod tests {
         for text in bad {
             assert!(!good(text), "{text:?}");
         }
+    }
+
+    // The direction marks are no control characters, yet each one is
+    // refused, the two ends of every range included; the characters next to
+    // them and text that is written right to left are not.
+    #[test]
+    fn test_withdrawal_note_holds_no_direction_mark() {
+        let path = "/withdrawn/1/note";
+        let good = |text: &str| parse(&with(good_index(), path, json!(text))).is_ok();
+        let marks = ('\u{202a}'..='\u{202e}')
+            .chain('\u{2066}'..='\u{2069}')
+            .chain(['\u{61c}', '\u{200e}', '\u{200f}']);
+        for mark in marks {
+            assert!(!good(&format!("before{mark}after")), "{mark:?}");
+            assert!(!good(&mark.to_string()), "{mark:?}");
+            assert!(note_is_valid("fine") && !note_is_valid(&format!("fine{mark}")));
+        }
+        for next in ['\u{202f}', '\u{2065}', '\u{200d}', '\u{61b}'] {
+            assert!(good(&format!("before{next}after")), "{next:?}");
+        }
+        assert!(good("שלום and مرحبا"));
     }
 
     #[test]
