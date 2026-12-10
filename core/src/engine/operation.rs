@@ -1598,9 +1598,12 @@ mod tests {
         assert_eq!(meta.nlink(), 1);
         assert_eq!(writer.read().unwrap(), Some(sample()));
         fs::set_permissions(&lock, Permissions::from_mode(0o700)).unwrap();
-        writer.write(&refusal()).unwrap();
+        // One value, written then read back: refusal() stamps the time it
+        // ends, so two calls can fall on each side of a second.
+        let refused = refusal();
+        writer.write(&refused).unwrap();
         assert_eq!(fs::metadata(&lock).unwrap().mode() & 0o7777, 0o600);
-        assert_eq!(writer.read().unwrap(), Some(refusal()));
+        assert_eq!(writer.read().unwrap(), Some(refused));
     }
 
     // A descriptor of the folder locked by an outsider blocks nothing: the
