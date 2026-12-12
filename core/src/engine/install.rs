@@ -47,6 +47,7 @@ use crate::core::types::DropletName;
 use crate::engine::atomic_write::{random_name, EngineFile, Writer};
 use crate::engine::journal::{self, Carried, DropletWrites, FileWrite, PackageStep, PatchWrite};
 use crate::engine::lock::RunLock;
+use crate::engine::operation::is_interruption;
 use crate::engine::plan::{unmet_requirement, Plan};
 use crate::engine::replace;
 use crate::engine::state::{AppliedDroplet, DropletStatus, State, STATE_FILE};
@@ -68,8 +69,8 @@ pub struct InstallOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skipped {
     pub name: DropletName,
-    /// Which droplet it waits for, in a few words: it starts with "it
-    /// requires" or "the run of".
+    /// Why it is not tried, in a few words: it starts with "it requires",
+    /// "the run of" or "stopped".
     pub why: String,
 }
 
@@ -258,6 +259,9 @@ pub fn prepare(selected: &[&DiscoveredDroplet]) -> Result<Vec<DropletWrites>, Dr
     Ok(all)
 }
 
+/// Why the droplets after an interrupted one are not tried.
+const INTERRUPTED_SKIP: &str = "stopped: the system asked to stop during a package update";
+
 /// Applies `writes` in order, each journaled as part of the install
 /// `command` (one history entry, which undo reverts whole). A droplet that
 /// fails is rolled back by its journal and the loop goes on: a
@@ -265,7 +269,10 @@ pub fn prepare(selected: &[&DiscoveredDroplet]) -> Result<Vec<DropletWrites>, Dr
 /// this run, or is not applied whole in the state. A failure that leaves its
 /// journal on disk (the rollback itself could not finish) stops the loop,
 /// and every droplet after it is skipped: the next run resumes that journal
-/// before anything else is written.
+/// before anything else is written. A failure that is an interruption (the
+/// system asked to stop while pacman ran) stops the loop the same way: the
+/// signal handler only lives around each pacman call, so a droplet started
+/// after it would run a transaction nothing can interrupt any more.
 pub fn apply(
     writer: &Writer,
     lock: &RunLock,
@@ -306,11 +313,13 @@ pub fn apply_observed(
         notes: Vec::new(),
     };
     let mut journal_left_by: Option<DropletName> = None;
+    let mut interrupted = false;
     for (index, droplet) in writes.iter().enumerate() {
         let why = match &journal_left_by {
             Some(by) => Some(format!(
                 "the run of '{by}' left its journal: the next run finishes it first"
             )),
+            None if interrupted => Some(INTERRUPTED_SKIP.to_string()),
             None => why_skipped(droplet, &outcome, state),
         };
         if let Some(why) = why {
@@ -327,6 +336,7 @@ pub fn apply_observed(
                 outcome.notes.extend(note);
             }
             Err(error) => {
+                interrupted = is_interruption(&error);
                 outcome.failed.push((droplet.name.clone(), error));
                 if !matches!(writer.read(EngineFile::Journal), Ok(None)) {
                     journal_left_by = Some(droplet.name.clone());
@@ -759,6 +769,8 @@ mod tests {
     struct FakePacman {
         calls: RefCell<Vec<Vec<String>>>,
         fail_on: Option<&'static str>,
+        /// The failure of `fail_on` says a signal was noted while pacman ran.
+        interrupt: bool,
         /// A removal that names this package fails (pacman -R refuses).
         fail_remove_on: Option<&'static str>,
         /// Any removal takes this folder away first (a kernel that goes
@@ -784,9 +796,14 @@ mod tests {
                 .fail_on
                 .is_some_and(|bad| names_text.iter().any(|n| n == bad))
             {
+                let status = if self.interrupt {
+                    "exit status: 1; signal 15 noted while it ran"
+                } else {
+                    "exit status: 1"
+                };
                 return Err(DropletError::PacmanFailed {
                     action: "-S",
-                    status: "exit status: 1".to_string(),
+                    status: status.to_string(),
                     outcome: "nothing added".to_string(),
                 });
             }
@@ -1791,6 +1808,60 @@ mod tests {
         assert!(pacman.calls.borrow().is_empty());
         assert!(b.journal_exists());
         assert!(state_names(&b).is_empty());
+    }
+
+    // A failure that is an interruption stops the loop: no other droplet
+    // reaches pacman, each is skipped with the reason, and the run still
+    // carries the interruption as a failure.
+    #[test]
+    fn test_an_interruption_starts_no_further_droplet() {
+        let b = Bench::new();
+        b.system("a", "packages:\n  install: [t-a]\n");
+        b.system("b", "packages:\n  install: [t-b]\n");
+        let w = b.writer();
+        let mut run = start(&b, &w);
+        let pacman = FakePacman {
+            fail_on: Some("t-a"),
+            interrupt: true,
+            ..FakePacman::default()
+        };
+        let (_, outcome) = plan_install(&b, &w, &mut run, &pacman);
+        assert!(outcome.applied.is_empty());
+        assert_eq!(failed_names(&outcome), ["a"]);
+        assert!(
+            is_interruption(&outcome.failed[0].1),
+            "{}",
+            outcome.failed[0].1
+        );
+        assert_eq!(outcome.skipped.len(), 1, "{:?}", outcome.skipped);
+        assert_eq!(outcome.skipped[0].name.as_str(), "b");
+        assert_eq!(
+            outcome.skipped[0].why,
+            "stopped: the system asked to stop during a package update"
+        );
+        assert_eq!(*pacman.calls.borrow(), [["t-a"]]);
+        assert!(state_names(&b).is_empty());
+    }
+
+    // A failure that is no interruption leaves the next independent
+    // droplet to run, as before.
+    #[test]
+    fn test_a_plain_failure_still_lets_the_next_droplet_run() {
+        let b = Bench::new();
+        b.system("a", "packages:\n  install: [t-a]\n");
+        b.system("b", "packages:\n  install: [t-b]\n");
+        let w = b.writer();
+        let mut run = start(&b, &w);
+        let pacman = FakePacman {
+            fail_on: Some("t-a"),
+            ..FakePacman::default()
+        };
+        let (_, outcome) = plan_install(&b, &w, &mut run, &pacman);
+        assert!(!is_interruption(&outcome.failed[0].1));
+        assert_eq!(failed_names(&outcome), ["a"]);
+        assert_eq!(applied_names(&outcome), ["b"]);
+        assert!(outcome.skipped.is_empty(), "{:?}", outcome.skipped);
+        assert_eq!(pacman.calls.borrow().len(), 2);
     }
 
     // A state record whose patch target is relative, or not the
