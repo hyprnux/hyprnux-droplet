@@ -103,9 +103,11 @@ fn is_direction_mark(c: char) -> bool {
         || ('\u{2066}'..='\u{2069}').contains(&c)
 }
 
-/// Whether `c` may not be in a note: a control character or a direction mark.
+/// Whether `c` may not be in a note: a control character, a direction mark,
+/// or the line and paragraph separators, which are not control characters but
+/// break a line on a terminal all the same.
 fn is_unsafe_char(c: char) -> bool {
-    c.is_control() || is_direction_mark(c)
+    c.is_control() || is_direction_mark(c) || matches!(c, '\u{2028}' | '\u{2029}')
 }
 
 /// Whether `note` is a text a withdrawal may carry: 1 to [`MAX_NOTE_CHARS`]
@@ -835,6 +837,9 @@ mod tests {
         }
         for next in ['\u{202f}', '\u{2065}', '\u{200d}', '\u{61b}'] {
             assert!(good(&format!("before{next}after")), "{next:?}");
+        }
+        for separator in ['\u{2028}', '\u{2029}'] {
+            assert!(!good(&format!("before{separator}after")), "{separator:?}");
         }
         assert!(good("שלום and مرحبا"));
     }
