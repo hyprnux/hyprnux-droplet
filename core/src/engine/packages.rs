@@ -202,7 +202,9 @@ impl Pacman {
     /// those already absent from the database: they count as removed and
     /// never reach pacman, so a disable can be run again. A
     /// database that cannot be read refuses the step, pacman never started.
-    /// A failure is never retried with other options.
+    /// A failure is never retried with other options. A signal noted while
+    /// pacman runs makes the step fail the way [`Pacman::install`] does,
+    /// even when pacman succeeded, so no later step starts.
     pub fn remove(&self, names: &[PackageName]) -> Result<Vec<PackageName>, DropletError> {
         if names.is_empty() {
             return Ok(Vec::new());
@@ -217,7 +219,7 @@ impl Pacman {
         }
         let noting = Noting::start()?;
         let status = match self.run(&REMOVE_ARGS, &present) {
-            Ok(status) if status.success() => return Ok(absent),
+            Ok(status) if status.success() && noting.noted().is_none() => return Ok(absent),
             Ok(status) => describe(status, noting.noted()),
             Err(e) => format!("{} not started: {e}", self.program.display()),
         };
@@ -1535,6 +1537,66 @@ mod tests {
             );
             assert!(fake.installed().contains("t-dkms"));
             assert_eq!(fake.calls("arg").len(), 1);
+        }
+    }
+
+    // While pacman removes, SIGINT to the engine is noted: the engine
+    // waits for pacman, and once it ends, with an error or not, the step
+    // fails with the interruption error an install gives. Same method as
+    // the reinstall's test: pacman blocks on a FIFO the test holds.
+    #[test]
+    fn test_signal_noted_while_removing_is_an_interruption() {
+        let _serial = serial();
+        // The fake pacman only runs its hook for `-S`, so the removal is
+        // given a script of its own that blocks the same way.
+        let hook = "top=\"$(dirname \"$(dirname \"$0\")\")\"\n\
+                    printf 'pid %s\\n' \"$$\" > \"$top/ready\"\n\
+                    read -r code < \"$top/hold\"\n\
+                    exit \"$code\"";
+        for code in ["1", "0"] {
+            let fake = Fake::new("pacman-rem-sig-", 0, 0, "");
+            fake.add_installed("t-old");
+            make_fifo(&fake.path("ready"));
+            make_fifo(&fake.path("hold"));
+            let mut ready = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(fake.path("ready"))
+                .unwrap();
+            let pacman = pacman_script(&fake, hook);
+            let end = fake.path("ready");
+            let run = std::thread::spawn(move || {
+                let _end = EndOnDrop(end);
+                pacman
+                    .remove(&[package("t-old")])
+                    .map_err(|e| (is_interruption(&e), e.to_string()))
+            });
+
+            let line = read_line(&mut ready);
+            assert!(line.starts_with("pid "), "pacman did not start: {line}");
+            // SAFETY: raise(3) signals this thread, and returns once the
+            // handler has run: the signal is noted before pacman is let go.
+            let rc = unsafe { libc::raise(libc::SIGINT) };
+            assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+            assert!(!run.is_finished(), "the engine did not wait for pacman");
+            OpenOptions::new()
+                .write(true)
+                .open(fake.path("hold"))
+                .unwrap()
+                .write_all(format!("{code}\n").as_bytes())
+                .unwrap();
+
+            let (interrupted, text) = run.join().unwrap().unwrap_err();
+            assert!(interrupted, "{text}");
+            assert_eq!(
+                text,
+                format!(
+                    "pacman -R failed (exit {code}; signal {} noted while it ran): \
+                     nothing is retried",
+                    libc::SIGINT
+                )
+            );
+            assert!(fake.installed().contains("t-old"));
         }
     }
 
