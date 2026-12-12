@@ -95,7 +95,8 @@ A file is a droplet only when it is named `droplet.yaml`. Discovery
 
 The same name in both: the system copy wins, the git copy is ignored with
 a warning. The same name twice in one source (all git caches count as one):
-every copy is refused.
+every copy is refused. A name held twice among the local folders is refused
+there and never hides the system copy.
 
 **Reading another tree:** `--droplets-dir <DIR>` reads only that folder
 (handy to validate a droplet before packaging it); `--sysroot <DIR>` reads

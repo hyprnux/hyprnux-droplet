@@ -11,3 +11,4 @@ pub mod resolver;
 pub mod selector;
 pub mod system;
 pub mod types;
+pub(crate) mod yaml_bounds;

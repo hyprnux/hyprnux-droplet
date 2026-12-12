@@ -24,8 +24,18 @@ pub struct ReadOptions {
     pub droplets_dir: Option<PathBuf>,
 
     /// Read hardware, system droplets and repository config under this root
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, value_name = "DIR", value_parser = absolute_root)]
     pub sysroot: Option<PathBuf>,
+}
+
+/// The value of `--sysroot`, refused unless it is an absolute path: an empty
+/// or a relative one would put every read under the current folder.
+fn absolute_root(text: &str) -> Result<PathBuf, String> {
+    let root = PathBuf::from(text);
+    if root.is_absolute() {
+        return Ok(root);
+    }
+    Err(format!("{text} must be absolute to be read under --sysroot"))
 }
 
 impl ReadOptions {
@@ -512,6 +522,17 @@ mod tests {
         let opts = ReadOptions::default();
         assert_eq!(opts.trust(), Trust::root_only());
         assert_eq!(opts.root(), Path::new("/"));
+    }
+
+    // `--sysroot` is refused where it is parsed when it is empty or relative.
+    #[test]
+    fn test_sysroot_must_be_absolute() {
+        assert_eq!(absolute_root("/r").unwrap(), PathBuf::from("/r"));
+        assert_eq!(absolute_root("/").unwrap(), PathBuf::from("/"));
+        for bad in ["", "r", "./r", "../r"] {
+            let error = absolute_root(bad).unwrap_err();
+            assert!(error.contains("must be absolute"), "{bad:?}: {error}");
+        }
     }
 
     #[test]

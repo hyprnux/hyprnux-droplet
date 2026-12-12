@@ -25,7 +25,11 @@
 //! - an invalid droplet is reported, never dropped silently;
 //! - the first source given wins (system, then local folders, then git
 //!   caches; local folders first with `local_apply`): the same name in a later one is ignored with a warning; the
-//!   same name twice in one source refuses every copy;
+//!   same name twice in one source refuses every copy; a name held twice
+//!   among the local folders is set aside there and never hides the system
+//!   copy;
+//! - a droplet file whose aliases expand it past twice the size cap is
+//!   refused as too large;
 //! - per source, at most 256 `droplet.yaml`, 4096 entries per folder and
 //!   256 issues: past any of them the whole source is refused, with one
 //!   issue, never read in part.
@@ -47,6 +51,7 @@ use thiserror::Error;
 use super::droplet::Droplet;
 use super::payload::PayloadAccess;
 use super::types::{DropletName, RepoName};
+use super::yaml_bounds::expands_past;
 use crate::catalog::anchors::Signer;
 use crate::catalog::build::{
     BuildError, WithdrawnFile, MAX_WITHDRAWN_FILE_BYTES, WITHDRAWN_FILE_NAME,
@@ -65,6 +70,10 @@ pub const SYSTEM_WITHDRAWN_FILE: &str = "usr/share/hyprnux/droplets/withdrawn.ya
 pub const DROPLET_FILE_NAME: &str = "droplet.yaml";
 /// A `droplet.yaml` larger than this is refused unread.
 pub const MAX_DROPLET_FILE_BYTES: u64 = 256 * 1024;
+/// What a droplet may expand to once its YAML aliases are replayed: nodes
+/// plus bytes of text, twice the file cap. A file with no alias spends about
+/// its own size, so only an alias can reach this (see the `yaml_bounds` module).
+const MAX_DROPLET_EXPANDED: usize = 2 * MAX_DROPLET_FILE_BYTES as usize;
 /// Folders deeper than this under a source root are not walked.
 pub const MAX_WALK_DEPTH: usize = 6;
 /// More `droplet.yaml` than this in one source refuse the whole source,
@@ -570,10 +579,29 @@ pub fn discover(sources: &[SourceSpec]) -> Discovery {
     let rank_of = |class: SourceClass| rank.iter().position(|c| *c == class).unwrap_or(usize::MAX);
 
     let mut counts: HashMap<(SourceClass, DropletName), usize> = HashMap::new();
+    for d in &found {
+        *counts
+            .entry((d.source.class(), d.droplet.name.clone()))
+            .or_default() += 1;
+    }
+    let duplicated: HashSet<(SourceClass, DropletName)> = counts
+        .into_iter()
+        .filter(|(_, n)| *n > 1)
+        .map(|(key, _)| key)
+        .collect();
+    // A name repeated among the local folders never claims the name: its
+    // copies are set aside below, so the copy of a lower source (the system
+    // one) serves as if no local copy existed. Computing the winner from the
+    // repeated copies would hide that copy for nothing.
+    let repeated_local = |class: SourceClass, name: &DropletName| {
+        class == SourceClass::Dir && duplicated.contains(&(class, name.clone()))
+    };
     let mut winner: HashMap<DropletName, SourceClass> = HashMap::new();
     for d in &found {
         let class = d.source.class();
-        *counts.entry((class, d.droplet.name.clone())).or_default() += 1;
+        if repeated_local(class, &d.droplet.name) {
+            continue;
+        }
         winner
             .entry(d.droplet.name.clone())
             .and_modify(|w| {
@@ -583,18 +611,14 @@ pub fn discover(sources: &[SourceSpec]) -> Discovery {
             })
             .or_insert(class);
     }
-    let duplicated: HashSet<(SourceClass, DropletName)> = counts
-        .into_iter()
-        .filter(|(_, n)| *n > 1)
-        .map(|(key, _)| key)
-        .collect();
 
     let mut droplets = Vec::new();
     for d in found {
         let class = d.source.class();
         let name = d.droplet.name.clone();
-        let best = winner[&name];
-        if class != best {
+        let best = winner.get(&name).copied().unwrap_or(class);
+        let local_repeat = repeated_local(class, &name);
+        if class != best && !local_repeat {
             issues.push(Issue {
                 path: d.path,
                 kind: IssueKind::Shadowed {
@@ -996,6 +1020,13 @@ pub(crate) fn parse_droplet(bytes: Vec<u8>, path: &Path) -> Result<(Droplet, Str
     let sha256 = hex::encode(Sha256::digest(&bytes));
     let content =
         String::from_utf8(bytes).map_err(|_| IssueKind::Invalid("not UTF-8".to_string()))?;
+    // Aliases must not get around the cap on the file: a document that
+    // expands past twice that cap is refused before it is built.
+    if expands_past(&content, MAX_DROPLET_EXPANDED) {
+        return Err(IssueKind::TooLarge {
+            max: MAX_DROPLET_FILE_BYTES,
+        });
+    }
 
     let droplet = Droplet::from_yaml_str(&content, path).map_err(|e| match e {
         DropletError::YamlParse { source, .. } => IssueKind::Invalid(source.to_string()),
@@ -2133,5 +2164,78 @@ mod tests {
             &found.issues[0].kind,
             IssueKind::Shadowed { winner, .. } if winner == "system"
         ));
+    }
+
+    // A name held by two local folders sets both copies aside with the
+    // duplicate issue and never hides the system copy, whichever side of the
+    // system source the local folders are read: the system copy serves as if
+    // no local copy existed. A name held once keeps winning as before.
+    #[test]
+    fn test_same_name_in_two_local_folders_keeps_the_system_copy() {
+        let tmp = scratch();
+        let root = source_root(&tmp, SYSTEM_DROPLETS_DIR);
+        put(&root, "cam/droplet.yaml", &droplet_yaml("cam"));
+        let one = mkdirs(tmp.path(), "one");
+        put(&one, "cam/droplet.yaml", &droplet_yaml("cam"));
+        let two = mkdirs(tmp.path(), "two");
+        put(&two, "cam/droplet.yaml", &droplet_yaml("cam"));
+        put(&two, "mine/droplet.yaml", &droplet_yaml("mine"));
+        let system = SourceSpec::system(tmp.path(), my_trust(&root));
+        let duplicate = IssueKind::Duplicate {
+            name: "cam".to_string(),
+            origin: "local".to_string(),
+        };
+
+        for sources in [
+            vec![
+                dir_spec(one.clone()).applied(),
+                dir_spec(two.clone()).applied(),
+                system.clone(),
+            ],
+            vec![system, dir_spec(one), dir_spec(two)],
+        ] {
+            let found = discover(&sources);
+            let kept: Vec<_> = found
+                .droplets
+                .iter()
+                .map(|d| (d.droplet.name.to_string(), d.source.clone()))
+                .collect();
+            assert_eq!(
+                kept.iter().filter(|(name, _)| name == "cam").count(),
+                1,
+                "{kept:?}"
+            );
+            assert!(kept.contains(&("cam".to_string(), DropletSource::System)));
+            assert!(kept.contains(&("mine".to_string(), DropletSource::Dir)));
+            assert_eq!(kinds(&found), vec![duplicate.clone(), duplicate.clone()]);
+        }
+    }
+
+    // A few kilobytes of anchors and aliases that stand for far more than
+    // the size cap are refused as too large, before anything is built; the
+    // same droplet without the amplification is read, and a `*` in a comment
+    // or a quoted string is not an alias.
+    #[test]
+    fn test_aliases_cannot_get_around_the_size_cap() {
+        let items = vec!["x"; 1000].join(", ");
+        let refs = vec!["*rows"; 600].join(", ");
+        let bomb = format!(
+            "{}rows: &rows [{items}]\ncopies: [{refs}]\n",
+            droplet_yaml("cam")
+        );
+        assert!((bomb.len() as u64) < MAX_DROPLET_FILE_BYTES);
+        assert_eq!(
+            parse_droplet(bomb.into_bytes(), Path::new("cam.yaml")).unwrap_err(),
+            IssueKind::TooLarge {
+                max: MAX_DROPLET_FILE_BYTES,
+            }
+        );
+
+        let starred = format!(
+            "# acpi*:HIMX1092:* and /dev/video*\n{}",
+            droplet_yaml("cam").replace("\"test\"", "\"binds *fast* &co\"")
+        );
+        let (droplet, _) = parse_droplet(starred.into_bytes(), Path::new("cam.yaml")).unwrap();
+        assert_eq!(droplet.description, "binds *fast* &co");
     }
 }

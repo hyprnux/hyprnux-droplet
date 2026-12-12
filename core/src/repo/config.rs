@@ -1,16 +1,18 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use crate::core::discovery::Trust;
+use crate::core::discovery::{open_issue, IssueKind, Trust};
 use crate::core::types::{RepoName, RepoUrl};
 use crate::error::DropletError;
 
 pub const CONFIG_FILE: &str = "/etc/hyprnux/droplets/repos.yaml";
 const DEFAULT_CACHE_DIR: &str = "/var/lib/hyprnux/droplets";
+/// Largest `repos.yaml`, in bytes.
+pub const MAX_CONFIG_FILE_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoConfig {
@@ -71,6 +73,56 @@ pub fn check_config_trust(path: &Path, top: &Path, trust: &Trust) -> Result<(), 
             .map_err(|kind| format!("{}: {kind}", part.display()))?;
     }
     Ok(())
+}
+
+/// Whether opening a file failed because it, or a folder above it, is not
+/// there: the same answer as the file not existing.
+fn is_missing(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ENOTDIR)
+}
+
+/// The bytes of the config file at `path`; `None` when there is no file
+/// (or a folder above it is missing). The file is opened without following a
+/// link and without waiting, then checked on the descriptor that is read: it
+/// must be a regular file of at most [`MAX_CONFIG_FILE_BYTES`]. A link, a
+/// FIFO, a device or a file past the bound is refused, never followed,
+/// waited on or read whole: under `--sysroot` the file lies in a tree that
+/// the person running the command chose, and root reads it at `/`.
+fn read_config_file(path: &Path) -> Result<Option<Vec<u8>>, DropletError> {
+    let refused =
+        |kind: IssueKind| DropletError::RepoRefused(format!("{}: {kind}", path.display()));
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if is_missing(&e) => return Ok(None),
+        Err(e) => {
+            return Err(match open_issue(&e, path) {
+                IssueKind::SymlinkSkipped => refused(IssueKind::SymlinkSkipped),
+                _ => DropletError::Io(e),
+            })
+        }
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(refused(IssueKind::NotRegularFile));
+    }
+    let too_large = IssueKind::TooLarge {
+        max: MAX_CONFIG_FILE_BYTES,
+    };
+    if meta.len() > MAX_CONFIG_FILE_BYTES {
+        return Err(refused(too_large));
+    }
+    let mut bytes = Vec::new();
+    (&file)
+        .take(MAX_CONFIG_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_CONFIG_FILE_BYTES {
+        return Err(refused(too_large));
+    }
+    Ok(Some(bytes))
 }
 
 /// Refuses a local droplet folder that is relative, or holds `.` or `..`.
@@ -268,13 +320,11 @@ impl RepoConfig {
     pub fn load_from(path: &str) -> Result<Self, DropletError> {
         let path = Path::new(path);
 
-        if !path.exists() {
+        let Some(content) = read_config_file(path)? else {
             return Ok(Self::default());
-        }
-
-        let content = fs::read_to_string(path)?;
+        };
         let config: RepoConfig =
-            serde_yaml::from_str(&content).map_err(|e| DropletError::YamlParse {
+            serde_yaml::from_slice(&content).map_err(|e| DropletError::YamlParse {
                 path: path.to_path_buf(),
                 source: e,
             })?;
@@ -603,5 +653,55 @@ mod tests {
             "https://new-url.com/droplets.git"
         );
         assert_eq!(config.repos[0].tag, Some("v2.0".to_string()));
+    }
+
+    // The config is read the way the engine reads its other bounded files:
+    // a link is not followed, a FIFO is refused without waiting for a
+    // writer, a folder is not a file, and a file past the bound is not read.
+    // A missing file or folder above it is still the default.
+    #[test]
+    fn test_config_file_is_read_bounded_and_without_links() {
+        use std::ffi::CString;
+
+        let scratch = crate::test_dirs::scratch("config-bounded-");
+        let dir = scratch.path();
+        let refused = |name: &str| {
+            let path = dir.join(name);
+            RepoConfig::load_from(path.to_str().unwrap())
+                .unwrap_err()
+                .to_string()
+        };
+
+        let real = dir.join("real.yaml");
+        fs::write(&real, "repos: []\n").unwrap();
+        std::os::unix::fs::symlink(&real, dir.join("link.yaml")).unwrap();
+        assert!(refused("link.yaml").contains("symbolic link"));
+        assert!(RepoConfig::load_from(real.to_str().unwrap())
+            .unwrap()
+            .repos
+            .is_empty());
+
+        let fifo = CString::new(dir.join("fifo.yaml").as_os_str().as_bytes()).unwrap();
+        // SAFETY: `fifo` is a valid NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(refused("fifo.yaml").contains("not a regular file"));
+
+        fs::create_dir(dir.join("folder.yaml")).unwrap();
+        assert!(refused("folder.yaml").contains("not a regular file"));
+
+        let big = vec![b'#'; MAX_CONFIG_FILE_BYTES as usize + 1];
+        fs::write(dir.join("big.yaml"), big).unwrap();
+        assert!(refused("big.yaml").contains("larger than"));
+        let mut limit = b"repos: []\n".to_vec();
+        limit.resize(MAX_CONFIG_FILE_BYTES as usize, b'#');
+        fs::write(dir.join("limit.yaml"), limit).unwrap();
+        let at_limit = dir.join("limit.yaml");
+        assert!(RepoConfig::load_from(at_limit.to_str().unwrap()).is_ok());
+
+        for missing in ["absent.yaml", "real.yaml/below.yaml"] {
+            let path = dir.join(missing);
+            let config = RepoConfig::load_from(path.to_str().unwrap()).unwrap();
+            assert_eq!(config.repos.len(), 1);
+        }
     }
 }
