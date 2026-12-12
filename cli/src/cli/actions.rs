@@ -577,7 +577,10 @@ mod tests {
     #[test]
     fn test_upgrade_makes_no_git_call() {
         let code = body("cmd_upgrade");
-        assert!(!code.contains("git::") && !code.contains("sync_repo"), "{code}");
+        assert!(
+            !code.contains("git::") && !code.contains("sync_repo"),
+            "{code}"
+        );
         assert!(code.contains("cmd_install(None, false)"), "{code}");
     }
 

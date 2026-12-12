@@ -35,7 +35,9 @@ fn absolute_root(text: &str) -> Result<PathBuf, String> {
     if root.is_absolute() {
         return Ok(root);
     }
-    Err(format!("{text} must be absolute to be read under --sysroot"))
+    Err(format!(
+        "{text} must be absolute to be read under --sysroot"
+    ))
 }
 
 impl ReadOptions {
