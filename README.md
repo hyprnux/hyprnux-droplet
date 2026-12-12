@@ -365,9 +365,14 @@ is the entry. `undo` after it therefore disables the version now applied; it
 does not bring the old one back.
 
 A machine already past its first boots (its `firstboot-done` marker is
-written) does not receive an upgrade by itself: the first-boot unit does not
-run again. The route is `sudo hyprnux-droplet upgrade`, or `install` or
-`install --only <name>`. Making the unit run again for that is not done.
+written) still receives the newer versions of the droplets it has applied:
+a second boot unit, `hyprnux-droplet-upgrade.service`, runs at every boot and
+upgrades only those droplets. It never installs a droplet the machine does
+not have or one you disabled, and it never repairs, downgrades or updates the
+system. A droplet whose upgrade cannot run (pacman is busy, the network is
+down) stays at its version, and the next boot tries again. The same
+upgrade can be done by hand with `sudo hyprnux-droplet upgrade`, or `install`
+or `install --only <name>`, which do more than the boot unit does.
 
 ## Repository Structure
 

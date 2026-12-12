@@ -1,0 +1,79 @@
+# hyprnux-droplet-upgrade.service: at boot, brings the droplets this machine
+# already applies up to the versions the system now ships, and does nothing
+# else.
+#
+# `hyprnux-droplet install --upgrade-only` plans as `install` does, then keeps
+# only the upgrade steps of the droplets recorded as applied whole (and whose
+# requirements are applied). It never installs a droplet the machine does not
+# have or one the user disabled, never repairs, never downgrades, and never
+# runs a system update: a package a new version needs is added by pacman
+# alone, and a droplet that would have to wait for a pending system update is
+# left for a later boot. With nothing to upgrade it ends at once with 0.
+#
+# Started at every boot, by its link in multi-user.target.wants (the package
+# ships it, like the first-boot and resume units; pacman applies no preset).
+# There is no pacman hook: a hook runs inside the transaction, under its
+# database lock, so the pacman call of an upgrade started from it would be
+# refused. The engine does not wait for that lock either: when pacman is busy
+# or the network is down, the droplet that needed it is left at its version
+# with an error in the journal, and the next boot tries again. To turn it off:
+# `systemctl mask hyprnux-droplet-upgrade.service`.
+#
+# When it runs: only once the droplet first boot is done (the marker the
+# first-boot script writes), so that a machine that has not applied its
+# droplets yet leaves that to the first-boot unit, and never in the live ISO
+# (/run/archiso). It is ordered after the resume unit, so that a run a cut
+# left is finished first, and after the first-boot unit, so that the two never
+# plan at once (the engine's run lock would refuse the second anyway).
+#
+# DefaultDependencies=no: multi-user.target would otherwise wait for this
+# oneshot (a target orders itself after the units it wants), and nothing of
+# the boot, the login screen included, waits for an upgrade. The orderings the
+# default would give are written out instead.
+#
+# The engine is the main process, as in the resume unit: the stop signal
+# below reaches it and not a wrapper, and the unit needs no logind to start.
+#
+# No Restart= and no RemainAfterExit=: a failed upgrade is a failed unit,
+# visible in `systemctl --failed`, and the next boot tries again.
+
+[Unit]
+Description=Upgrade the droplets this machine already applies
+ConditionPathExists=/var/lib/hyprnux/droplets/firstboot-done
+ConditionPathExists=!/run/archiso
+DefaultDependencies=no
+Requires=sysinit.target
+Wants=network-online.target
+After=sysinit.target basic.target network-online.target hyprnux-droplet-resume.service hyprnux-droplet-firstboot.service
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/hyprnux-droplet install --upgrade-only
+Environment=PATH=/usr/bin LC_ALL=C
+# A bounded run: nothing of the boot or the session waits for this unit (no
+# Before= but shutdown.target, and DefaultDependencies=no keeps
+# multi-user.target from waiting), and a slow network or a stalled download
+# still ends. At the limit systemd stops the unit with the signal below, which
+# lets a running pacman transaction and its DKMS build end first; a run cut
+# all the same leaves its journal for the resume unit, and the next boot tries
+# again.
+TimeoutStartSec=45min
+# A stop sends SIGINT to the main process alone (KillMode=mixed), never to
+# pacman or its hooks: the engine notes the signal while pacman runs and lets
+# the transaction end. With the default control-group the signal would reach
+# every process of the unit and cut pacman in the middle of a transaction.
+# A run cut all the same leaves its journal, which the resume unit replays at
+# the next boot. 20 minutes to finish a package, its hooks and a DKMS build
+# before systemd kills the whole group.
+KillMode=mixed
+KillSignal=SIGINT
+TimeoutStopSec=20min
+# The session goes first for the CPU. No idle I/O class: it would stretch
+# the window in which the system is half updated.
+Nice=10
+SyslogLevelPrefix=yes
+
+[Install]
+WantedBy=multi-user.target

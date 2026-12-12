@@ -108,6 +108,9 @@ pub(super) enum Scope<'a> {
     /// This droplet's step and the steps of the droplets it requires that
     /// are not applied whole (`op install`).
     WithRequirements(&'a DropletName),
+    /// The upgrades of the droplets already applied, and no other step
+    /// (`install --upgrade-only`, at boot).
+    UpgradesOnly,
 }
 
 /// The real install: the lock, then everything read at `/`
@@ -116,14 +119,18 @@ pub(super) enum Scope<'a> {
 /// core, each journaled. No flag moves a read: no sysroot, no droplets dir.
 /// `only` narrows the plan to that droplet's step, refused before
 /// any write when it has none or a droplet it requires is not applied.
-pub fn cmd_install(only: Option<&DropletName>) -> anyhow::Result<()> {
+/// `upgrades_only` (not with `only`) narrows it to the upgrades of the droplets
+/// the state holds applied whole: nothing is refused, an empty plan is a
+/// run that does nothing.
+pub fn cmd_install(only: Option<&DropletName>, upgrades_only: bool) -> anyhow::Result<()> {
     let writer = Writer::system();
     // The lock first, then the state and everything else.
     let (lock, mut state) = lock_and_resume(&writer, true)?;
     let lock = lock.ok_or_else(|| anyhow::anyhow!("the run lock was not taken"))?;
-    let scope = match only {
-        Some(name) => Scope::Only(name),
-        None => Scope::All,
+    let scope = match (only, upgrades_only) {
+        (Some(name), _) => Scope::Only(name),
+        (None, true) => Scope::UpgradesOnly,
+        (None, false) => Scope::All,
     };
     install_locked(&writer, &lock, &mut state, scope, &mut NoProgress)
 }
@@ -171,6 +178,7 @@ pub(super) fn install_locked<W: Watch>(
         Scope::All => run,
         Scope::Only(name) => plan::only(run, name, state, edition)?,
         Scope::WithRequirements(name) => plan::only_with_requirements(run, name, state, edition)?,
+        Scope::UpgradesOnly => plan::upgrades_only(run, state),
     };
     watch.planned(&run.steps.iter().map(|s| s.name.clone()).collect::<Vec<_>>());
     println!(
@@ -450,7 +458,7 @@ pub fn cmd_upgrade(dry_run: bool) -> anyhow::Result<()> {
     }
 
     println!("  Reinstalling droplets...");
-    cmd_install(None)?;
+    cmd_install(None, false)?;
 
     println!("{}", "\n✓ Upgrade complete".green());
 

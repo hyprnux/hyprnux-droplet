@@ -412,6 +412,31 @@ pub fn only(
     Ok(plan)
 }
 
+/// `install --upgrade-only`: `plan` narrowed to the upgrades of the droplets
+/// the state holds applied whole, so that a machine that is past its first
+/// boot gets the newer versions this system ships of what it already runs,
+/// and nothing else. It never keeps an install (a droplet the state does not
+/// record, which includes one the user disabled, since a disable removes its
+/// record), a downgrade, or a repair (a record `partial` is for the user or
+/// the first-boot run to mend). An upgrade whose droplet requires one that
+/// is not applied whole is left out too: it could not be laid down. The plan's
+/// order is kept, and nothing is refused: no upgrade left is an empty plan.
+pub fn upgrades_only(mut plan: Plan, state: &State) -> Plan {
+    let droplets = &plan.droplets;
+    plan.steps.retain(|step| {
+        let recorded_whole = state
+            .applied_droplets
+            .iter()
+            .any(|d| d.name.as_str() == step.name && d.status == DropletStatus::Applied);
+        let requirements_met = droplets
+            .iter()
+            .find(|d| d.name.as_str() == step.name)
+            .is_some_and(|d| missing_requirements(d, state).is_empty());
+        step.action == DropletAction::Upgrade && recorded_whole && requirements_met
+    });
+    plan
+}
+
 /// `install --only <name> --with-requirements`: `plan` narrowed to the step
 /// of `name` and the steps of every droplet it requires, directly or through
 /// another, that the state does not hold applied whole, in the plan's order.
@@ -1049,6 +1074,115 @@ mod tests {
         let narrowed =
             only_with_requirements(plan, &dn("gaze"), &state, Edition::Community).unwrap();
         assert_eq!(steps(&narrowed), vec!["face"]);
+    }
+
+    /// Makes the step of `name` an `action` from version 1, the version
+    /// `applied` records.
+    fn set_action(plan: &mut Plan, name: &str, action: DropletAction) {
+        let step = plan.steps.iter_mut().find(|s| s.name == name).unwrap();
+        step.action = action;
+        step.from_version = Some(1);
+    }
+
+    // The upgrade of a droplet applied whole is kept, and what the plan holds
+    // besides the steps is left as it was.
+    #[test]
+    fn test_upgrades_only_keeps_the_upgrade_of_an_applied_droplet() {
+        let mut state = State::new();
+        state.add_droplet(applied("colour"));
+        let mut plan = camera_plan();
+        set_action(&mut plan, "colour", DropletAction::Upgrade);
+        let narrowed = upgrades_only(plan, &state);
+        assert_eq!(steps(&narrowed), vec!["colour"]);
+        assert_eq!(narrowed.steps[0].action, DropletAction::Upgrade);
+        assert_eq!(narrowed.droplets.len(), 3);
+        assert_eq!(narrowed.already_applied, vec!["old".to_string()]);
+    }
+
+    // An install, a downgrade and a repair are never kept, even for a droplet
+    // the state holds whole.
+    #[test]
+    fn test_upgrades_only_drops_install_downgrade_and_repair() {
+        let mut state = State::new();
+        for name in ["colour", "face", "gaze"] {
+            state.add_droplet(applied(name));
+        }
+        let mut plan = camera_plan();
+        set_action(&mut plan, "colour", DropletAction::Downgrade);
+        set_action(&mut plan, "face", DropletAction::Repair);
+        assert_eq!(plan.steps[2].action, DropletAction::Install);
+        let narrowed = upgrades_only(plan, &state);
+        assert!(narrowed.steps.is_empty(), "{:?}", steps(&narrowed));
+    }
+
+    // A droplet the state does not record (never applied, or disabled: a
+    // disable removes the record) gets no step, whatever its action.
+    #[test]
+    fn test_upgrades_only_drops_a_droplet_the_state_does_not_record() {
+        let mut plan = camera_plan();
+        set_action(&mut plan, "colour", DropletAction::Upgrade);
+        assert_eq!(steps(&plan), vec!["colour", "face", "gaze"]);
+        let narrowed = upgrades_only(plan, &State::new());
+        assert!(narrowed.steps.is_empty(), "{:?}", steps(&narrowed));
+    }
+
+    // A record that is not whole is a repair for another command, never an
+    // upgrade, even if a step of that action were planned for it.
+    #[test]
+    fn test_upgrades_only_drops_a_partial_record() {
+        let mut state = State::new();
+        let mut colour = applied("colour");
+        colour.status = DropletStatus::Partial;
+        state.add_droplet(colour);
+        for action in [DropletAction::Upgrade, DropletAction::Repair] {
+            let mut plan = camera_plan();
+            set_action(&mut plan, "colour", action);
+            let narrowed = upgrades_only(plan, &state);
+            assert!(narrowed.steps.is_empty(), "{action:?}");
+        }
+    }
+
+    // An upgrade whose droplet requires one that is not applied whole is left
+    // out: not recorded, or recorded partial. Applied whole, it is kept, and
+    // so is the upgrade of the requirement itself, in the plan's order.
+    #[test]
+    fn test_upgrades_only_needs_every_requirement_applied() {
+        let upgrade_both = || {
+            let mut plan = camera_plan();
+            set_action(&mut plan, "face", DropletAction::Upgrade);
+            set_action(&mut plan, "gaze", DropletAction::Upgrade);
+            plan
+        };
+
+        let mut state = State::new();
+        state.add_droplet(applied("gaze"));
+        let narrowed = upgrades_only(upgrade_both(), &state);
+        assert!(narrowed.steps.is_empty(), "{:?}", steps(&narrowed));
+
+        let mut face = applied("face");
+        face.status = DropletStatus::Partial;
+        state.add_droplet(face);
+        let narrowed = upgrades_only(upgrade_both(), &state);
+        assert!(narrowed.steps.is_empty(), "{:?}", steps(&narrowed));
+
+        let mut state = State::new();
+        state.add_droplet(applied("face"));
+        state.add_droplet(applied("gaze"));
+        let narrowed = upgrades_only(upgrade_both(), &state);
+        assert_eq!(steps(&narrowed), vec!["face", "gaze"]);
+    }
+
+    // A step of a droplet the plan does not hold cannot be checked for its
+    // requirements, so it is left out.
+    #[test]
+    fn test_upgrades_only_drops_a_step_without_its_droplet() {
+        let mut state = State::new();
+        state.add_droplet(applied("colour"));
+        let mut plan = camera_plan();
+        set_action(&mut plan, "colour", DropletAction::Upgrade);
+        plan.droplets.retain(|d| d.name.as_str() != "colour");
+        let narrowed = upgrades_only(plan, &state);
+        assert!(narrowed.steps.is_empty(), "{:?}", steps(&narrowed));
     }
 
     /// What a DKMS module of `hm1092` looks like in a kernel's index.

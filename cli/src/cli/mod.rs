@@ -48,6 +48,11 @@ pub enum Commands {
         /// clap, before the root check and the run lock
         #[arg(long, value_name = "NAME")]
         only: Option<DropletName>,
+        // Apply only the upgrades of the droplets already applied, never an
+        // install, a repair or a downgrade (the boot unit that keeps a
+        // machine past its first boot up to date)
+        #[arg(long, conflicts_with = "only")]
+        upgrade_only: bool,
         /// Read flags, honoured with --dry-run only
         #[command(flatten)]
         read: ReadOptions,
@@ -318,12 +323,16 @@ pub fn execute(command: Commands, dry_run: bool, json: bool) -> anyhow::Result<(
         Commands::Inventory { read } => inventory::cmd_inventory(json, &read),
         Commands::List { matching, read } => info::cmd_list(matching, json, &read),
         Commands::Plan { verbose, read } => info::cmd_plan(verbose, json, &read),
-        Commands::Install { only, read } => {
+        Commands::Install {
+            only,
+            upgrade_only,
+            read,
+        } => {
             if dry_run {
-                dry_run::cmd_install_dry_run(json, &read, only.as_ref())
+                dry_run::cmd_install_dry_run(json, &read, only.as_ref(), upgrade_only)
             } else {
                 refuse_read_flags(&read)?;
-                actions::cmd_install(only.as_ref())
+                actions::cmd_install(only.as_ref(), upgrade_only)
             }
         }
         Commands::Enable { name } => actions::cmd_enable(&name, dry_run),
@@ -356,6 +365,7 @@ mod tests {
     fn test_install_dry_run_needs_no_root() {
         let install = Commands::Install {
             only: None,
+            upgrade_only: false,
             read: ReadOptions::default(),
         };
         assert!(!requires_root(&install, true));
@@ -388,10 +398,19 @@ mod tests {
         // `install --only` is an install, same rule.
         let only = Commands::Install {
             only: Some(DropletName::new("x".to_string()).unwrap()),
+            upgrade_only: false,
             read: ReadOptions::default(),
         };
         assert!(!requires_root(&only, true));
         assert!(requires_root(&only, false));
+        // So is `install --upgrade-only`.
+        let upgrades = Commands::Install {
+            only: None,
+            upgrade_only: true,
+            read: ReadOptions::default(),
+        };
+        assert!(!requires_root(&upgrades, true));
+        assert!(requires_root(&upgrades, false));
     }
 
     /// A number for each command, from a match with no catch-all: a command
@@ -613,6 +632,7 @@ mod tests {
             (
                 Commands::Install {
                     only: None,
+                    upgrade_only: false,
                     read: read(),
                 },
                 true,
@@ -676,6 +696,31 @@ mod tests {
         use clap::Parser;
         let all = std::iter::once("hyprnux-droplet").chain(args.iter().copied());
         Wrap::try_parse_from(all).map(|wrap| wrap.command)
+    }
+
+    // `install --upgrade-only` is a flag of `install` that takes no value and
+    // cannot be given with `--only`: the one asks for the upgrades of what is
+    // applied, the other for one droplet, whatever its action.
+    #[test]
+    fn test_install_upgrade_only_flag_conflicts_with_only() {
+        assert!(matches!(
+            parse(&["install", "--upgrade-only"]),
+            Ok(Commands::Install {
+                only: None,
+                upgrade_only: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(&["install"]),
+            Ok(Commands::Install {
+                upgrade_only: false,
+                ..
+            })
+        ));
+        assert!(parse(&["install", "--upgrade-only", "--only", "camera-ipu6"]).is_err());
+        assert!(parse(&["install", "--only", "camera-ipu6", "--upgrade-only"]).is_err());
+        assert!(parse(&["install", "--upgrade-only", "extra"]).is_err());
     }
 
     // The command lines of the Settings helper's unit: `op` takes a verb and

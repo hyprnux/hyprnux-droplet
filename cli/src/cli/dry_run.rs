@@ -242,11 +242,13 @@ pub fn plan_lines(run: &Plan) -> Vec<String> {
 }
 
 /// `install --dry-run`: no root needed, honours `--droplets-dir` and
-/// `--sysroot` like `plan`; `only` narrows it as the real install does.
+/// `--sysroot` like `plan`; `only` and `upgrades_only` narrow it as the real
+/// install does.
 pub fn cmd_install_dry_run(
     json: bool,
     read: &ReadOptions,
     only: Option<&DropletName>,
+    upgrades_only: bool,
 ) -> anyhow::Result<()> {
     let hardware = read.hardware()?;
     let system = read.system_facts();
@@ -267,6 +269,9 @@ pub fn cmd_install_dry_run(
     let mut run = plan_with_updates(&discovery, &hardware, &system, &state, edition, updates)?;
     if let Some(name) = only {
         run = plan::only(run, name, &state, edition)?;
+    }
+    if upgrades_only {
+        run = plan::upgrades_only(run, &state);
     }
     if json {
         println!("{}", serde_json::to_string_pretty(&dry_run_json(&run))?);
@@ -962,6 +967,61 @@ mod tests {
         let json = dry_run_json(&narrowed);
         assert_eq!(json["apply"].as_array().unwrap().len(), 1);
         assert_eq!(json["apply"][0]["name"], "colour");
+    }
+
+    /// A whole record of the system droplet `name`, at `version`.
+    fn system_record(name: &str, version: u32) -> AppliedDroplet {
+        AppliedDroplet {
+            name: DropletName::new(name.to_string()).unwrap(),
+            version,
+            applied_at: chrono::Utc::now(),
+            patches: Vec::new(),
+            packages_added: Vec::new(),
+            packages_listed: Vec::new(),
+            repo: "system".to_string(),
+            source_sha256: None,
+            files: Vec::new(),
+            dirs: Vec::new(),
+            status: DropletStatus::Applied,
+            run: String::new(),
+        }
+    }
+
+    // `install --dry-run --upgrade-only` shows the plan the real run applies:
+    // the upgrade of a droplet applied whole, and neither the install of a
+    // droplet nothing records nor a droplet already at its shipped version.
+    #[test]
+    fn test_dry_run_upgrade_only_shows_the_upgrades_alone() {
+        let facts = camera_options().system_facts();
+        let hw = camera_options().hardware().unwrap();
+        let discovery = Discovery {
+            droplets: vec![
+                from_source("face", DropletSource::System, ""),
+                from_source("colour", DropletSource::System, ""),
+                from_source("depth", DropletSource::System, ""),
+            ],
+            issues: Vec::new(),
+            ..Default::default()
+        };
+        let mut state = State::new();
+        state.add_droplet(system_record("face", 0));
+        state.add_droplet(system_record("colour", 1));
+        let run = plan(&discovery, &hw, &facts, &state, Edition::Community).unwrap();
+        let mut actions: Vec<String> = dry_run_json(&run)["apply"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| format!("{} {}", a["name"].as_str().unwrap(), a["action"]))
+            .collect();
+        actions.sort();
+        assert_eq!(actions, vec!["depth \"install\"", "face \"upgrade\""]);
+
+        let json = dry_run_json(&plan::upgrades_only(run, &state));
+        let apply = json["apply"].as_array().unwrap();
+        assert_eq!(apply.len(), 1, "{json}");
+        assert_eq!(apply[0]["name"], "face");
+        assert_eq!(apply[0]["action"], "upgrade");
+        assert_eq!(apply[0]["from_version"], 0);
     }
 
     /// The PCI vendor the first selector of `droplet` asks for.

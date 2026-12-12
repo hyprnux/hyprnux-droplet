@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Static checks of the first-boot unit of hyprnux-droplet, of the units, the
-# user and the hook of the catalogue fetch, of the PKGBUILD lines that
-# install them and of the paths the scripts share with the units and the
-# engine. It only reads files: bash and grep, no systemd, no
-# docker, safe to run anywhere. One FAIL line per problem, one ok line per
-# group of checks, a non-zero exit when anything failed.
+# Static checks of the first-boot, resume and upgrade units of
+# hyprnux-droplet, of the units, the user and the hook of the catalogue
+# fetch, of the PKGBUILD lines that install them and of the paths the
+# scripts share with the units and the engine. It only reads files: bash and
+# grep, no systemd, no docker, safe to run anywhere. One FAIL line per
+# problem, one ok line per group of checks, a non-zero exit when anything
+# failed.
 #
 #   tests/units/test-units.sh
 set -euo pipefail
@@ -211,6 +212,68 @@ grep -qF 'ln -s ../hyprnux-droplet-resume.service \' "$PKGBUILD" \
     || bad "the PKGBUILD does not ship the resume unit's link in multi-user.target.wants"
 fi
 group "the resume unit replays the journal a cut left, at boot, before the first-boot unit, and never restarts"
+
+# --- the upgrade unit brings the applied droplets up to date, at boot only ---
+UPGRADE=$SD/hyprnux-droplet-upgrade.service
+for line in \
+    'Type=oneshot' \
+    'ExecStart=/usr/bin/hyprnux-droplet install --upgrade-only' \
+    'Environment=PATH=/usr/bin LC_ALL=C' \
+    'ConditionPathExists=/var/lib/hyprnux/droplets/firstboot-done' \
+    'ConditionPathExists=!/run/archiso' \
+    'DefaultDependencies=no' \
+    'Wants=network-online.target' \
+    'Conflicts=shutdown.target' \
+    'Before=shutdown.target' \
+    'KillMode=mixed' \
+    'KillSignal=SIGINT' \
+    'WantedBy=multi-user.target'; do
+    need "$UPGRADE" "$line"
+done
+timeout_upgrade=$(active "$UPGRADE" | sed -n 's/^TimeoutStartSec=//p')
+[[ $timeout_upgrade =~ ^[0-9]+(s|min)$ ]] \
+    || bad "TimeoutStartSec of the upgrade unit is not a bound (got '${timeout_upgrade:-nothing}')"
+for target in graphical.target multi-user.target display-manager.service; do
+    active "$UPGRADE" | grep -E '^(Before|RequiredBy|Requires)=' | grep -qF "$target" \
+        && bad "the upgrade unit holds $target back"
+done
+after=$(active "$UPGRADE" | sed -n 's/^After=//p' | tr ' ' '\n')
+for unit in network-online.target sysinit.target basic.target \
+    hyprnux-droplet-resume.service hyprnux-droplet-firstboot.service; do
+    grep -qxF "$unit" <<< "$after" || bad "the upgrade unit is not ordered after $unit"
+done
+if active "$UPGRADE" | grep -E '^Before=' | grep -vxF 'Before=shutdown.target' | grep -q .; then
+    bad "the upgrade unit orders itself before something other than shutdown.target"
+fi
+if active "$UPGRADE" | grep -qE '^(Restart|RemainAfterExit)='; then
+    bad "the upgrade unit restarts itself or stays active: a failed upgrade must show as failed and end"
+fi
+stop=$(active "$UPGRADE" | sed -n 's/^TimeoutStopSec=//p')
+case $stop in
+    *min) (( ${stop%min} >= 10 )) || bad "TimeoutStopSec=$stop of the upgrade unit is too short for a transaction" ;;
+    *) bad "TimeoutStopSec of the upgrade unit is not set in minutes (got '${stop:-nothing}')" ;;
+esac
+if active "$UPGRADE" | grep -qE 'pacman|--only|-Sy|-Su'; then
+    bad "the upgrade unit runs pacman or one droplet: it only upgrades what is applied, never a system update"
+fi
+# The first-boot script writes the marker the condition names, and a hook
+# would start the unit under pacman's database lock: it has none.
+grep -qxF 'DONE="$STATE_DIR/firstboot-done"' "$SCRIPT" \
+    || bad "the upgrade unit's marker is not the one the first-boot script writes"
+if compgen -G "$PKG/hooks/*upgrade*" > /dev/null \
+    || grep -lE 'start.*hyprnux-droplet-upgrade' "$PKG"/hooks/* 2> /dev/null | grep -q .; then
+    bad "a pacman hook starts the upgrade unit: it would run under pacman's database lock"
+fi
+group "the upgrade unit runs at boot once the first boot is done, after the resume and first-boot units, never in the live ISO, and starts no pacman hook"
+if (( have_recipe )); then
+grep -qF 'install -Dm644 systemd/hyprnux-droplet-upgrade.service \' "$PKGBUILD" \
+    && grep -qF '"$pkgdir/usr/lib/systemd/system/hyprnux-droplet-upgrade.service"' "$PKGBUILD" \
+    || bad "the PKGBUILD does not install the upgrade unit in usr/lib/systemd/system"
+grep -qF 'ln -s ../hyprnux-droplet-upgrade.service \' "$PKGBUILD" \
+    && grep -qF '"$pkgdir/usr/lib/systemd/system/multi-user.target.wants/hyprnux-droplet-upgrade.service"' "$PKGBUILD" \
+    || bad "the PKGBUILD does not ship the upgrade unit's link in multi-user.target.wants"
+group "the package installs the upgrade unit and its link"
+fi
 
 # --- the folder of the operation file is made at every boot ---
 TMPFILES=$PKG/tmpfiles.d/hyprnux-droplet.conf
