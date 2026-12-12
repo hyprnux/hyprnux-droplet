@@ -104,7 +104,7 @@ All 10 phases of the implementation plan have been successfully completed.
   - `install`: Full droplet application
   - `disable`: Remove its patch and files by proof + the packages it added
   - `cleanup`: Show managed packages
-  - `upgrade`: Sync + reinstall
+  - `upgrade`: Reinstall (no repository sync)
   - `undo`: Disable every droplet of the last install
   - `check-compat`: Pacman hook: reports applied droplets whose kernel modules are missing (never fails the transaction)
 - **Features**:

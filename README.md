@@ -306,8 +306,7 @@ halves. A package held back with `IgnorePkg` does not count. When pacman
 cannot answer, the install goes on as before, with one warning line.
 `check-compat` never asks.
 
-`install` (and `upgrade`, which runs it after syncing the repositories)
-reads each droplet's record in the state and decides:
+`install` (and `upgrade`, which runs it) reads each droplet's record in the state and decides:
 
 | Record | Action |
 |---|---|

@@ -246,7 +246,19 @@ impl RepoConfig {
     /// and a warning, never an error (the default install never read it).
     pub fn for_real_install() -> (Option<LocalApply>, Option<String>) {
         match Self::load_trusted(Path::new(CONFIG_FILE), Path::new("/"), &Trust::root_only()) {
-            Ok((config, warning)) => (config.local_apply_dirs(), warning),
+            Ok((config, warning)) => {
+                let refused: Vec<String> = config
+                    .local_dirs
+                    .iter()
+                    .filter_map(|dir| match config.check_local_dir_source(dir) {
+                        Err(DropletError::RepoRefused(why)) => Some(why),
+                        _ => None,
+                    })
+                    .collect();
+                let warning = warning.into_iter().chain(refused).collect::<Vec<_>>();
+                let warning = (!warning.is_empty()).then(|| warning.join("; "));
+                (config.local_apply_dirs(), warning)
+            }
             Err(e) => (
                 None,
                 Some(format!(
@@ -257,11 +269,36 @@ impl RepoConfig {
     }
 
     /// The folders the commands that apply read, when `local_apply` is set.
+    /// A refused folder ([`Self::check_local_dir_source`]) is set aside and
+    /// the others are kept; no folder left gives `None`.
     pub fn local_apply_dirs(&self) -> Option<LocalApply> {
-        (self.local_apply && !self.local_dirs.is_empty()).then(|| LocalApply {
-            dirs: self.local_dirs.clone(),
+        let dirs: Vec<PathBuf> = self
+            .local_dirs
+            .iter()
+            .filter(|dir| self.check_local_dir_source(dir).is_ok())
+            .cloned()
+            .collect();
+        (self.local_apply && !dirs.is_empty()).then(|| LocalApply {
+            dirs,
             owners: self.local_owners.clone(),
         })
+    }
+
+    /// Refuses a local folder that holds content fetched from the network:
+    /// one under `cache_dir` (compared component by component, so a sibling
+    /// sharing the prefix is not under it) or one with a `.git` entry (never
+    /// followed). Root must never apply what git downloaded.
+    pub fn check_local_dir_source(&self, path: &Path) -> Result<(), DropletError> {
+        let downloaded =
+            path.starts_with(&self.cache_dir) || fs::symlink_metadata(path.join(".git")).is_ok();
+        if downloaded {
+            Err(DropletError::RepoRefused(format!(
+                "Folder '{}' is refused: droplets downloaded from the network are never applied.",
+                path.display()
+            )))
+        } else {
+            Ok(())
+        }
     }
 
     /// The same config without the keys of `local_apply` and `local_owners`.
@@ -606,6 +643,64 @@ mod tests {
         assert!(again.remove_local_dir(dir, |_| Some(1000)));
         assert!(!again.local_apply && again.local_owners.is_empty());
         assert!(!again.remove_local_dir(dir, |_| Some(1000)));
+    }
+
+    fn config_with_cache(cache: &Path) -> RepoConfig {
+        RepoConfig {
+            cache_dir: cache.to_path_buf(),
+            ..RepoConfig::default()
+        }
+    }
+
+    // A folder under the cache is refused, one that only shares its prefix
+    // is not.
+    #[test]
+    fn test_local_dir_under_cache_dir_refused() {
+        let config = config_with_cache(Path::new("/var/cache/x"));
+        let cache = Path::new("/var/cache/x");
+        assert!(config.check_local_dir_source(cache).is_err());
+        let err = config
+            .check_local_dir_source(Path::new("/var/cache/x/repo/droplets"))
+            .unwrap_err();
+        assert!(err.to_string().contains(
+            "Folder '/var/cache/x/repo/droplets' is refused: droplets downloaded from the \
+             network are never applied."
+        ));
+        let sibling = Path::new("/var/cache/x-other");
+        assert!(config.check_local_dir_source(sibling).is_ok());
+    }
+
+    // A folder holding a `.git` entry is refused, a link included, and a
+    // plain folder is accepted.
+    #[test]
+    fn test_local_dir_with_git_entry_refused() {
+        let scratch = crate::test_dirs::scratch("config-local-git-");
+        let config = config_with_cache(Path::new("/var/cache/x"));
+        let plain = scratch.path().join("plain");
+        let cloned = scratch.path().join("cloned");
+        let linked = scratch.path().join("linked");
+        for dir in [&plain, &cloned, &linked] {
+            fs::create_dir(dir).unwrap();
+        }
+        fs::create_dir(cloned.join(".git")).unwrap();
+        std::os::unix::fs::symlink("/nonexistent", linked.join(".git")).unwrap();
+        assert!(config.check_local_dir_source(&plain).is_ok());
+        assert!(config.check_local_dir_source(&cloned).is_err());
+        assert!(config.check_local_dir_source(&linked).is_err());
+    }
+
+    // The install sources set a refused entry aside and keep the others.
+    #[test]
+    fn test_install_local_dirs_skip_refused_entry() {
+        let mut config = config_with_cache(Path::new("/var/cache/x"));
+        for dir in ["/var/cache/x/repo", "/srv/droplets"] {
+            config.add_local_dir(Path::new(dir), true, None);
+        }
+        let local = config.local_apply_dirs().unwrap();
+        assert_eq!(local.dirs, vec![PathBuf::from("/srv/droplets")]);
+        let mut only_refused = config_with_cache(Path::new("/var/cache/x"));
+        only_refused.add_local_dir(Path::new("/var/cache/x/repo"), true, None);
+        assert!(only_refused.local_apply_dirs().is_none());
     }
 
     // Removing one folder of two drops the uid only the removed

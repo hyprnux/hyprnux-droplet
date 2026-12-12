@@ -23,7 +23,6 @@ use super::compat;
 use super::dry_run::plan_lines;
 use super::sources::{ask_updates, print_issues, say_if_unknown};
 use hyprnux_droplet_core::repo::config::{RepoConfig, CONFIG_FILE};
-use hyprnux_droplet_core::repo::git;
 use hyprnux_droplet_core::DropletError;
 
 /// Reads the state, then resumes the run a cut left, if any, with the run
@@ -434,27 +433,15 @@ pub fn cmd_cleanup(dry_run: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `upgrade`: the install alone. Git repositories are not synced here: what
+/// they download is never applied, so root has no reason to reach the network
+/// for it (`repo sync` still does).
 pub fn cmd_upgrade(dry_run: bool) -> anyhow::Result<()> {
     println!("{}", "Upgrading droplets...".bold());
 
     if dry_run {
-        println!(
-            "{}",
-            "[DRY RUN] Would sync repositories and reinstall droplets".yellow()
-        );
+        println!("{}", "[DRY RUN] Would reinstall droplets".yellow());
         return Ok(());
-    }
-
-    let config = RepoConfig::load()?;
-    let enabled = config.enabled_repos();
-
-    println!("  Syncing repositories...");
-    for repo in enabled {
-        if git::is_repo_cloned(&repo.name, &config.cache_dir) {
-            if let Err(e) = git::sync_repo(repo, &config.cache_dir) {
-                eprintln!("    {} Failed to sync {}: {}", "✗".red(), repo.name, e);
-            }
-        }
     }
 
     println!("  Reinstalling droplets...");
@@ -584,6 +571,14 @@ mod tests {
     /// run to (the one `op install` runs too).
     fn install_code() -> String {
         body("cmd_install") + &body("install_locked")
+    }
+
+    // `upgrade` is the install alone: no git call, no network for root.
+    #[test]
+    fn test_upgrade_makes_no_git_call() {
+        let code = body("cmd_upgrade");
+        assert!(!code.contains("git::") && !code.contains("sync_repo"), "{code}");
+        assert!(code.contains("cmd_install(None, false)"), "{code}");
     }
 
     // The real install reads at `/` only: no read flag, no variable

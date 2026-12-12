@@ -200,6 +200,9 @@ pub(crate) fn local_add_at(
     dry_run: bool,
 ) -> anyhow::Result<bool> {
     check_local_dir(dir)?;
+    let path = config_str(config)?;
+    let mut loaded = RepoConfig::load_from(path)?;
+    loaded.check_local_dir_source(dir)?;
     let meta = fs::symlink_metadata(dir).map_err(|e| anyhow::anyhow!("{}: {e}", dir.display()))?;
     if !meta.is_dir() {
         anyhow::bail!("{} is not a folder (a link is not followed)", dir.display());
@@ -218,8 +221,6 @@ pub(crate) fn local_add_at(
         }
         None
     };
-    let path = config_str(config)?;
-    let mut loaded = RepoConfig::load_from(path)?;
     let changed = loaded.add_local_dir(dir, apply, owner);
     if changed && !dry_run {
         loaded.save_to(path)?;

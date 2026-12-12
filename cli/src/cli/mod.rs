@@ -63,7 +63,7 @@ pub enum Commands {
     Disable { name: String },
     #[command(about = "Show orphan packages that can be removed")]
     Cleanup,
-    #[command(about = "Sync repositories and reinstall droplets")]
+    #[command(about = "Reinstall droplets")]
     Upgrade,
     #[command(about = "Revert last operation")]
     Undo,
