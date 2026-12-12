@@ -27,6 +27,7 @@ use std::os::unix::fs::{fchown, DirBuilderExt, MetadataExt, OpenOptionsExt, Perm
 use std::path::{Path, PathBuf};
 
 use crate::core::types::{CreatableDir, FileMode};
+use crate::core::yaml_bounds::expands_past;
 use crate::error::DropletError;
 
 /// Where new files are born and removed files pass. Created by
@@ -1214,6 +1215,15 @@ pub fn read_engine_file(
         .read_to_end(&mut bytes)
         .map_err(|e| failed(target, "reading the file", e))?;
     if bytes.len() as u64 > file.max_bytes() {
+        return Err(file.refused(format!("is larger than {} bytes", file.max_bytes())));
+    }
+    // YAML aliases must not get around that cap: a document that expands
+    // past twice the cap is refused like one past the cap. The catalogue
+    // configuration is TOML and has no aliases.
+    let yaml = matches!(file, EngineFile::State | EngineFile::Journal);
+    let bound = (file.max_bytes() as usize).saturating_mul(2);
+    let text = std::str::from_utf8(&bytes).unwrap_or("");
+    if yaml && expands_past(text, bound) {
         return Err(file.refused(format!("is larger than {} bytes", file.max_bytes())));
     }
     Ok(Some(bytes))

@@ -659,6 +659,22 @@ mod tests {
         }
     }
 
+    // Aliases must not get around the cap on the file: a few kilobytes that
+    // expand past twice the cap are refused like a file past the cap.
+    #[test]
+    fn test_state_aliases_past_the_bound_refused() {
+        let root = Root::new();
+        let rows = vec!["x"; 2000].join(", ");
+        let refs = vec!["*rows"; 1100].join(", ");
+        let bomb = format!("rows: &rows [{rows}]\ncopies: [{refs}]\n");
+        assert!(bomb.len() < 1024 * 1024);
+        put(&root.file(), bomb.as_bytes());
+        fs::set_permissions(root.file(), Permissions::from_mode(0o644)).unwrap();
+
+        assert_refused(root.load(), "larger than 1048576 bytes");
+        assert_eq!(fs::read(root.file()).unwrap(), bomb.as_bytes());
+    }
+
     // State: a state file of another owner is refused, and so is a
     // folder of another owner on the way (the policy names the owner).
     #[test]

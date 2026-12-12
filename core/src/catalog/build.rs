@@ -54,15 +54,22 @@ use crate::core::discovery::{self, SourceSpec, Trust, DROPLET_FILE_NAME, MAX_DRO
 use crate::core::droplet::DROPLET_FORMAT;
 use crate::core::edition::Edition;
 use crate::core::types::DropletName;
+use crate::core::yaml_bounds::expands_past;
 
 /// The file of the committed withdrawals, in the droplets folder.
 pub const WITHDRAWN_FILE_NAME: &str = "withdrawn.yaml";
 /// A list of withdrawals larger than this is refused unread: 256 entries of
 /// the longest kind fit well below it.
 pub const MAX_WITHDRAWN_FILE_BYTES: u64 = 128 * 1024;
+/// What a list of withdrawals may expand to once its YAML aliases are
+/// replayed: twice the file cap (see the `yaml_bounds` module).
+const MAX_WITHDRAWN_EXPANDED: usize = 2 * MAX_WITHDRAWN_FILE_BYTES as usize;
 /// The largest object read back from a previous publication: the largest
 /// file a manifest can list.
 const MAX_OBJECT_BYTES: u64 = MAX_DROPLET_FILE_BYTES;
+/// What an old `droplet.yaml` may expand to once its YAML aliases are
+/// replayed: twice the cap on the object.
+const MAX_OBJECT_EXPANDED: usize = 2 * MAX_OBJECT_BYTES as usize;
 
 /// Why a publication was not built. Every refusal is decided before
 /// anything is written to the output folder.
@@ -190,6 +197,12 @@ impl WithdrawnFile {
         let blank = |line: &str| line.trim().is_empty() || line.trim_start().starts_with('#');
         if text.lines().all(blank) {
             return Ok(Self(Vec::new()));
+        }
+        // Aliases must not get around the cap on the file.
+        if expands_past(text, MAX_WITHDRAWN_EXPANDED) {
+            return Err(BuildError::Withdrawn(format!(
+                "larger than {MAX_WITHDRAWN_FILE_BYTES} bytes"
+            )));
         }
         serde_yaml::from_str(text).map_err(|e| BuildError::Withdrawn(flat(&e.to_string())))
     }
@@ -440,6 +453,13 @@ fn kept_requires(
         .ok_or_else(|| lacks(DROPLET_FILE_NAME))?;
     let bytes =
         read_object(&previous.dir, &yaml.sha256)?.ok_or_else(|| lacks(DROPLET_FILE_NAME))?;
+    // Aliases must not get around the cap on the object.
+    let text = std::str::from_utf8(&bytes).unwrap_or("");
+    if expands_past(text, MAX_OBJECT_EXPANDED) {
+        return Err(BuildError::Previous(format!(
+            "{DROPLET_FILE_NAME} of {name} {version}: larger than {MAX_OBJECT_BYTES} bytes"
+        )));
+    }
     let kept: KeptRequirements = serde_yaml::from_slice(&bytes).map_err(|e| {
         BuildError::Previous(format!(
             "{DROPLET_FILE_NAME} of {name} {version}: {}",
@@ -1406,6 +1426,21 @@ mod tests {
             .is_empty());
         put(tmp.path(), "w.yaml", &[0xff, 0xfe]);
         assert!(WithdrawnFile::read(&tmp.path().join("w.yaml")).is_err());
+    }
+
+    // Aliases must not get around the cap on the file: a few kilobytes that
+    // expand past twice the cap are refused like a file past the cap.
+    #[test]
+    fn test_withdrawn_aliases_past_the_bound_are_refused() {
+        let rows = vec!["x"; 2000].join(", ");
+        let refs = vec!["*rows"; 70].join(", ");
+        let bomb = format!("rows: &rows [{rows}]\ncopies: [{refs}]\n");
+        assert!((bomb.len() as u64) < MAX_WITHDRAWN_FILE_BYTES);
+        let error = WithdrawnFile::parse(&bomb).unwrap_err();
+        assert!(
+            matches!(&error, BuildError::Withdrawn(why) if why.contains("larger than")),
+            "{error:?}"
+        );
     }
 
     #[test]

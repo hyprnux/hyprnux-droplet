@@ -7,12 +7,16 @@ use std::path::{Path, PathBuf};
 
 use crate::core::discovery::{open_issue, IssueKind, Trust};
 use crate::core::types::{RepoName, RepoUrl};
+use crate::core::yaml_bounds::expands_past;
 use crate::error::DropletError;
 
 pub const CONFIG_FILE: &str = "/etc/hyprnux/droplets/repos.yaml";
 const DEFAULT_CACHE_DIR: &str = "/var/lib/hyprnux/droplets";
 /// Largest `repos.yaml`, in bytes.
 pub const MAX_CONFIG_FILE_BYTES: u64 = 64 * 1024;
+/// What `repos.yaml` may expand to once its YAML aliases are replayed: nodes
+/// plus bytes of text, twice the file cap (see the `yaml_bounds` module).
+const MAX_CONFIG_EXPANDED: usize = 2 * MAX_CONFIG_FILE_BYTES as usize;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoConfig {
@@ -81,6 +85,34 @@ fn is_missing(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ENOTDIR)
 }
 
+/// `path` with its links resolved. A folder that is not there yet is
+/// resolved through its deepest existing ancestor, and the part that is
+/// missing is appended: a link above a folder to come must count as much
+/// as one on a folder that exists. `None` when it cannot be resolved: a
+/// link that points nowhere, a loop of links, a folder that cannot be
+/// searched, or a path that ends in `..`.
+fn resolve_with_missing_tail(path: &Path) -> Option<PathBuf> {
+    let mut missing = Vec::new();
+    let mut head = path;
+    loop {
+        match fs::canonicalize(head) {
+            Ok(mut resolved) => {
+                for part in missing.iter().rev() {
+                    resolved.push(part);
+                }
+                return Some(resolved);
+            }
+            // A dangling link is missing for `canonicalize` too, but it is
+            // an entry: stepping over it would hide where it points.
+            Err(e) if is_missing(&e) && fs::symlink_metadata(head).is_err() => {
+                missing.push(head.file_name()?);
+                head = head.parent()?;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 /// The bytes of the config file at `path`; `None` when there is no file
 /// (or a folder above it is missing). The file is opened without following a
 /// link and without waiting, then checked on the descriptor that is read: it
@@ -120,6 +152,11 @@ fn read_config_file(path: &Path) -> Result<Option<Vec<u8>>, DropletError> {
         .take(MAX_CONFIG_FILE_BYTES + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_CONFIG_FILE_BYTES {
+        return Err(refused(too_large));
+    }
+    // Aliases must not get around the cap on the file.
+    let text = std::str::from_utf8(&bytes).unwrap_or("");
+    if expands_past(text, MAX_CONFIG_EXPANDED) {
         return Err(refused(too_large));
     }
     Ok(Some(bytes))
@@ -285,12 +322,23 @@ impl RepoConfig {
     }
 
     /// Refuses a local folder that holds content fetched from the network:
-    /// one under `cache_dir` (compared component by component, so a sibling
-    /// sharing the prefix is not under it) or one with a `.git` entry (never
-    /// followed). Root must never apply what git downloaded.
+    /// one under `cache_dir` or one with a `.git` entry (never followed).
+    /// Both folders are resolved first, so a link to the cache, or a path
+    /// below a link into it, is seen for what it is; the comparison is then
+    /// made component by component, so a sibling sharing the prefix is not
+    /// under it. A folder that cannot be resolved is refused. Root must
+    /// never apply what git downloaded.
     pub fn check_local_dir_source(&self, path: &Path) -> Result<(), DropletError> {
-        let downloaded =
-            path.starts_with(&self.cache_dir) || fs::symlink_metadata(path.join(".git")).is_ok();
+        let downloaded = match resolve_with_missing_tail(path) {
+            None => true,
+            Some(real) => {
+                let cache = resolve_with_missing_tail(&self.cache_dir)
+                    .unwrap_or_else(|| self.cache_dir.clone());
+                path.starts_with(&self.cache_dir)
+                    || real.starts_with(&cache)
+                    || fs::symlink_metadata(real.join(".git")).is_ok()
+            }
+        };
         if downloaded {
             Err(DropletError::RepoRefused(format!(
                 "Folder '{}' is refused: droplets downloaded from the network are never applied.",
@@ -670,6 +718,36 @@ mod tests {
         assert!(config.check_local_dir_source(sibling).is_ok());
     }
 
+    // A link to the cache is under the cache, one to a sibling that only
+    // shares its prefix is not, and a folder that does not exist yet below
+    // a link into the cache is under it too.
+    #[test]
+    fn test_local_dir_links_are_resolved_before_the_cache_check() {
+        let scratch = crate::test_dirs::scratch("config-local-links-");
+        let cache = scratch.path().join("cache");
+        let sibling = scratch.path().join("cache-other");
+        fs::create_dir(&cache).unwrap();
+        fs::create_dir(&sibling).unwrap();
+        let config = config_with_cache(&cache);
+
+        let to_cache = scratch.path().join("to-cache");
+        let to_sibling = scratch.path().join("to-sibling");
+        std::os::unix::fs::symlink(&cache, &to_cache).unwrap();
+        std::os::unix::fs::symlink(&sibling, &to_sibling).unwrap();
+        assert!(config.check_local_dir_source(&to_cache).is_err());
+        assert!(config.check_local_dir_source(&to_sibling).is_ok());
+
+        let below_link = to_cache.join("repo").join("droplets");
+        assert!(config.check_local_dir_source(&below_link).is_err());
+        let below_sibling = to_sibling.join("repo");
+        assert!(config.check_local_dir_source(&below_sibling).is_ok());
+
+        let dangling = scratch.path().join("dangling");
+        let absent = scratch.path().join("absent");
+        std::os::unix::fs::symlink(&absent, &dangling).unwrap();
+        assert!(config.check_local_dir_source(&dangling).is_err());
+    }
+
     // A folder holding a `.git` entry is refused, a link included, and a
     // plain folder is accepted.
     #[test]
@@ -792,6 +870,15 @@ mod tests {
         fs::write(dir.join("limit.yaml"), limit).unwrap();
         let at_limit = dir.join("limit.yaml");
         assert!(RepoConfig::load_from(at_limit.to_str().unwrap()).is_ok());
+
+        // Aliases must not get around the cap: a few kilobytes that expand
+        // past twice the cap are refused like a file past the cap.
+        let rows = vec!["x"; 2000].join(", ");
+        let refs = vec!["*rows"; 100].join(", ");
+        let bomb = format!("rows: &rows [{rows}]\ncopies: [{refs}]\nrepos: []\n");
+        assert!((bomb.len() as u64) < MAX_CONFIG_FILE_BYTES);
+        fs::write(dir.join("bomb.yaml"), bomb).unwrap();
+        assert!(refused("bomb.yaml").contains("larger than"));
 
         for missing in ["absent.yaml", "real.yaml/below.yaml"] {
             let path = dir.join(missing);

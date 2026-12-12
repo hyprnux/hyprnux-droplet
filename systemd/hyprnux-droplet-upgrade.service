@@ -43,6 +43,12 @@ ConditionPathExists=/var/lib/hyprnux/droplets/firstboot-done
 ConditionPathExists=!/run/archiso
 DefaultDependencies=no
 Requires=sysinit.target
+# Wants= stays with After=: pacman downloads what a new version needs, and
+# without Wants= network-online.target is pulled in only when another unit
+# asks for it, so this unit would start at basic.target, before the network,
+# and an upgrade that needs a download would fail the same way at every
+# boot. The wait is this unit's own: DefaultDependencies=no and the lack of
+# Before= keep multi-user.target from waiting for it.
 Wants=network-online.target
 After=sysinit.target basic.target network-online.target hyprnux-droplet-resume.service hyprnux-droplet-firstboot.service
 Conflicts=shutdown.target
@@ -66,7 +72,9 @@ TimeoutStartSec=45min
 # every process of the unit and cut pacman in the middle of a transaction.
 # A run cut all the same leaves its journal, which the resume unit replays at
 # the next boot. 20 minutes to finish a package, its hooks and a DKMS build
-# before systemd kills the whole group.
+# before systemd kills the whole group. The 20 minutes stay: they bound one
+# pacman transaction (its download, its hooks and a DKMS build), and a
+# shorter bound would cut pacman in the middle of one.
 KillMode=mixed
 KillSignal=SIGINT
 TimeoutStopSec=20min
