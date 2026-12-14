@@ -536,7 +536,7 @@ hyprnux-droplet inventory --json | jq '.droplets[] | {name, state}'
 ```
 
 `inventory --json` gives the vendor and the model; `status` gives neither.
-The fields of `inventory --json` are described in `SETTINGS-CONTRACT.md`.
+The fields of `inventory --json` are described in [SETTINGS-CONTRACT.md](SETTINGS-CONTRACT.md).
 
 ### Testing in VM
 
@@ -683,6 +683,7 @@ yamllint droplet.yaml
 
 ## Resources
 
-- [Main Documentation](README.md)
+- [Main Documentation](../README.md)
 - [Implementation Details](IMPLEMENTATION.md)
+- [Development](DEVELOPMENT.md)
 - [Example Repository](https://github.com/hyprnux/droplets)

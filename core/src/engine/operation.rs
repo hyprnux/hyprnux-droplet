@@ -5,7 +5,7 @@
 //! for a package build that may take minutes. While it runs, `op` keeps
 //! `/run/hyprnux-droplet/operation.json` up to date, and Settings only reads
 //! that file: it never asks the engine anything again. The keys and their
-//! closed values are described in `SETTINGS-CONTRACT.md`; this file is the one
+//! closed values are described in `docs/SETTINGS-CONTRACT.md`; this file is the one
 //! place that writes them.
 //!
 //! The folder is root's (`0755`, made by `tmpfiles.d` at boot, and by `op`

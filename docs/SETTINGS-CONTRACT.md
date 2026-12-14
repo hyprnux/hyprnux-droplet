@@ -10,7 +10,7 @@ The contract has one version number per document, `schema`. The inventory
 (`hyprnux-droplet inventory --json`), the operation file (section 4) and the
 compatibility file (section 5) are all at schema 1. The engine carries the
 contract in this file and in its golden file,
-[`tests/golden/inventory-v1.json`](tests/golden/inventory-v1.json), which the
+[`tests/golden/inventory-v1.json`](../tests/golden/inventory-v1.json), which the
 test `test_inventory_matches_golden_file` compares with the real output on a
 made-up machine.
 

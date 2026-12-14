@@ -1,7 +1,7 @@
 //! `inventory`: what this computer has and what each droplet would do about
 //! it. The command is read-only and needs no root, so the Settings app can
 //! run it as the user. With `--json` it prints the typed value of the core
-//! (`core::inventory`, schema 1, described in `SETTINGS-CONTRACT.md`);
+//! (`core::inventory`, schema 1, described in `docs/SETTINGS-CONTRACT.md`);
 //! without it, a short English summary for a person.
 //!
 //! Unlike `status`, which is made to be pasted into a public report and
@@ -386,7 +386,7 @@ mod tests {
 
     // The JSON of `inventory --json` is the contract with Settings: this
     // file is its schema 1 on a made-up machine. A change that moves it
-    // either is a mistake or raises the schema (see SETTINGS-CONTRACT.md).
+    // either is a mistake or raises the schema (see docs/SETTINGS-CONTRACT.md).
     #[test]
     fn test_inventory_matches_golden_file() {
         let inventory = golden_inventory();

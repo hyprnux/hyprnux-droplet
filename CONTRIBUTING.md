@@ -119,7 +119,7 @@ CLI binary using clap derive.
 - `cli/actions.rs` — install, enable, disable, cleanup, upgrade, undo
 - `cli/compat.rs` — `check-compat`, the pacman hook: no run lock, always exits 0, writes `/run/hyprnux-droplet/compat.json` as root
 - `cli/info.rs` — status, list, plan, validate (read-only, no root); `status` shows device counts, never DMI or CPU
-- `cli/inventory.rs` — `inventory` (read-only, no root): the typed inventory of `core/inventory.rs` as JSON (schema 1, golden `tests/golden/inventory-v1.json`, contract in `SETTINGS-CONTRACT.md`) or as short text; `inventory --json` gives the vendor and the model; `status` gives neither, and neither shows the BIOS or the CPU
+- `cli/inventory.rs` — `inventory` (read-only, no root): the typed inventory of `core/inventory.rs` as JSON (schema 1, golden `tests/golden/inventory-v1.json`, contract in `docs/SETTINGS-CONTRACT.md`) or as short text; `inventory --json` gives the vendor and the model; `status` gives neither, and neither shows the BIOS or the CPU
 - `cli/dry_run.rs` — `install --dry-run` (read-only, no root): the plan, then per droplet the packages to add, patches, files and checks run (golden JSON `tests/fixtures/golden/`)
 - `cli/sources.rs` — `ReadOptions` (`--droplets-dir`, `--sysroot`) shared by list, plan, validate, `install --dry-run`; adds the `local_dirs` folders of `repos.yaml` after the system source (owner root or the reading user; root alone when root reads; path not moved under `--sysroot`; with `local_apply`, local folders first and applied, `local_owners` trusted); discovery issues printed on stderr
 - `cli/repo.rs` — repo list, add, remove, sync
