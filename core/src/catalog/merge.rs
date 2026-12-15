@@ -6,8 +6,8 @@
 //!
 //! 1. a droplet of a local folder that `install` applies wins whatever the
 //!    version, as it does over the package;
-//! 2. a copy that was only listed (a git cache, a folder read without
-//!    `local_apply`) is replaced by the catalogue copy, with a warning;
+//! 2. a copy that was only listed (a folder read without `local_apply`) is
+//!    replaced by the catalogue copy, with a warning;
 //! 3. the catalogue copy a record was laid down from (see
 //!    [`crate::core::discovery::CatalogLayer::laid_down`]) wins whatever the
 //!    version the package ships: that copy is what the machine runs;
@@ -171,7 +171,7 @@ mod tests {
     use super::*;
     use crate::catalog::build::test_support::yaml;
     use crate::core::discovery::{parse_droplet, CatalogLayer, DropletSource, Severity, Trust};
-    use crate::core::types::{DropletName, RepoName};
+    use crate::core::types::DropletName;
     use std::fs::File;
     use std::path::PathBuf;
 
@@ -359,22 +359,11 @@ mod tests {
         assert!(merged.catalog.differs.is_empty());
     }
 
-    // A copy that is only listed, from a git cache or a folder read without
-    // applying it, is never what is installed: the catalogue copy takes its
-    // place, and the listed one is named as ignored.
+    // A copy that is only listed, from a folder read without applying it, is
+    // never what is installed: the catalogue copy takes its place, and the
+    // listed one is named as ignored.
     #[test]
     fn test_a_copy_that_is_only_listed_gives_way_to_the_catalog() {
-        let repo = RepoName::new("community".to_string()).unwrap();
-        let listed_git = made(DropletSource::Git { repo }, &yaml("cam", 5, &[]), false);
-        let merged = merge(found(vec![listed_git]), loaded(vec![catalog("cam", 1)]));
-        assert_eq!(kept(&merged), vec![row("cam", 1, "catalog")]);
-        assert_eq!(merged.issues.len(), 1);
-        assert_eq!(merged.issues[0].kind, shadowed_kind("cam", "catalog"));
-        assert_eq!(
-            merged.issues[0].path,
-            PathBuf::from("/community/droplet.yaml")
-        );
-
         let listed_dir = made(DropletSource::Dir, &yaml("cam", 5, &[]), false);
         assert!(!listed_dir.applies());
         let merged = merge(found(vec![listed_dir]), loaded(vec![catalog("cam", 1)]));

@@ -13,9 +13,9 @@
 //! same file, and read once, up to the bound. The same buffer is hashed and
 //! handed on to be written.
 //!
-//! Only the system source keeps its folders open: a droplet of a git
-//! cache or of `--droplets-dir` has no [`PayloadAccess`], so its payloads
-//! can never be read.
+//! Only the system source keeps its folders open: a droplet of
+//! `--droplets-dir` has no [`PayloadAccess`], so its payloads can never be
+//! read.
 //!
 //! A droplet of the verified catalogue has no folder: its access reads the
 //! objects of the store by the digests its manifest lists. Nothing is handed

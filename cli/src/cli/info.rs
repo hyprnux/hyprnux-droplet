@@ -4,6 +4,7 @@ use hyprnux_droplet_core::core::droplet::Droplet;
 use hyprnux_droplet_core::core::hardware::Hardware;
 use hyprnux_droplet_core::core::resolver::{self, ResolutionResult};
 use hyprnux_droplet_core::engine::state::State;
+use hyprnux_droplet_core::repo::config::RepoConfig;
 
 use super::sources::{print_issues, ReadOptions};
 
@@ -60,9 +61,23 @@ fn status_lines(hardware: &Hardware, state: &State) -> Vec<String> {
     lines
 }
 
+/// What `status` says, once, when `repos.yaml` still lists repositories: they
+/// are not read any more. On the error stream, so that `--json` stays clean.
+const LEGACY_REPOS_NOTE: &str =
+    "Git repositories listed in repos.yaml are no longer used; you can remove them.";
+
+/// The note for `config`, or `None` when it lists no repository.
+fn legacy_repos_note(config: &RepoConfig) -> Option<&'static str> {
+    config.has_legacy_repos().then_some(LEGACY_REPOS_NOTE)
+}
+
 pub fn cmd_status(json: bool) -> anyhow::Result<()> {
     let hardware = Hardware::detect()?;
     let state = State::load()?;
+    // A file that cannot be read gives no note: `status` never fails for it.
+    if let Some(note) = RepoConfig::load().ok().as_ref().and_then(legacy_repos_note) {
+        eprintln!("{} {}", "!".yellow(), note);
+    }
 
     if json {
         let output = status_json(&hardware, &state);
@@ -302,21 +317,16 @@ pub fn cmd_plan(verbose: bool, json: bool, read: &ReadOptions) -> anyhow::Result
 }
 
 /// Errors and warnings reported by `validate`. Every discovery error fails
-/// it; warnings (links not followed, git copies shadowed, repositories not
-/// cloned) do not.
-fn validate_report(discovery: &Discovery, notes: &[String]) -> (Vec<String>, Vec<String>) {
+/// it; warnings (links not followed, copies shadowed) do not.
+fn validate_report(discovery: &Discovery) -> (Vec<String>, Vec<String>) {
     let errors = discovery.errors().map(|i| i.to_string()).collect();
-    let warnings = notes
-        .iter()
-        .cloned()
-        .chain(discovery.warnings().map(|i| i.to_string()))
-        .collect();
+    let warnings = discovery.warnings().map(|i| i.to_string()).collect();
     (errors, warnings)
 }
 
 pub fn cmd_validate(json: bool, read: &ReadOptions) -> anyhow::Result<()> {
-    let (discovery, notes) = read.discover(true)?;
-    let (errors, warnings) = validate_report(&discovery, &notes);
+    let discovery = read.discover()?;
+    let (errors, warnings) = validate_report(&discovery);
 
     if json {
         let output = serde_json::json!({
@@ -551,7 +561,7 @@ mod tests {
     #[test]
     fn test_list_reads_droplets_dir() {
         let read = camera_options();
-        let (discovery, _) = read.discover(false).unwrap();
+        let discovery = read.discover().unwrap();
         let hw = read.hardware().unwrap();
 
         let all: Vec<_> = list_rows(&discovery, None)
@@ -573,7 +583,7 @@ mod tests {
     #[test]
     fn test_plan_reads_droplets_dir() {
         let read = camera_options();
-        let (discovery, _) = read.discover(false).unwrap();
+        let discovery = read.discover().unwrap();
         let droplets = discovery.to_droplets();
         let system = read.system_facts();
         let result = resolver::resolve_with(
@@ -602,7 +612,7 @@ mod tests {
         use hyprnux_droplet_core::core::types::{DropletName, ModuleName};
 
         let read = camera_options();
-        let (discovery, _) = read.discover(false).unwrap();
+        let discovery = read.discover().unwrap();
         let droplets = discovery.to_droplets();
         let result = ResolutionResult {
             to_apply: Vec::new(),
@@ -642,7 +652,7 @@ mod tests {
     #[test]
     fn test_plan_without_facts_never_selects_checked_droplet() {
         let read = camera_options();
-        let (discovery, _) = read.discover(false).unwrap();
+        let discovery = read.discover().unwrap();
         let droplets = discovery.to_droplets();
         let result =
             resolver::resolve(&droplets, &read.hardware().unwrap(), Edition::Community).unwrap();
@@ -656,8 +666,8 @@ mod tests {
     #[test]
     fn test_validate_camera_folder_is_clean() {
         let read = camera_options();
-        let (discovery, notes) = read.discover(true).unwrap();
-        let (errors, warnings) = validate_report(&discovery, &notes);
+        let discovery = read.discover().unwrap();
+        let (errors, warnings) = validate_report(&discovery);
         assert!(errors.is_empty(), "{errors:?}");
         assert!(warnings.is_empty(), "{warnings:?}");
     }
@@ -674,7 +684,7 @@ mod tests {
     /// Names planned on the fixture `sysroot`, with its system facts read.
     fn shipped_plan(sysroot: &str) -> Vec<String> {
         let read = shipped_options(sysroot);
-        let (discovery, _) = read.discover(false).unwrap();
+        let discovery = read.discover().unwrap();
         let result = resolver::resolve_with(
             &discovery.to_droplets(),
             &read.hardware().unwrap(),
@@ -703,8 +713,8 @@ mod tests {
             "{folders:?}"
         );
 
-        let (discovery, notes) = read.discover(true).unwrap();
-        let (errors, warnings) = validate_report(&discovery, &notes);
+        let discovery = read.discover().unwrap();
+        let (errors, warnings) = validate_report(&discovery);
         assert!(errors.is_empty(), "{errors:?}");
         assert!(warnings.is_empty(), "{warnings:?}");
         let mut loaded: Vec<String> = discovery
@@ -816,7 +826,7 @@ mod tests {
             droplets_dir: None,
             sysroot: Some(root.to_path_buf()),
         };
-        let (discovery, _) = read.discover(false).unwrap();
+        let discovery = read.discover().unwrap();
         assert!(discovery.issues.is_empty(), "{:?}", discovery.issues);
         let result = resolver::resolve_discovered(
             &discovery,
@@ -1201,7 +1211,7 @@ mod tests {
             droplets_dir: None,
             sysroot: Some(root.to_path_buf()),
         };
-        let (discovery, _) = read.discover(false).unwrap();
+        let discovery = read.discover().unwrap();
         assert!(discovery.issues.is_empty(), "{:?}", discovery.issues);
         let system = read.system_facts();
 
@@ -1299,7 +1309,7 @@ mod tests {
                 droplets_dir: None,
                 sysroot: Some(root.to_path_buf()),
             };
-            let (discovery, _) = read.discover(false).unwrap();
+            let discovery = read.discover().unwrap();
             let found = discovery
                 .droplets
                 .iter()
@@ -1313,7 +1323,7 @@ mod tests {
             droplets_dir: None,
             sysroot: Some(off.to_path_buf()),
         };
-        let (discovery, _) = read.discover(false).unwrap();
+        let discovery = read.discover().unwrap();
         assert_eq!(discovery.warnings().count(), 1);
         let result = resolver::resolve_discovered(
             &discovery,
@@ -1339,7 +1349,7 @@ mod tests {
             droplets_dir: None,
             sysroot: Some(on.to_path_buf()),
         };
-        let (discovery, _) = read.discover(false).unwrap();
+        let discovery = read.discover().unwrap();
         assert!(discovery
             .warnings()
             .all(|w| w.to_string().contains("the local source")));
@@ -1372,18 +1382,38 @@ mod tests {
             ],
             ..Default::default()
         };
-        let notes = vec!["Repository 'official' not cloned".to_string()];
-        let (errors, warnings) = validate_report(&discovery, &notes);
+        let (errors, warnings) = validate_report(&discovery);
         assert_eq!(
             errors,
             vec!["/d/broken/droplet.yaml: invalid droplet: bad".to_string()]
         );
         assert_eq!(
             warnings,
-            vec![
-                "Repository 'official' not cloned".to_string(),
-                "/d/link: symbolic link, not followed".to_string(),
-            ]
+            vec!["/d/link: symbolic link, not followed".to_string()]
         );
+    }
+
+    // `status` says it once when repos.yaml still lists repositories, and
+    // says nothing when the list is empty or absent. The repositories are
+    // not read: a bad entry does not stop the file from loading.
+    #[test]
+    fn test_status_notes_legacy_repos_once() {
+        let scratch = crate::test_dirs::scratch("cli-status-repos-");
+        let path = scratch.join("repos.yaml");
+        let load = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            RepoConfig::load_from(path.to_str().unwrap()).unwrap()
+        };
+
+        let old = load("repos:\n  - name: official\n    url: http://example.invalid/d.git\n");
+        let note = legacy_repos_note(&old).unwrap();
+        assert_eq!(
+            note,
+            "Git repositories listed in repos.yaml are no longer used; you can remove them."
+        );
+        assert_eq!(note.matches("repos.yaml").count(), 1);
+        assert!(!note.contains("terminal"));
+        assert_eq!(legacy_repos_note(&load("repos: []\n")), None);
+        assert_eq!(legacy_repos_note(&load("local_dirs: [/srv/d]\n")), None);
     }
 }

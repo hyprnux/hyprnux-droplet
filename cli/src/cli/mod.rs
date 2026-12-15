@@ -156,18 +156,27 @@ pub enum OpCommands {
 
 #[derive(Subcommand)]
 pub enum RepoCommands {
-    #[command(about = "List configured repositories")]
+    #[command(about = "List the local droplet folders")]
     List,
-    #[command(about = "Add a repository")]
+    #[command(
+        about = "Refused: git repositories are no longer supported",
+        hide = true
+    )]
     Add {
         name: String,
         url: String,
         #[arg(long, default_value = "stable")]
         channel: String,
     },
-    #[command(about = "Remove a repository")]
+    #[command(
+        about = "Refused: git repositories are no longer supported",
+        hide = true
+    )]
     Remove { name: String },
-    #[command(about = "Sync all repositories")]
+    #[command(
+        about = "Refused: git repositories are no longer supported",
+        hide = true
+    )]
     Sync,
     #[command(about = "Local droplet folders in repos.yaml (development machine)")]
     Local {

@@ -1,13 +1,13 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use super::edition::Edition;
 use super::family::Family;
 use super::selector::Selector;
 use super::types::{
     DropletName, DropletVersion, FileMode, KernelVersion, ModuleName, PackageName, PatchTarget,
-    RelPath, RepoName, SystemPath,
+    RelPath, SystemPath,
 };
 use crate::error::DropletError;
 
@@ -349,14 +349,6 @@ impl Droplet {
         }
         true
     }
-}
-
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct LoadedDroplet {
-    pub droplet: Droplet,
-    pub repo: RepoName,
-    pub path: PathBuf,
 }
 
 #[cfg(test)]
@@ -732,6 +724,7 @@ mod kernel_schema_tests {
 mod load_rules_tests {
     use super::*;
     use std::fs;
+    use std::path::PathBuf;
     use std::process::{Command, Stdio};
 
     const SELECTORS: &str = "selectors:\n  - type: pci\n    vendor: \"8086\"\n";

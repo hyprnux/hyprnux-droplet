@@ -15,9 +15,7 @@ use colored::Colorize;
 use hyprnux_droplet_core::catalog::overlay::{lay_over_system, system_block};
 use hyprnux_droplet_core::catalog::reader::CatalogRead;
 use hyprnux_droplet_core::core::devices;
-use hyprnux_droplet_core::core::discovery::{
-    discover, install_sources_for, Discovery, DropletSource,
-};
+use hyprnux_droplet_core::core::discovery::{discover, install_sources_for, Discovery};
 use hyprnux_droplet_core::core::edition::Edition;
 use hyprnux_droplet_core::core::inventory::{self, Inventory};
 use hyprnux_droplet_core::engine::state::State;
@@ -76,8 +74,7 @@ pub(super) fn collect(
 /// folder. With no flag the sources are exactly the ones a real install
 /// reads (the system folder, and the `local_apply` folders root allowed in
 /// repos.yaml), so a droplet the inventory calls available is one `install`
-/// would apply. A git cache is never read: the engine no longer installs from
-/// one.
+/// would apply.
 ///
 /// With no read flag the catalogue of the machine is laid over what the
 /// sources found, as it is for an install, and what the store said comes
@@ -89,9 +86,7 @@ fn discover_droplets(
     state: &State,
 ) -> anyhow::Result<(Discovery, Option<CatalogRead>)> {
     if read.is_set() {
-        let (mut specs, _) = read.sources(false)?;
-        specs.retain(|spec| !matches!(spec.source, DropletSource::Git { .. }));
-        return Ok((discover(&specs), None));
+        return Ok((discover(&read.sources()?), None));
     }
     let (local, warning) = RepoConfig::for_real_install();
     if let Some(warning) = warning {

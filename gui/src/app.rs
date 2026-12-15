@@ -40,6 +40,7 @@ pub enum Message {
     // Repository actions — mutation actions are not implemented in the
     // GUI (they show where to make the change), so some of these
     // variants have no dispatch site yet.
+    #[allow(dead_code)]
     SyncRepositories,
     #[allow(dead_code)]
     ShowAddRepositoryDialog,
@@ -49,6 +50,7 @@ pub enum Message {
     CancelAddRepository,
     #[allow(dead_code)]
     AddRepository(String, String),
+    #[allow(dead_code)]
     RemoveRepository(String),
     #[allow(dead_code)]
     ToggleRepository(String),
@@ -694,21 +696,15 @@ async fn load_data() -> Result<AppData, String> {
     // The same reads as `hyprnux-droplet list`, `status` and
     // `plan` at `/`: the repository config checked from `/` (its
     // `local_apply` and `local_owners` kept only when root owns it), the
-    // core's read sources (local folders, system folder, git caches, in
-    // their rank) and the state file. Never the git caches alone.
+    // core's read sources (local folders, system folder, in their rank) and
+    // the state file.
     let root = Path::new("/");
     let trust = Trust::root_only();
     let hardware = Hardware::detect().map_err(|e| e.to_string())?;
     let state = State::load().map_err(|e| e.to_string())?;
     let (config, config_warning) = RepoConfig::load_trusted(Path::new(CONFIG_FILE), root, &trust)
         .map_err(|e| e.to_string())?;
-    let (specs, _) = discovery::read_sources(
-        &config,
-        root,
-        trust.clone(),
-        false,
-        discovery::running_as_root(),
-    );
+    let specs = discovery::read_sources(&config, root, trust.clone(), discovery::running_as_root());
     // Never a default edition: unreadable, nothing is resolved and the
     // catalogue, which only offers the droplets of an edition, is not read.
     let edition = Edition::for_reading(root, &trust).ok();

@@ -55,12 +55,7 @@ pub enum DropletError {
     #[error("Invalid PCI class '{0}': must be 4 hex characters")]
     InvalidPciClass(String),
 
-    #[error(
-        "invalid repository name '{0}': ASCII letters, digits, '-' and '_' only, no leading '-'"
-    )]
-    InvalidRepoName(String),
-
-    /// A repository entry refused before git is started for it.
+    /// A `repos.yaml` entry or a local folder refused.
     #[error("{0}: refused")]
     RepoRefused(String),
 
@@ -150,20 +145,6 @@ pub enum DropletError {
 
     #[error("Marker not found for droplet '{droplet}' in {file}")]
     MarkerNotFound { droplet: String, file: PathBuf },
-
-    #[error("Git clone failed for {url}: {source}")]
-    GitClone {
-        url: String,
-        #[source]
-        source: Box<dyn std::error::Error + Send + Sync>,
-    },
-
-    #[error("Git sync failed for {name}: {source}")]
-    GitSync {
-        name: String,
-        #[source]
-        source: Box<dyn std::error::Error + Send + Sync>,
-    },
 
     /// The installed packages could not be read: a droplet with packages
     /// is refused before pacman starts.
@@ -298,10 +279,6 @@ pub enum DropletError {
     #[error("Droplet not found: {0}")]
     #[allow(dead_code)]
     DropletNotFound(String),
-
-    #[error("Repository not found: {0}")]
-    #[allow(dead_code)]
-    RepoNotFound(String),
 
     #[error("Serialization error: {0}")]
     Serialization(#[from] serde_yaml::Error),

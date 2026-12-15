@@ -701,7 +701,7 @@ mod tests {
             droplets_dir: Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../droplets")),
             sysroot: None,
         };
-        let (discovery, _) = read.discover(false).unwrap();
+        let discovery = read.discover().unwrap();
         let mut state = State::new();
         for (name, status) in [
             ("camera-ipu6", DropletStatus::Applied),

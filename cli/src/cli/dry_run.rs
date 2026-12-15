@@ -320,7 +320,7 @@ mod tests {
 
     fn camera_run_with(system: &SystemFacts, state: &State, updates: SystemUpdates) -> Plan {
         let read = camera_options();
-        let (discovery, _) = read.discover(false).unwrap();
+        let discovery = read.discover().unwrap();
         plan_with_updates(
             &discovery,
             &read.hardware().unwrap(),
@@ -354,7 +354,7 @@ mod tests {
     #[test]
     fn test_dry_run_leaves_out_a_withdrawn_droplet_and_says_why() {
         let read = camera_options();
-        let (mut found, _) = read.discover(false).unwrap();
+        let mut found = read.discover().unwrap();
         found.catalog.withdrawn = vec![Retained {
             signer: Signer::Hyprnux,
             name: DropletName::new("intel-ipu6-camera".to_string()).unwrap(),
@@ -864,45 +864,40 @@ mod tests {
         }
     }
 
-    fn official() -> DropletSource {
-        DropletSource::Git {
-            repo: hyprnux_droplet_core::core::types::RepoName::new("official".to_string()).unwrap(),
-        }
-    }
-
-    // A system droplet `a` that requires `b`, where `b` comes
-    // from a git cache: `b` is left out before the resolution, so it does
-    // not satisfy the requirement and `a` gets no step; the run names both.
+    // A system droplet `a` that requires `b`, where `b` comes from a local
+    // folder read without applying it: `b` is left out before the resolution,
+    // so it does not satisfy the requirement and `a` gets no step; the run
+    // names both.
     #[test]
-    fn test_git_droplet_satisfies_no_requirement() {
+    fn test_local_droplet_satisfies_no_requirement() {
         let facts = camera_options().system_facts();
         let hw = camera_options().hardware().unwrap();
         let discovery = Discovery {
             droplets: vec![
                 from_source("a", DropletSource::System, "requires: [b]\n"),
-                from_source("b", official(), ""),
+                from_source("b", DropletSource::Dir, ""),
             ],
             issues: Vec::new(),
             ..Default::default()
         };
         let error = match plan(&discovery, &hw, &facts, &State::new(), Edition::Community) {
-            Ok(run) => panic!("a planned with b from git: {:?}", run.steps),
+            Ok(run) => panic!("a planned with b from a local folder: {:?}", run.steps),
             Err(e) => e.to_string(),
         };
         assert!(error.contains("'a'") && error.contains("'b'"), "{error}");
     }
 
-    // A git droplet next to the system ones is listed in
+    // A local droplet next to the system ones is listed in
     // `excluded` with its source, never as a step, and conflicts with no
     // system droplet.
     #[test]
-    fn test_git_droplet_listed_excluded_never_planned() {
+    fn test_local_droplet_listed_excluded_never_planned() {
         let facts = camera_options().system_facts();
         let hw = camera_options().hardware().unwrap();
         let discovery = Discovery {
             droplets: vec![
                 from_source("a", DropletSource::System, ""),
-                from_source("b", official(), "conflicts: [a]\n"),
+                from_source("b", DropletSource::Dir, "conflicts: [a]\n"),
             ],
             issues: Vec::new(),
             ..Default::default()
@@ -914,7 +909,7 @@ mod tests {
         assert_eq!(json["excluded"][0]["name"], "b");
         assert_eq!(
             json["excluded"][0]["reason"],
-            "NonSystemSource { source: \"official\" }"
+            "NonSystemSource { source: \"local\" }"
         );
     }
 

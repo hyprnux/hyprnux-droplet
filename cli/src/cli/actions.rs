@@ -433,9 +433,8 @@ pub fn cmd_cleanup(dry_run: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `upgrade`: the install alone. Git repositories are not synced here: what
-/// they download is never applied, so root has no reason to reach the network
-/// for it (`repo sync` still does).
+/// `upgrade`: the install alone, with no network for root: the catalogue is
+/// read from the store as it is.
 pub fn cmd_upgrade(dry_run: bool) -> anyhow::Result<()> {
     println!("{}", "Upgrading droplets...".bold());
 
@@ -573,12 +572,12 @@ mod tests {
         body("cmd_install") + &body("install_locked")
     }
 
-    // `upgrade` is the install alone: no git call, no network for root.
+    // `upgrade` is the install alone: no fetch, no network for root.
     #[test]
-    fn test_upgrade_makes_no_git_call() {
+    fn test_upgrade_makes_no_network_call() {
         let code = body("cmd_upgrade");
         assert!(
-            !code.contains("git::") && !code.contains("sync_repo"),
+            !code.contains("fetch") && !code.contains("refresh"),
             "{code}"
         );
         assert!(code.contains("cmd_install(None, false)"), "{code}");

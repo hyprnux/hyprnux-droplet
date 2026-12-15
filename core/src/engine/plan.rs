@@ -116,7 +116,7 @@ pub struct DropletStep {
     pub action: DropletAction,
     /// The version the state records, for everything but an install.
     pub from_version: Option<u32>,
-    /// `system`, the repository name, or `local` (`--droplets-dir`).
+    /// `system`, `local` (`--droplets-dir`) or `catalog`.
     pub source: String,
     /// `packages.install` not installed yet, in droplet order.
     pub packages_to_add: Vec<String>,

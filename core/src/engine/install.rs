@@ -575,7 +575,7 @@ mod tests {
     use crate::core::hardware::{CpuInfo, DmiInfo, Hardware, PciDevice};
     use crate::core::resolver::ExclusionReason;
     use crate::core::system::SystemUpdates;
-    use crate::core::types::{PackageName, PciClass, PciDeviceId, PciVendorId, RepoName};
+    use crate::core::types::{PackageName, PciClass, PciDeviceId, PciVendorId};
     use crate::engine::atomic_write::{OwnerPolicy, STAGING_DIR};
     use crate::engine::disable::{disable_droplet, undo, undo_plan, PackageRemoval};
     use crate::engine::journal::JOURNAL_FILE;
@@ -596,7 +596,7 @@ mod tests {
                         selectors:\n  - type: pci\n    vendor: \"8086\"\n";
 
     /// A test root: the engine's folders, the system droplet folder and a
-    /// git cache, all `0755`, owned by the user running the tests.
+    /// local droplet folder, all `0755`, owned by the user running the tests.
     struct Bench {
         dir: TempDir,
         uid: u32,
@@ -609,7 +609,7 @@ mod tests {
                 "etc/hyprnux/droplets",
                 "etc/hyprnux/hyprland.d",
                 SYSTEM_DROPLETS_DIR,
-                "var/cache/official",
+                "var/local/official",
                 "home/local",
             ] {
                 fs::create_dir_all(dir.path().join(part)).unwrap();
@@ -694,9 +694,8 @@ mod tests {
         fn discover(&self, with_others: bool) -> Discovery {
             let mut specs = vec![SourceSpec::system(self.dir.path(), self.trust())];
             if with_others {
-                specs.push(SourceSpec::git(
-                    RepoName::new("official".to_string()).unwrap(),
-                    self.dir.path().join("var/cache/official"),
+                specs.push(SourceSpec::dir(
+                    self.dir.path().join("var/local/official"),
                     self.trust(),
                 ));
             }
@@ -934,17 +933,17 @@ mod tests {
         }
     }
 
-    // A git droplet next to the system one is listed excluded by
+    // A local droplet next to the system one is listed excluded by
     // the plan, never applied; its packages never reach pacman. The system
     // copy is applied.
     #[test]
-    fn test_git_droplet_listed_never_applied() {
+    fn test_local_droplet_listed_never_applied() {
         let b = Bench::new();
         b.system("cam", "packages:\n  install: [t-cam]\n");
         b.droplet(
-            "var/cache/official",
-            "gitcam",
-            "packages:\n  install: [t-git]\n",
+            "var/local/official",
+            "localcam",
+            "packages:\n  install: [t-local-only]\n",
             &[],
         );
         let discovery = b.discover(true);
@@ -965,10 +964,10 @@ mod tests {
             .result
             .excluded
             .iter()
-            .any(|e| e.name.as_str() == "gitcam"
+            .any(|e| e.name.as_str() == "localcam"
                 && e.reason
                     == ExclusionReason::NonSystemSource {
-                        source: "official".to_string()
+                        source: "local".to_string()
                     }));
 
         let pacman = FakePacman::default();
@@ -986,11 +985,11 @@ mod tests {
         assert_eq!(*pacman.calls.borrow(), [vec!["t-cam"]]);
         assert!(!b
             .state()
-            .is_applied(&DropletName::new("gitcam".to_string()).unwrap()));
+            .is_applied(&DropletName::new("localcam".to_string()).unwrap()));
     }
 
     // A plan whose step is not a system droplet (a `--droplets-dir`
-    // preview, a git droplet) is refused whole by the real install, before
+    // preview, a local droplet) is refused whole by the real install, before
     // anything is written or installed.
     #[test]
     fn test_non_system_step_refused_nothing_written() {

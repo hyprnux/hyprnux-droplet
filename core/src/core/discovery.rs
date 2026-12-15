@@ -23,11 +23,11 @@
 //!   read from the store and joined to what this walk found by
 //!   [`crate::catalog::merge`], which says which copy wins;
 //! - an invalid droplet is reported, never dropped silently;
-//! - the first source given wins (system, then local folders, then git
-//!   caches; local folders first with `local_apply`): the same name in a later one is ignored with a warning; the
-//!   same name twice in one source refuses every copy; a name held twice
-//!   among the local folders is set aside there and never hides the system
-//!   copy;
+//! - the first source given wins (system, then local folders; local folders
+//!   first with `local_apply`): the same name in a later one is ignored with
+//!   a warning; the same name twice in one source refuses every copy; a
+//!   name held twice among the local folders is set aside there and never
+//!   hides the system copy;
 //! - a droplet file whose aliases expand it past twice the size cap is
 //!   refused as too large;
 //! - per source, at most 256 `droplet.yaml`, 4096 entries per folder and
@@ -50,7 +50,7 @@ use thiserror::Error;
 
 use super::droplet::Droplet;
 use super::payload::PayloadAccess;
-use super::types::{DropletName, RepoName};
+use super::types::DropletName;
 use super::yaml_bounds::expands_past;
 use crate::catalog::anchors::Signer;
 use crate::catalog::build::{
@@ -91,8 +91,6 @@ const PAYLOAD_DIR_NAME: &str = "files";
 pub enum DropletSource {
     /// `/usr/share/hyprnux/droplets` (or the same path under `--sysroot`).
     System,
-    /// A git cache of a configured repository.
-    Git { repo: RepoName },
     /// A folder named on the command line (`--droplets-dir`), or a
     /// `local_dirs` entry of the repository config.
     Dir,
@@ -104,12 +102,10 @@ pub enum DropletSource {
 }
 
 impl DropletSource {
-    /// Short label for output: `system`, the repository name, `local` or
-    /// `catalog`.
+    /// Short label for output: `system`, `local` or `catalog`.
     pub fn label(&self) -> String {
         match self {
             Self::System => "system".to_string(),
-            Self::Git { repo } => repo.to_string(),
             Self::Dir => "local".to_string(),
             Self::Catalog => "catalog".to_string(),
         }
@@ -118,18 +114,16 @@ impl DropletSource {
     fn class(&self) -> SourceClass {
         match self {
             Self::System => SourceClass::System,
-            Self::Git { .. } => SourceClass::Git,
             Self::Dir => SourceClass::Dir,
             Self::Catalog => SourceClass::Catalog,
         }
     }
 }
 
-/// Sources compared for name collisions: every git cache counts as one.
+/// Sources compared for name collisions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum SourceClass {
     System,
-    Git,
     Dir,
     Catalog,
 }
@@ -138,7 +132,6 @@ impl fmt::Display for SourceClass {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::System => "system",
-            Self::Git => "git",
             Self::Dir => "local",
             Self::Catalog => "catalog",
         })
@@ -197,7 +190,7 @@ pub struct SourceSpec {
     pub chain: bool,
     /// Its droplets keep their folder open for the payload reader, so they
     /// can be applied: the system source, and the `local_dirs` when
-    /// `local_apply` is set. Never a git cache.
+    /// `local_apply` is set.
     pub applies: bool,
 }
 
@@ -210,18 +203,6 @@ impl SourceSpec {
             trust,
             chain: false,
             applies: true,
-        }
-    }
-
-    /// The git cache of `repo`, already cloned at `path`. One entry that
-    /// fails `trust` refuses the whole cache.
-    pub fn git(repo: RepoName, path: PathBuf, trust: Trust) -> Self {
-        Self {
-            source: DropletSource::Git { repo },
-            root: path,
-            trust,
-            chain: false,
-            applies: false,
         }
     }
 
@@ -239,9 +220,9 @@ impl SourceSpec {
     }
 
     /// The same local folder, its droplets applied like the system ones
-    /// (`local_apply`). A git cache is never applied.
+    /// (`local_apply`).
     pub fn applied(mut self) -> Self {
-        self.applies = !matches!(self.source, DropletSource::Git { .. });
+        self.applies = true;
         self
     }
 
@@ -259,7 +240,7 @@ impl SourceSpec {
 
 /// The only source the real install reads by default: the
 /// system folder at `/`, owned by root, every folder from `/` checked. No
-/// git cache, no folder named on the command line.
+/// folder named on the command line.
 pub fn install_sources() -> Vec<SourceSpec> {
     install_sources_for(None)
 }
@@ -296,23 +277,19 @@ pub fn running_as_root() -> bool {
 }
 
 /// The sources of the read-only views (`list`, `plan`, `validate`, the
-/// GUI) in priority order: the system folder under `root`, the
-/// `local_dirs` of `config`, then the git caches of its
-/// repositories (`all_repos` also reads the disabled ones). With
-/// `local_apply` the local folders come first and are applied
-/// like the system one, so they win a name, as in the real install. A
-/// local folder is owned by root, the user running the command or an
-/// owner of `local_owners`, and read at its own path; the system folder
-/// and the git caches are owned by `trust`. `chained` checks every folder
-/// from `/` too. The notes name the repositories not cloned, only
-/// with `all_repos`.
+/// GUI) in priority order: the system folder under `root`, then the
+/// `local_dirs` of `config`. With `local_apply` the local folders come
+/// first and are applied like the system one, so they win a name, as in
+/// the real install. A local folder is owned by root, the user running the
+/// command or an owner of `local_owners`, and read at its own path; the
+/// system folder is owned by `trust`. `chained` checks every folder from
+/// `/` too.
 pub fn read_sources(
     config: &crate::repo::config::RepoConfig,
     root: &Path,
     trust: Trust,
-    all_repos: bool,
     chained: bool,
-) -> (Vec<SourceSpec>, Vec<String>) {
+) -> Vec<SourceSpec> {
     let chain = |spec: SourceSpec| if chained { spec.chained() } else { spec };
     let mut local_trust = Trust::root_and_euid();
     for uid in &config.local_owners {
@@ -328,7 +305,7 @@ pub fn read_sources(
             spec
         })
     });
-    let system = chain(SourceSpec::system(root, trust.clone()));
+    let system = chain(SourceSpec::system(root, trust));
     let mut specs = Vec::new();
     if config.local_apply {
         specs.extend(locals);
@@ -337,22 +314,7 @@ pub fn read_sources(
         specs.push(system);
         specs.extend(locals);
     }
-    let mut notes = Vec::new();
-    for repo in config.repos.iter().filter(|r| all_repos || r.enabled) {
-        let path = crate::repo::git::get_repo_path(&repo.name, &config.cache_dir);
-        if !path.exists() {
-            if all_repos {
-                notes.push(format!("Repository '{}' not cloned", repo.name));
-            }
-            continue;
-        }
-        specs.push(chain(SourceSpec::git(
-            repo.name.clone(),
-            path,
-            trust.clone(),
-        )));
-    }
-    (specs, notes)
+    specs
 }
 
 /// A droplet that passed every rule.
@@ -385,7 +347,6 @@ impl DiscoveredDroplet {
         match self.source {
             DropletSource::System => true,
             DropletSource::Dir | DropletSource::Catalog => self.access.is_some(),
-            DropletSource::Git { .. } => false,
         }
     }
 
@@ -420,9 +381,7 @@ impl DiscoveredDroplet {
     pub fn origin(&self) -> String {
         match self.source {
             DropletSource::Dir => format!("local:{}", self.folder().display()),
-            DropletSource::System | DropletSource::Git { .. } | DropletSource::Catalog => {
-                self.source.label()
-            }
+            DropletSource::System | DropletSource::Catalog => self.source.label(),
         }
     }
 }
@@ -714,7 +673,7 @@ pub fn read_shipped_withdrawals(sources: &[SourceSpec]) -> (Vec<Retained>, Optio
 
 /// Why a source root was not opened.
 enum RootError {
-    /// Not there: normal for the system source and a git cache.
+    /// Not there: normal for the system source.
     Missing(io::Error),
     Refused(IssueKind),
 }
@@ -723,7 +682,7 @@ fn scan_source(spec: &SourceSpec, found: &mut Vec<DiscoveredDroplet>, issues: &m
     let root = match open_root(spec) {
         Ok(root) => root,
         Err(RootError::Missing(e)) => {
-            // No package ships droplets yet, or the repo is not cloned:
+            // No package ships droplets yet:
             // normal. A folder named on the command line must exist.
             if spec.source == DropletSource::Dir {
                 issues.push(Issue {
@@ -1171,11 +1130,6 @@ mod tests {
         SourceSpec::dir(path, Trust::root_and_euid())
     }
 
-    /// A git cache, trusting root and the user running the tests.
-    fn git_spec(repo: RepoName, path: PathBuf) -> SourceSpec {
-        SourceSpec::git(repo, path, Trust::root_and_euid())
-    }
-
     fn names(discovery: &Discovery) -> Vec<String> {
         discovery
             .droplets
@@ -1233,8 +1187,8 @@ mod tests {
 
     // One predicate says which droplets `install` plans: the system source,
     // a local folder it applies, and a catalogue copy with its access. A
-    // folder read without `local_apply`, a git cache and a catalogue copy
-    // with no access are listed only.
+    // folder read without `local_apply` and a catalogue copy with no access
+    // are listed only.
     #[test]
     fn test_applies_is_the_one_rule_for_what_install_plans() {
         let tmp = scratch();
@@ -1242,12 +1196,9 @@ mod tests {
         put(&root, "sys/droplet.yaml", &droplet_yaml("sys"));
         let dir = mkdirs(tmp.path(), "local");
         put(&dir, "l/droplet.yaml", &droplet_yaml("l"));
-        let git = mkdirs(tmp.path(), "cache/official");
-        put(&git, "g/droplet.yaml", &droplet_yaml("g"));
         let found = discover(&[
             SourceSpec::system(tmp.path(), my_trust(&root)),
             dir_spec(dir.clone()).applied(),
-            git_spec(repo("official"), git),
         ]);
         let applies: Vec<(String, bool)> = found
             .droplets
@@ -1256,11 +1207,7 @@ mod tests {
             .collect();
         assert_eq!(
             applies,
-            vec![
-                ("sys".to_string(), true),
-                ("l".to_string(), true),
-                ("g".to_string(), false)
-            ]
+            vec![("sys".to_string(), true), ("l".to_string(), true)]
         );
         let preview = discover(&[dir_spec(dir)]);
         assert!(!preview.droplets[0].applies());
@@ -1666,7 +1613,7 @@ mod tests {
     }
 
     // A droplet with `scripts:` is refused in the system source,
-    // in a git cache and in a folder, and the issue names the reason.
+    // and in a folder, and the issue names the reason.
     #[test]
     fn test_scripts_refused_in_every_source() {
         let tmp = scratch();
@@ -1679,17 +1626,10 @@ mod tests {
         let sys = source_root(&tmp, SYSTEM_DROPLETS_DIR);
         let trust = my_trust(&sys);
         put(&sys, "sys-cam/droplet.yaml", &scripted("sys-cam"));
-        let git = mkdirs(tmp.path(), "cache/official");
-        put(&git, "git-cam/droplet.yaml", &scripted("git-cam"));
         let dir = mkdirs(tmp.path(), "local");
         put(&dir, "dir-cam/droplet.yaml", &scripted("dir-cam"));
-        let repo = RepoName::new("official".to_string()).unwrap();
 
-        for spec in [
-            SourceSpec::system(tmp.path(), trust),
-            git_spec(repo, git),
-            dir_spec(dir),
-        ] {
+        for spec in [SourceSpec::system(tmp.path(), trust), dir_spec(dir)] {
             let found = discover(std::slice::from_ref(&spec));
             assert!(
                 found.droplets.is_empty(),
@@ -1708,20 +1648,16 @@ mod tests {
     }
 
     #[test]
-    fn test_system_source_wins_over_git() {
+    fn test_system_source_wins_over_a_local_folder() {
         let tmp = scratch();
         let sys = source_root(&tmp, SYSTEM_DROPLETS_DIR);
         let trust = my_trust(&sys);
         put(&sys, "cam/droplet.yaml", &droplet_yaml("cam"));
-        let git = mkdirs(tmp.path(), "cache/official");
-        let shadowed = put(&git, "cam/droplet.yaml", &droplet_yaml("cam"));
-        put(&git, "wifi/droplet.yaml", &droplet_yaml("wifi"));
-        let repo = RepoName::new("official".to_string()).unwrap();
+        let local = mkdirs(tmp.path(), "local");
+        let shadowed = put(&local, "cam/droplet.yaml", &droplet_yaml("cam"));
+        put(&local, "wifi/droplet.yaml", &droplet_yaml("wifi"));
 
-        let found = discover(&[
-            SourceSpec::system(tmp.path(), trust),
-            git_spec(repo.clone(), git),
-        ]);
+        let found = discover(&[SourceSpec::system(tmp.path(), trust), dir_spec(local)]);
         let kept: Vec<_> = found
             .droplets
             .iter()
@@ -1731,7 +1667,7 @@ mod tests {
             kept,
             vec![
                 ("cam".to_string(), DropletSource::System),
-                ("wifi".to_string(), DropletSource::Git { repo }),
+                ("wifi".to_string(), DropletSource::Dir),
             ]
         );
         assert_eq!(
@@ -1756,12 +1692,11 @@ mod tests {
         put(&sys, "a/droplet.yaml", &droplet_yaml("cam"));
         put(&sys, "b/droplet.yaml", &droplet_yaml("cam"));
         put(&sys, "c/droplet.yaml", &droplet_yaml("other"));
-        // The git copy stays ignored: the name belongs to the system source.
-        let git = mkdirs(tmp.path(), "cache/official");
-        put(&git, "cam/droplet.yaml", &droplet_yaml("cam"));
-        let repo = RepoName::new("official".to_string()).unwrap();
+        // The local copy stays ignored: the name belongs to the system source.
+        let local = mkdirs(tmp.path(), "local");
+        put(&local, "cam/droplet.yaml", &droplet_yaml("cam"));
 
-        let found = discover(&[SourceSpec::system(tmp.path(), trust), git_spec(repo, git)]);
+        let found = discover(&[SourceSpec::system(tmp.path(), trust), dir_spec(local)]);
         assert_eq!(names(&found), vec!["other"]);
         let duplicate = IssueKind::Duplicate {
             name: "cam".to_string(),
@@ -1775,41 +1710,13 @@ mod tests {
         assert_eq!(found.errors().count(), 2);
     }
 
-    // Every git cache counts as one source.
-    #[test]
-    fn test_same_name_in_two_git_repos_refuses_both() {
-        let tmp = scratch();
-        let one = mkdirs(tmp.path(), "cache/one");
-        let two = mkdirs(tmp.path(), "cache/two");
-        put(&one, "cam/droplet.yaml", &droplet_yaml("cam"));
-        put(&two, "cam/droplet.yaml", &droplet_yaml("cam"));
-
-        let found = discover(&[
-            git_spec(RepoName::new("one".to_string()).unwrap(), one),
-            git_spec(RepoName::new("two".to_string()).unwrap(), two),
-        ]);
-        assert!(found.droplets.is_empty());
-        assert_eq!(found.errors().count(), 2);
-        assert!(found.issues.iter().all(|i| i.kind
-            == IssueKind::Duplicate {
-                name: "cam".to_string(),
-                origin: "git".to_string(),
-            }));
-    }
-
     #[test]
     fn test_missing_sources() {
         let tmp = scratch();
         let missing = tmp.path().join("absent");
 
         // No package ships droplets yet: nothing to say.
-        let found = discover(&[
-            SourceSpec::system(&missing, Trust::root_only()),
-            git_spec(
-                RepoName::new("official".to_string()).unwrap(),
-                missing.clone(),
-            ),
-        ]);
+        let found = discover(&[SourceSpec::system(&missing, Trust::root_only())]);
         assert!(found.droplets.is_empty());
         assert!(found.issues.is_empty());
 
@@ -1859,8 +1766,7 @@ mod tests {
 
         let other = source_root(&tmp, "other");
         put(&other, "cam/droplet.yaml", &droplet_yaml("cam"));
-        let repo = RepoName::new("official".to_string()).unwrap();
-        let found = discover(&[dir_spec(root), git_spec(repo, other)]);
+        let found = discover(&[dir_spec(root), dir_spec(other)]);
         assert_eq!(names(&found), vec!["cam"]);
         assert_eq!(found.issues.len(), 1);
     }
@@ -1914,10 +1820,6 @@ mod tests {
         assert!(!spec.chain);
     }
 
-    fn repo(name: &str) -> RepoName {
-        RepoName::new(name.to_string()).unwrap()
-    }
-
     fn other_uid() -> u32 {
         // SAFETY: geteuid has no precondition and cannot fail.
         unsafe { libc::geteuid() }.wrapping_add(1)
@@ -1935,41 +1837,41 @@ mod tests {
         }
     }
 
-    // One folder of a git cache writable by the group
-    // refuses the whole cache, its other droplets too, with one issue.
+    // One folder of a local folder writable by the group refuses the whole
+    // local folder, its other droplets too, with one issue.
     #[test]
-    fn test_git_folder_writable_by_group_refuses_the_cache() {
+    fn test_local_subfolder_writable_by_group_refuses_the_folder() {
         let tmp = scratch();
-        let git = source_root(&tmp, "cache/official");
-        put(&git, "a/droplet.yaml", &droplet_yaml("a"));
-        put(&git, "b/droplet.yaml", &droplet_yaml("b"));
-        fs::set_permissions(git.join("b"), fs::Permissions::from_mode(0o775)).unwrap();
-        let found = discover(&[git_spec(repo("official"), git.clone())]);
-        assert_source_refused(&found, &git.join("b"));
+        let local = source_root(&tmp, "local/official");
+        put(&local, "a/droplet.yaml", &droplet_yaml("a"));
+        put(&local, "b/droplet.yaml", &droplet_yaml("b"));
+        fs::set_permissions(local.join("b"), fs::Permissions::from_mode(0o775)).unwrap();
+        let found = discover(&[dir_spec(local.clone())]);
+        assert_source_refused(&found, &local.join("b"));
         assert!(found.issues[0].to_string().contains("writable by group"));
     }
 
-    // A droplet.yaml that fails the cache's trust (here
-    // writable by the group) refuses the whole cache; a cache of an owner
-    // the policy does not hold (root only, as under euid 0) is refused at
+    // A droplet.yaml that fails the folder trust (here writable by the
+    // group) refuses the whole folder; a folder of an owner the policy does
+    // not hold (root only, as under euid 0) is refused at
     // its root. The tests cannot make a file of another owner: the trust is
     // another uid.
     #[test]
-    fn test_git_yaml_of_untrusted_owner_refuses_the_cache() {
+    fn test_local_yaml_of_untrusted_owner_refuses_the_folder() {
         let tmp = scratch();
-        let git = source_root(&tmp, "cache/official");
-        put(&git, "a/droplet.yaml", &droplet_yaml("a"));
-        let mut spec = SourceSpec::git(repo("official"), git.clone(), my_trust(&git));
+        let local = source_root(&tmp, "local/official");
+        put(&local, "a/droplet.yaml", &droplet_yaml("a"));
+        let mut spec = SourceSpec::dir(local.clone(), my_trust(&local));
         let found = discover(std::slice::from_ref(&spec));
         assert_eq!(names(&found), vec!["a"]);
         // Only the yaml fails: the folders stay trusted.
         fs::set_permissions(
-            git.join("a/droplet.yaml"),
+            local.join("a/droplet.yaml"),
             fs::Permissions::from_mode(0o664),
         )
         .unwrap();
         let found = discover(std::slice::from_ref(&spec));
-        assert_source_refused(&found, &git.join("a/droplet.yaml"));
+        assert_source_refused(&found, &local.join("a/droplet.yaml"));
         // The root itself of another owner: refused at once.
         spec.trust = Trust {
             owners: vec![other_uid()],
@@ -2004,14 +1906,14 @@ mod tests {
     #[test]
     fn test_chain_checks_every_folder_from_the_root() {
         let tmp = scratch();
-        let git = source_root(&tmp, "cache/official");
-        put(&git, "a/droplet.yaml", &droplet_yaml("a"));
-        let spec = git_spec(repo("official"), git.clone()).chained();
+        let local = source_root(&tmp, "local/official");
+        put(&local, "a/droplet.yaml", &droplet_yaml("a"));
+        let spec = dir_spec(local.clone()).chained();
         assert_eq!(names(&discover(std::slice::from_ref(&spec))), vec!["a"]);
 
-        fs::set_permissions(tmp.path().join("cache"), fs::Permissions::from_mode(0o775)).unwrap();
+        fs::set_permissions(tmp.path().join("local"), fs::Permissions::from_mode(0o775)).unwrap();
         let found = discover(std::slice::from_ref(&spec));
-        assert_source_refused(&found, &tmp.path().join("cache"));
+        assert_source_refused(&found, &tmp.path().join("local"));
         // Without the chain, only the root and what is under it count.
         let unchained = SourceSpec {
             chain: false,
@@ -2025,11 +1927,11 @@ mod tests {
     #[test]
     fn test_chain_refuses_a_link_on_the_way() {
         let tmp = scratch();
-        let git = source_root(&tmp, "cache/official");
-        put(&git, "a/droplet.yaml", &droplet_yaml("a"));
-        symlink(tmp.path().join("cache"), tmp.path().join("via")).unwrap();
+        let local = source_root(&tmp, "local/official");
+        put(&local, "a/droplet.yaml", &droplet_yaml("a"));
+        symlink(tmp.path().join("local"), tmp.path().join("via")).unwrap();
         let through = tmp.path().join("via/official");
-        let spec = git_spec(repo("official"), through.clone()).chained();
+        let spec = dir_spec(through.clone()).chained();
         let found = discover(std::slice::from_ref(&spec));
         assert!(found.droplets.is_empty());
         assert!(
@@ -2058,24 +1960,21 @@ mod tests {
     }
 
     // Only a droplet of the system source keeps its folder open for
-    // the payload reader; git and `--droplets-dir` droplets never do.
+    // the payload reader; `--droplets-dir` droplets never do.
     #[test]
     fn test_only_system_droplets_get_payload_access() {
         let tmp = scratch();
         let root = source_root(&tmp, SYSTEM_DROPLETS_DIR);
         put(&root, "sys/droplet.yaml", &droplet_yaml("sys"));
-        let git = mkdirs(tmp.path(), "cache/official");
-        put(&git, "g/droplet.yaml", &droplet_yaml("g"));
         let dir = mkdirs(tmp.path(), "local");
         put(&dir, "l/droplet.yaml", &droplet_yaml("l"));
         let found = discover(&[
             SourceSpec::system(tmp.path(), my_trust(&root)),
-            git_spec(repo("official"), git),
             dir_spec(dir),
         ]);
-        assert_eq!(names(&found), vec!["sys", "g", "l"]);
+        assert_eq!(names(&found), vec!["sys", "l"]);
         let access: Vec<bool> = found.droplets.iter().map(|d| d.access.is_some()).collect();
-        assert_eq!(access, vec![true, false, false]);
+        assert_eq!(access, vec![true, false]);
         let sha = found.droplets[0].access.as_ref().unwrap().yaml_sha256();
         assert_eq!(sha, hex::encode(Sha256::digest(droplet_yaml("sys"))));
     }
@@ -2099,9 +1998,6 @@ mod tests {
         }
         assert_eq!(sources[0].root, Path::new("/srv/a"));
         assert_eq!(sources[2], install_sources()[0]);
-        // A git cache is never applied.
-        let git = git_spec(repo("official"), PathBuf::from("/c")).applied();
-        assert!(!git.applies);
     }
 
     // A local folder owned by a user is refused whole when root

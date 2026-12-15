@@ -101,8 +101,6 @@ fi
 # --- one set of paths ---
 grep -qxF 'STATE_DIR="$ROOT/var/lib/hyprnux/droplets"' "$SCRIPT" \
     || bad "the script's state folder is not /var/lib/hyprnux/droplets"
-grep -qF 'const DEFAULT_CACHE_DIR: &str = "/var/lib/hyprnux/droplets";' "$PKG/core/src/repo/config.rs" \
-    || bad "the engine's folder under /var/lib is no longer /var/lib/hyprnux/droplets"
 if (( have_recipe )); then
 grep -qF 'install -dm755 "$pkgdir/var/lib/hyprnux/droplets"' "$PKGBUILD" \
     || bad "the package no longer makes /var/lib/hyprnux/droplets"

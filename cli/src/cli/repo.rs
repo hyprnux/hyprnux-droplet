@@ -1,140 +1,47 @@
 use colored::Colorize;
-use hyprnux_droplet_core::core::types::RepoName;
-use hyprnux_droplet_core::repo::config::{check_local_dir, RepoConfig, Repository, CONFIG_FILE};
-use hyprnux_droplet_core::repo::git;
+use hyprnux_droplet_core::repo::config::{
+    check_local_dir, check_local_dir_source, RepoConfig, CONFIG_FILE,
+};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+/// The refusal of `repo add`, `repo remove` and `repo sync`: the engine no
+/// longer fetches droplets from git repositories.
+pub const GIT_SOURCE_REMOVED: &str =
+    "Git repositories are no longer supported: droplets come from \
+     the package and the signed catalogue.";
+
+/// `repo list`: the local droplet folders of `repos.yaml`. Repositories an
+/// older file still lists are not read, so the JSON list is always empty.
 pub fn cmd_list(json: bool) -> anyhow::Result<()> {
     let config = RepoConfig::load()?;
 
     if json {
-        let output: Vec<_> = config
-            .repos
-            .iter()
-            .map(|r| {
-                serde_json::json!({
-                    "name": r.name.as_str(),
-                    "url": r.url,
-                    "branch": r.branch,
-                    "tag": r.tag,
-                    "enabled": r.enabled,
-                    "cloned": git::is_repo_cloned(&r.name, &config.cache_dir),
-                })
-            })
-            .collect();
-        println!("{}", serde_json::to_string_pretty(&output)?);
+        println!("{}", serde_json::to_string_pretty(&serde_json::json!([]))?);
     } else {
         println!(
             "{}",
-            format!("Configured Repositories ({})", config.repos.len()).bold()
+            format!("Local droplet folders ({})", config.local_dirs.len()).bold()
         );
-        for repo in &config.repos {
-            let status = if git::is_repo_cloned(&repo.name, &config.cache_dir) {
-                "✓".green()
-            } else {
-                "✗".red()
-            };
-            let enabled = if repo.enabled { "enabled" } else { "disabled" };
-            println!("  {} {} [{}]", status, repo.name.as_str().cyan(), enabled);
-            println!("    URL: {}", repo.url);
-            if let Some(branch) = &repo.branch {
-                println!("    Branch: {}", branch);
-            }
-            if let Some(tag) = &repo.tag {
-                println!("    Tag: {}", tag);
-            }
+        for dir in &config.local_dirs {
+            println!("  {}", dir.display());
         }
     }
 
     Ok(())
 }
 
-/// Name, URL (`https://` only) and channel are checked before
-/// `repos.yaml` is read.
-pub fn cmd_add(name: &str, url: &str, channel: &str, dry_run: bool) -> anyhow::Result<()> {
-    let repo_name = RepoName::new(name.to_string())?;
-    let repo = Repository::new(repo_name, url, Some(channel.to_string()), None)?;
-    let mut config = RepoConfig::load()?;
-
-    if dry_run {
-        println!("{}", "[DRY RUN] Would add repository:".yellow());
-        println!("  Name: {}", name);
-        println!("  URL: {}", url);
-        println!("  Channel: {}", channel);
-    } else {
-        config.add_repo(repo);
-        config.save()?;
-        println!("{}", format!("✓ Added repository '{}'", name).green());
-        println!("Run 'hyprnux-droplet repo sync' to clone the repository");
-    }
-
-    Ok(())
+pub fn cmd_add(_name: &str, _url: &str, _channel: &str, _dry_run: bool) -> anyhow::Result<()> {
+    anyhow::bail!(GIT_SOURCE_REMOVED)
 }
 
-pub fn cmd_remove(name: &str, dry_run: bool) -> anyhow::Result<()> {
-    let mut config = RepoConfig::load()?;
-    let repo_name = RepoName::new(name.to_string())?;
-
-    if config.get_repo(&repo_name).is_none() {
-        anyhow::bail!("Repository '{}' not found", name);
-    }
-
-    if dry_run {
-        println!(
-            "{}",
-            format!("[DRY RUN] Would remove repository '{}'", name).yellow()
-        );
-    } else {
-        config.remove_repo(&repo_name);
-        config.save()?;
-        println!("{}", format!("✓ Removed repository '{}'", name).green());
-        println!("Note: Repository files are not deleted from cache");
-    }
-
-    Ok(())
+pub fn cmd_remove(_name: &str, _dry_run: bool) -> anyhow::Result<()> {
+    anyhow::bail!(GIT_SOURCE_REMOVED)
 }
 
-pub fn cmd_sync(dry_run: bool) -> anyhow::Result<()> {
-    let config = RepoConfig::load()?;
-    let enabled = config.enabled_repos();
-
-    if enabled.is_empty() {
-        println!("No enabled repositories to sync");
-        return Ok(());
-    }
-
-    println!(
-        "{}",
-        format!("Syncing {} repositories...", enabled.len()).bold()
-    );
-
-    for repo in enabled {
-        print!("  {} {}... ", "→".cyan(), repo.name.as_str());
-
-        if dry_run {
-            println!("{}", "[DRY RUN]".yellow());
-            continue;
-        }
-
-        let is_cloned = git::is_repo_cloned(&repo.name, &config.cache_dir);
-
-        let result = if is_cloned {
-            git::sync_repo(repo, &config.cache_dir)
-        } else {
-            git::clone_repo(repo, &config.cache_dir).map(|_| ())
-        };
-
-        match result {
-            Ok(_) => println!("{}", "✓".green()),
-            Err(e) => println!("{} {}", "✗".red(), e),
-        }
-    }
-
-    println!("{}", "\n✓ Sync complete".green());
-
-    Ok(())
+pub fn cmd_sync(_dry_run: bool) -> anyhow::Result<()> {
+    anyhow::bail!(GIT_SOURCE_REMOVED)
 }
 
 /// `repo local add`: adds `dir` to `local_dirs`; `--apply`
@@ -202,7 +109,7 @@ pub(crate) fn local_add_at(
     check_local_dir(dir)?;
     let path = config_str(config)?;
     let mut loaded = RepoConfig::load_from(path)?;
-    loaded.check_local_dir_source(dir)?;
+    check_local_dir_source(dir)?;
     let meta = fs::symlink_metadata(dir).map_err(|e| anyhow::anyhow!("{}: {e}", dir.display()))?;
     if !meta.is_dir() {
         anyhow::bail!("{} is not a folder (a link is not followed)", dir.display());
@@ -278,22 +185,23 @@ mod tests {
         assert!(local_add_at(&config, &scratch.join("link"), false, false, false).is_err());
     }
 
-    // At `repo add`: a URL other than https://, a channel or a name
-    // git could read as an option is refused before `repos.yaml` is read.
+    // `repo add`, `repo remove` and `repo sync` are refused, whatever they are
+    // given, with the one text and an error that makes the exit code not 0;
+    // nothing is read or written, the dry run included.
     #[test]
-    fn test_repo_add_refuses_before_reading_the_config() {
-        let url = "https://example.invalid/d.git";
-        for (name, url, channel, said) in [
-            ("x", "http://example.invalid/d.git", "main", "https://"),
-            ("x", "ssh://example.invalid/d.git", "main", "https://"),
-            ("x", "file:///srv/d.git", "main", "https://"),
-            ("x", "ext::sh -c x", "main", "https://"),
-            ("x", "--upload-pack=x", "main", "https://"),
-            ("x", url, "-b", "branch '-b' starts with '-': refused"),
-            ("../x", url, "main", "invalid repository name '../x'"),
-        ] {
-            let err = cmd_add(name, url, channel, true).unwrap_err();
-            assert!(err.to_string().contains(said), "{name} {url}: {err}");
+    fn test_git_commands_are_refused() {
+        let refused = [
+            cmd_add("official", "https://example.invalid/d.git", "stable", false),
+            cmd_add("official", "https://example.invalid/d.git", "stable", true),
+            cmd_remove("official", false),
+            cmd_remove("official", true),
+            cmd_sync(false),
+            cmd_sync(true),
+        ];
+        for result in refused {
+            let error = result.unwrap_err();
+            assert_eq!(error.to_string(), GIT_SOURCE_REMOVED);
+            assert!(!error.to_string().contains("terminal"));
         }
     }
 }

@@ -19,7 +19,7 @@ use hyprnux_droplet_core::repo::config::{RepoConfig, CONFIG_FILE};
 
 #[derive(Debug, Clone, Default, clap::Args)]
 pub struct ReadOptions {
-    /// Read droplets from this folder only (no system source, no git cache)
+    /// Read droplets from this folder only (no system source)
     #[arg(long, value_name = "DIR")]
     pub droplets_dir: Option<PathBuf>,
 
@@ -100,17 +100,14 @@ impl ReadOptions {
             Some(root) => (rebase(root, Path::new(CONFIG_FILE))?, root.clone()),
             None => (PathBuf::from(CONFIG_FILE), PathBuf::from("/")),
         };
-        let (mut config, warning) = RepoConfig::load_trusted(&path, &top, &self.trust())?;
+        let (config, warning) = RepoConfig::load_trusted(&path, &top, &self.trust())?;
         if let Some(warning) = warning {
             eprintln!("{} {}", "!".yellow(), warning);
-        }
-        if let Some(root) = &self.sysroot {
-            config.cache_dir = rebase(root, &config.cache_dir)?;
         }
         Ok(config)
     }
 
-    /// Root owns the system source and the git caches. Under `--sysroot`, a
+    /// Root owns the system source. Under `--sysroot`, a
     /// tree built by the user running the command is accepted too: these
     /// commands only read.
     fn trust(&self) -> Trust {
@@ -127,17 +124,14 @@ impl ReadOptions {
         discovery::running_as_root()
     }
 
-    /// Sources in priority order: the system folder, the `local_dirs` of
-    /// the repository config, then the git caches. `all_repos`
-    /// also reads disabled repositories (`validate`). The returned notes
-    /// are warnings about repositories not cloned. A `--droplets-dir`
-    /// folder is the only source. A local folder is owned by root or the
-    /// user running the command (root alone when root reads), and is read
-    /// at its own path, even under `--sysroot`. When root reads, every
-    /// source is checked from `/`. With `local_apply`
-    /// the local folders come first and are planned like the system one;
-    /// an owner of `local_owners` is trusted for them too.
-    pub fn sources(&self, all_repos: bool) -> anyhow::Result<(Vec<SourceSpec>, Vec<String>)> {
+    /// Sources in priority order: the system folder, then the `local_dirs` of
+    /// the repository config. A `--droplets-dir` folder is the only source. A
+    /// local folder is owned by root or the user running the command (root
+    /// alone when root reads), and is read at its own path, even under
+    /// `--sysroot`. When root reads, every source is checked from `/`. With
+    /// `local_apply` the local folders come first and are planned like the
+    /// system one; an owner of `local_owners` is trusted for them too.
+    pub fn sources(&self) -> anyhow::Result<Vec<SourceSpec>> {
         let chain = |spec: SourceSpec| {
             if Self::chained() {
                 spec.chained()
@@ -147,7 +141,7 @@ impl ReadOptions {
         };
         if let Some(dir) = &self.droplets_dir {
             let spec = SourceSpec::dir(dir.clone(), Trust::root_and_euid());
-            return Ok((vec![chain(spec)], Vec::new()));
+            return Ok(vec![chain(spec)]);
         }
 
         // The same sources as the GUI: one builder in the core.
@@ -156,14 +150,12 @@ impl ReadOptions {
             &config,
             self.root(),
             self.trust(),
-            all_repos,
             Self::chained(),
         ))
     }
 
-    pub fn discover(&self, all_repos: bool) -> anyhow::Result<(Discovery, Vec<String>)> {
-        let (specs, notes) = self.sources(all_repos)?;
-        Ok((discovery::discover(&specs), notes))
+    pub fn discover(&self) -> anyhow::Result<Discovery> {
+        Ok(discovery::discover(&self.sources()?))
     }
 
     /// [`ReadOptions::discover`] for the droplets a real install would plan
@@ -181,7 +173,7 @@ impl ReadOptions {
         edition: Option<Edition>,
         applied: &[AppliedDroplet],
     ) -> anyhow::Result<(Discovery, Option<CatalogRead>)> {
-        let (found, _) = self.discover(false)?;
+        let found = self.discover()?;
         match edition {
             Some(edition) if !self.is_set() => {
                 let laid = lay_over_system(found, edition, applied);
@@ -283,7 +275,7 @@ mod tests {
             droplets_dir: Some(fixture("droplets-ipu6")),
             sysroot: None,
         };
-        let (specs, notes) = opts.sources(true).unwrap();
+        let specs = opts.sources().unwrap();
         assert_eq!(
             specs,
             vec![SourceSpec::dir(
@@ -291,7 +283,6 @@ mod tests {
                 Trust::root_and_euid()
             )]
         );
-        assert!(notes.is_empty());
     }
 
     #[test]
@@ -302,18 +293,12 @@ mod tests {
             sysroot: Some(root.clone()),
         };
 
-        let (specs, notes) = opts.sources(false).unwrap();
+        let specs = opts.sources().unwrap();
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].source, DropletSource::System);
         assert_eq!(specs[0].root, root.join("usr/share/hyprnux/droplets"));
         assert!(specs[0].trust.owners.contains(&0));
         assert!(!specs[0].chain);
-        assert!(notes.is_empty());
-
-        // No repos.yaml under the root: the default repository, looked for
-        // under the root, is not cloned there.
-        let (_, notes) = opts.sources(true).unwrap();
-        assert_eq!(notes, vec!["Repository 'official' not cloned".to_string()]);
 
         let hw = opts.hardware().unwrap();
         assert_eq!(hw.acpi_devices.len(), 4);
@@ -414,13 +399,12 @@ mod tests {
             droplets_dir: None,
             sysroot: Some(root.to_path_buf()),
         };
-        let (specs, notes) = opts.sources(true).unwrap();
+        let specs = opts.sources().unwrap();
         assert_eq!(specs.len(), 2);
         assert_eq!(specs[0].source, DropletSource::System);
         assert_eq!(specs[1], SourceSpec::dir(local, Trust::root_and_euid()));
-        assert!(notes.is_empty());
 
-        let (found, _) = opts.discover(false).unwrap();
+        let found = opts.discover().unwrap();
         assert!(found.issues.is_empty(), "{:?}", found.issues);
         let labels: Vec<_> = found
             .droplets
@@ -441,7 +425,7 @@ mod tests {
             droplets_dir: Some(fixture("nvidia")),
             sysroot: Some(root.to_path_buf()),
         };
-        let (specs, _) = opts.sources(false).unwrap();
+        let specs = opts.sources().unwrap();
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].root, fixture("nvidia"));
     }
@@ -473,7 +457,7 @@ mod tests {
             droplets_dir: None,
             sysroot: Some(root.to_path_buf()),
         };
-        let (found, _) = opts.discover(false).unwrap();
+        let found = opts.discover().unwrap();
         assert_eq!(found.droplets.len(), 1);
         assert_eq!(found.droplets[0].source, DropletSource::System);
         assert_eq!(found.issues.len(), 1);
@@ -506,7 +490,7 @@ mod tests {
             droplets_dir: None,
             sysroot: Some(root.to_path_buf()),
         };
-        let (specs, _) = opts.sources(false).unwrap();
+        let specs = opts.sources().unwrap();
         assert_eq!(specs.len(), 2);
         assert_eq!(specs[0].source, DropletSource::Dir);
         assert!(specs[0].applies);
@@ -514,7 +498,7 @@ mod tests {
         assert_eq!(specs[1].source, DropletSource::System);
 
         std::fs::set_permissions(&yaml, std::fs::Permissions::from_mode(0o664)).unwrap();
-        let (specs, _) = opts.sources(false).unwrap();
+        let specs = opts.sources().unwrap();
         assert_eq!(specs[0].source, DropletSource::System);
         assert_eq!(specs[1], SourceSpec::dir(local, Trust::root_and_euid()));
     }

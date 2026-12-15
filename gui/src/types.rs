@@ -21,7 +21,7 @@ pub struct AppData {
 pub struct DropletInfo {
     pub droplet: Droplet,
     /// The source as `hyprnux-droplet list` shows it: `local, applied`,
-    /// `local`, `system` or a repository name.
+    /// `local`, `system` or `catalog`.
     pub source: String,
     /// Recorded as applied in the state file.
     pub is_active: bool,

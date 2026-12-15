@@ -6,26 +6,29 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::core::discovery::{open_issue, IssueKind, Trust};
-use crate::core::types::{RepoName, RepoUrl};
 use crate::core::yaml_bounds::expands_past;
 use crate::error::DropletError;
 
 pub const CONFIG_FILE: &str = "/etc/hyprnux/droplets/repos.yaml";
-const DEFAULT_CACHE_DIR: &str = "/var/lib/hyprnux/droplets";
 /// Largest `repos.yaml`, in bytes.
 pub const MAX_CONFIG_FILE_BYTES: u64 = 64 * 1024;
 /// What `repos.yaml` may expand to once its YAML aliases are replayed: nodes
 /// plus bytes of text, twice the file cap (see the `yaml_bounds` module).
 const MAX_CONFIG_EXPANDED: usize = 2 * MAX_CONFIG_FILE_BYTES as usize;
+/// The folder where older versions kept their git clones, which is also the
+/// engine's state folder: a local folder never lies in it.
+const LEGACY_CACHE_DIR: &str = "/var/lib/hyprnux/droplets";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RepoConfig {
-    pub repos: Vec<Repository>,
-    #[serde(default = "default_cache_dir")]
-    pub cache_dir: PathBuf,
-    /// Local droplet folders, read after the system source and
-    /// before the git caches; listed and planned, never applied, unless
-    /// `local_apply` is set. Empty unless the administrator lists one:
+    /// What an older `repos.yaml` listed under `repos` (git repositories).
+    /// Kept as read, so that saving the file loses nothing, and never used
+    /// to fetch or read anything: any value is accepted, so an old or odd
+    /// entry never fails the load.
+    #[serde(default, skip_serializing_if = "is_unset")]
+    pub repos: serde_yaml::Value,
+    /// Local droplet folders, read after the system source; listed and
+    /// planned, never applied, unless `local_apply` is set. Empty unless the administrator lists one:
     /// absolute, without `.` or `..`, checked on load.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_dirs: Vec<PathBuf>,
@@ -45,6 +48,19 @@ pub struct RepoConfig {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+/// Whether a `repos` value holds nothing: absent, null, or an empty list,
+/// map or text.
+fn is_unset(value: &serde_yaml::Value) -> bool {
+    use serde_yaml::Value;
+    match value {
+        Value::Null => true,
+        Value::String(text) => text.is_empty(),
+        Value::Sequence(items) => items.is_empty(),
+        Value::Mapping(entries) => entries.is_empty(),
+        _ => false,
+    }
 }
 
 /// What the commands that apply read from `local_dirs`.
@@ -162,6 +178,33 @@ fn read_config_file(path: &Path) -> Result<Option<Vec<u8>>, DropletError> {
     Ok(Some(bytes))
 }
 
+/// Refuses a local folder that holds a clone: one with a `.git` entry (never
+/// followed), or one in the folder of the old clones ([`LEGACY_CACHE_DIR`]) or
+/// below it. Both folders are resolved first, so a path below a link is seen
+/// for what it is; the comparison is made component by component, so a
+/// sibling sharing the prefix is not under it. A folder that cannot be
+/// resolved is refused. Root must never apply what was downloaded.
+pub fn check_local_dir_source(path: &Path) -> Result<(), DropletError> {
+    let downloaded = match resolve_with_missing_tail(path) {
+        None => true,
+        Some(real) => {
+            let cache = resolve_with_missing_tail(Path::new(LEGACY_CACHE_DIR))
+                .unwrap_or_else(|| PathBuf::from(LEGACY_CACHE_DIR));
+            path.starts_with(LEGACY_CACHE_DIR)
+                || real.starts_with(&cache)
+                || fs::symlink_metadata(real.join(".git")).is_ok()
+        }
+    };
+    if downloaded {
+        Err(DropletError::RepoRefused(format!(
+            "Folder '{}' is refused: droplets downloaded from the network are never applied.",
+            path.display()
+        )))
+    } else {
+        Ok(())
+    }
+}
+
 /// Refuses a local droplet folder that is relative, or holds `.` or `..`.
 /// Read on the bytes: `Path::components` drops a `.` in the middle.
 pub fn check_local_dir(path: &Path) -> Result<(), DropletError> {
@@ -181,69 +224,13 @@ pub fn check_local_dir(path: &Path) -> Result<(), DropletError> {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Repository {
-    pub name: RepoName,
-    pub url: RepoUrl,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub branch: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tag: Option<String>,
-    #[serde(default = "default_enabled")]
-    pub enabled: bool,
-}
-
-impl Repository {
-    /// A checked entry: `url` is `https://` only, and `branch` and `tag`
-    /// never start with `-`.
-    pub fn new(
-        name: RepoName,
-        url: &str,
-        branch: Option<String>,
-        tag: Option<String>,
-    ) -> Result<Self, DropletError> {
-        let repo = Self {
-            name,
-            url: RepoUrl::new(url.to_string())?,
-            branch,
-            tag,
-            enabled: true,
-        };
-        repo.check()?;
-        Ok(repo)
-    }
-
-    /// Refuses a branch or tag that git could read as an option, or that
-    /// is empty. Run at `repo add`, at load and before git starts.
-    pub fn check(&self) -> Result<(), DropletError> {
-        for (what, value) in [("branch", &self.branch), ("tag", &self.tag)] {
-            let Some(value) = value else { continue };
-            if value.starts_with('-') {
-                return Err(DropletError::RepoRefused(format!(
-                    "{what} '{}' starts with '-'",
-                    value.escape_debug()
-                )));
-            }
-            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_graphic()) {
-                return Err(DropletError::RepoRefused(format!(
-                    "{what} '{}' must be printable ASCII with no space",
-                    value.escape_debug()
-                )));
-            }
-        }
-        Ok(())
-    }
-}
-
-fn default_cache_dir() -> PathBuf {
-    PathBuf::from(DEFAULT_CACHE_DIR)
-}
-
-fn default_enabled() -> bool {
-    true
-}
-
 impl RepoConfig {
+    /// Whether the file still lists repositories under `repos`: they are
+    /// ignored, and `status` says so once.
+    pub fn has_legacy_repos(&self) -> bool {
+        !is_unset(&self.repos)
+    }
+
     pub fn load() -> Result<Self, DropletError> {
         Self::load_from(CONFIG_FILE)
     }
@@ -287,7 +274,7 @@ impl RepoConfig {
                 let refused: Vec<String> = config
                     .local_dirs
                     .iter()
-                    .filter_map(|dir| match config.check_local_dir_source(dir) {
+                    .filter_map(|dir| match check_local_dir_source(dir) {
                         Err(DropletError::RepoRefused(why)) => Some(why),
                         _ => None,
                     })
@@ -306,47 +293,19 @@ impl RepoConfig {
     }
 
     /// The folders the commands that apply read, when `local_apply` is set.
-    /// A refused folder ([`Self::check_local_dir_source`]) is set aside and
+    /// A refused folder ([`check_local_dir_source`]) is set aside and
     /// the others are kept; no folder left gives `None`.
     pub fn local_apply_dirs(&self) -> Option<LocalApply> {
         let dirs: Vec<PathBuf> = self
             .local_dirs
             .iter()
-            .filter(|dir| self.check_local_dir_source(dir).is_ok())
+            .filter(|dir| check_local_dir_source(dir).is_ok())
             .cloned()
             .collect();
         (self.local_apply && !dirs.is_empty()).then(|| LocalApply {
             dirs,
             owners: self.local_owners.clone(),
         })
-    }
-
-    /// Refuses a local folder that holds content fetched from the network:
-    /// one under `cache_dir` or one with a `.git` entry (never followed).
-    /// Both folders are resolved first, so a link to the cache, or a path
-    /// below a link into it, is seen for what it is; the comparison is then
-    /// made component by component, so a sibling sharing the prefix is not
-    /// under it. A folder that cannot be resolved is refused. Root must
-    /// never apply what git downloaded.
-    pub fn check_local_dir_source(&self, path: &Path) -> Result<(), DropletError> {
-        let downloaded = match resolve_with_missing_tail(path) {
-            None => true,
-            Some(real) => {
-                let cache = resolve_with_missing_tail(&self.cache_dir)
-                    .unwrap_or_else(|| self.cache_dir.clone());
-                path.starts_with(&self.cache_dir)
-                    || real.starts_with(&cache)
-                    || fs::symlink_metadata(real.join(".git")).is_ok()
-            }
-        };
-        if downloaded {
-            Err(DropletError::RepoRefused(format!(
-                "Folder '{}' is refused: droplets downloaded from the network are never applied.",
-                path.display()
-            )))
-        } else {
-            Ok(())
-        }
     }
 
     /// The same config without the keys of `local_apply` and `local_owners`.
@@ -413,9 +372,6 @@ impl RepoConfig {
                 path: path.to_path_buf(),
                 source: e,
             })?;
-        for repo in &config.repos {
-            repo.check()?;
-        }
         for dir in &config.local_dirs {
             check_local_dir(dir)?;
         }
@@ -457,42 +413,6 @@ impl RepoConfig {
         fs::rename(&next, path)?;
         Ok(())
     }
-
-    pub fn add_repo(&mut self, repo: Repository) {
-        self.repos.retain(|r| r.name != repo.name);
-        self.repos.push(repo);
-    }
-
-    pub fn remove_repo(&mut self, name: &RepoName) -> Option<Repository> {
-        let pos = self.repos.iter().position(|r| &r.name == name)?;
-        Some(self.repos.remove(pos))
-    }
-
-    pub fn get_repo(&self, name: &RepoName) -> Option<&Repository> {
-        self.repos.iter().find(|r| &r.name == name)
-    }
-
-    pub fn enabled_repos(&self) -> Vec<&Repository> {
-        self.repos.iter().filter(|r| r.enabled).collect()
-    }
-}
-
-impl Default for RepoConfig {
-    fn default() -> Self {
-        Self {
-            repos: vec![Repository {
-                name: RepoName::new("official".to_string()).unwrap(),
-                url: RepoUrl::new("https://github.com/hyprnux/droplets.git".to_string()).unwrap(),
-                branch: Some("main".to_string()),
-                tag: None,
-                enabled: true,
-            }],
-            cache_dir: default_cache_dir(),
-            local_dirs: Vec::new(),
-            local_apply: false,
-            local_owners: Vec::new(),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -501,71 +421,13 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
     use tempfile::TempDir;
 
-    fn url(text: &str) -> RepoUrl {
-        RepoUrl::new(text.to_string()).unwrap()
-    }
-
+    // No repository by default, and none written.
     #[test]
     fn test_default_config() {
         let config = RepoConfig::default();
-        assert_eq!(config.repos.len(), 1);
-        assert_eq!(config.repos[0].name.as_str(), "official");
-        assert!(config.repos[0].enabled);
-    }
-
-    #[test]
-    fn test_add_repo() {
-        let mut config = RepoConfig::default();
-        let repo = Repository {
-            name: RepoName::new("custom".to_string()).unwrap(),
-            url: url("https://example.com/droplets.git"),
-            branch: None,
-            tag: Some("v1.0".to_string()),
-            enabled: true,
-        };
-
-        config.add_repo(repo);
-        assert_eq!(config.repos.len(), 2);
-    }
-
-    #[test]
-    fn test_remove_repo() {
-        let mut config = RepoConfig::default();
-        let name = RepoName::new("official".to_string()).unwrap();
-
-        let removed = config.remove_repo(&name);
-        assert!(removed.is_some());
-        assert_eq!(config.repos.len(), 0);
-    }
-
-    #[test]
-    fn test_get_repo() {
-        let config = RepoConfig::default();
-        let name = RepoName::new("official".to_string()).unwrap();
-
-        let repo = config.get_repo(&name);
-        assert!(repo.is_some());
-        assert_eq!(
-            repo.unwrap().url.as_str(),
-            "https://github.com/hyprnux/droplets.git"
-        );
-    }
-
-    #[test]
-    fn test_enabled_repos() {
-        let mut config = RepoConfig::default();
-        let disabled_repo = Repository {
-            name: RepoName::new("disabled".to_string()).unwrap(),
-            url: url("https://example.com/disabled.git"),
-            branch: None,
-            tag: None,
-            enabled: false,
-        };
-
-        config.add_repo(disabled_repo);
-        let enabled = config.enabled_repos();
-        assert_eq!(enabled.len(), 1);
-        assert_eq!(enabled[0].name.as_str(), "official");
+        assert!(!config.has_legacy_repos());
+        let yaml = serde_yaml::to_string(&config).unwrap();
+        assert!(!yaml.contains("repos"), "{yaml}");
     }
 
     #[test]
@@ -578,8 +440,8 @@ mod tests {
         config.save_to(config_path_str).unwrap();
 
         let loaded = RepoConfig::load_from(config_path_str).unwrap();
-        assert_eq!(loaded.repos.len(), 1);
-        assert_eq!(loaded.repos[0].name.as_str(), "official");
+        assert!(!loaded.has_legacy_repos());
+        assert!(loaded.local_dirs.is_empty());
     }
 
     // No local folder unless the administrator lists one; a
@@ -603,7 +465,7 @@ mod tests {
         fs::write(&path, "repos: []\nlocal_dirs:\n  - /srv/droplets\n").unwrap();
         let config = RepoConfig::load_from(path_str).unwrap();
         assert_eq!(config.local_dirs, vec![PathBuf::from("/srv/droplets")]);
-        assert!(config.repos.is_empty());
+        assert!(!config.has_legacy_repos());
 
         for bad in ["droplets", "/srv/../etc", "/srv/./droplets"] {
             fs::write(&path, format!("repos: []\nlocal_dirs:\n  - {bad}\n")).unwrap();
@@ -693,67 +555,12 @@ mod tests {
         assert!(!again.remove_local_dir(dir, |_| Some(1000)));
     }
 
-    fn config_with_cache(cache: &Path) -> RepoConfig {
-        RepoConfig {
-            cache_dir: cache.to_path_buf(),
-            ..RepoConfig::default()
-        }
-    }
-
-    // A folder under the cache is refused, one that only shares its prefix
-    // is not.
-    #[test]
-    fn test_local_dir_under_cache_dir_refused() {
-        let config = config_with_cache(Path::new("/var/cache/x"));
-        let cache = Path::new("/var/cache/x");
-        assert!(config.check_local_dir_source(cache).is_err());
-        let err = config
-            .check_local_dir_source(Path::new("/var/cache/x/repo/droplets"))
-            .unwrap_err();
-        assert!(err.to_string().contains(
-            "Folder '/var/cache/x/repo/droplets' is refused: droplets downloaded from the \
-             network are never applied."
-        ));
-        let sibling = Path::new("/var/cache/x-other");
-        assert!(config.check_local_dir_source(sibling).is_ok());
-    }
-
-    // A link to the cache is under the cache, one to a sibling that only
-    // shares its prefix is not, and a folder that does not exist yet below
-    // a link into the cache is under it too.
-    #[test]
-    fn test_local_dir_links_are_resolved_before_the_cache_check() {
-        let scratch = crate::test_dirs::scratch("config-local-links-");
-        let cache = scratch.path().join("cache");
-        let sibling = scratch.path().join("cache-other");
-        fs::create_dir(&cache).unwrap();
-        fs::create_dir(&sibling).unwrap();
-        let config = config_with_cache(&cache);
-
-        let to_cache = scratch.path().join("to-cache");
-        let to_sibling = scratch.path().join("to-sibling");
-        std::os::unix::fs::symlink(&cache, &to_cache).unwrap();
-        std::os::unix::fs::symlink(&sibling, &to_sibling).unwrap();
-        assert!(config.check_local_dir_source(&to_cache).is_err());
-        assert!(config.check_local_dir_source(&to_sibling).is_ok());
-
-        let below_link = to_cache.join("repo").join("droplets");
-        assert!(config.check_local_dir_source(&below_link).is_err());
-        let below_sibling = to_sibling.join("repo");
-        assert!(config.check_local_dir_source(&below_sibling).is_ok());
-
-        let dangling = scratch.path().join("dangling");
-        let absent = scratch.path().join("absent");
-        std::os::unix::fs::symlink(&absent, &dangling).unwrap();
-        assert!(config.check_local_dir_source(&dangling).is_err());
-    }
-
     // A folder holding a `.git` entry is refused, a link included, and a
-    // plain folder is accepted.
+    // plain folder is accepted; so is a folder below a link to a clone, and
+    // a link that points nowhere.
     #[test]
     fn test_local_dir_with_git_entry_refused() {
         let scratch = crate::test_dirs::scratch("config-local-git-");
-        let config = config_with_cache(Path::new("/var/cache/x"));
         let plain = scratch.path().join("plain");
         let cloned = scratch.path().join("cloned");
         let linked = scratch.path().join("linked");
@@ -762,23 +569,91 @@ mod tests {
         }
         fs::create_dir(cloned.join(".git")).unwrap();
         std::os::unix::fs::symlink("/nonexistent", linked.join(".git")).unwrap();
-        assert!(config.check_local_dir_source(&plain).is_ok());
-        assert!(config.check_local_dir_source(&cloned).is_err());
-        assert!(config.check_local_dir_source(&linked).is_err());
+        assert!(check_local_dir_source(&plain).is_ok());
+        let err = check_local_dir_source(&cloned).unwrap_err();
+        assert!(err.to_string().contains("downloaded from the network"));
+        assert!(check_local_dir_source(&linked).is_err());
+
+        let to_clone = scratch.path().join("to-clone");
+        std::os::unix::fs::symlink(&cloned, &to_clone).unwrap();
+        assert!(check_local_dir_source(&to_clone).is_err());
+
+        let dangling = scratch.path().join("dangling");
+        std::os::unix::fs::symlink(scratch.path().join("absent"), &dangling).unwrap();
+        assert!(check_local_dir_source(&dangling).is_err());
+    }
+
+    // The folder of the old clones, and what is below it, is refused whether or
+    // not a `.git` entry is there; a sibling sharing its prefix is not.
+    #[test]
+    fn test_local_dir_in_the_old_clone_folder_refused() {
+        let cache = Path::new(LEGACY_CACHE_DIR);
+        assert!(check_local_dir_source(cache).is_err());
+        let below = cache.join("official").join("droplets");
+        let err = check_local_dir_source(&below).unwrap_err();
+        assert!(err.to_string().contains(&format!(
+            "Folder '{}' is refused: droplets downloaded from the network are never applied.",
+            below.display()
+        )));
+        assert!(check_local_dir_source(Path::new("/var/lib/hyprnux/droplets-x")).is_ok());
     }
 
     // The install sources set a refused entry aside and keep the others.
     #[test]
     fn test_install_local_dirs_skip_refused_entry() {
-        let mut config = config_with_cache(Path::new("/var/cache/x"));
-        for dir in ["/var/cache/x/repo", "/srv/droplets"] {
-            config.add_local_dir(Path::new(dir), true, None);
+        let scratch = crate::test_dirs::scratch("config-local-skip-");
+        let cloned = scratch.path().join("cloned");
+        fs::create_dir(&cloned).unwrap();
+        fs::create_dir(cloned.join(".git")).unwrap();
+        let mut config = RepoConfig::default();
+        for dir in [cloned.as_path(), Path::new("/srv/droplets")] {
+            config.add_local_dir(dir, true, None);
         }
         let local = config.local_apply_dirs().unwrap();
         assert_eq!(local.dirs, vec![PathBuf::from("/srv/droplets")]);
-        let mut only_refused = config_with_cache(Path::new("/var/cache/x"));
-        only_refused.add_local_dir(Path::new("/var/cache/x/repo"), true, None);
+        let mut only_refused = RepoConfig::default();
+        only_refused.add_local_dir(&cloned, true, None);
         assert!(only_refused.local_apply_dirs().is_none());
+    }
+
+    // A `repos` list left by an older version is read whatever it holds,
+    // even an entry the old rules refused or a value that is no list, and
+    // is reported by `has_legacy_repos` without being used: `local_dirs`
+    // still loads, and the entries survive a save.
+    #[test]
+    fn test_legacy_repos_are_read_and_ignored() {
+        let scratch = crate::test_dirs::scratch("config-legacy-repos-");
+        let path = scratch.path().join("repos.yaml");
+        let path_str = path.to_str().unwrap();
+
+        let old = "repos:\n  - name: official\n    url: https://example.invalid/d.git\n    \
+                   branch: main\n  - name: ../odd\n    url: http://example.invalid/x\n    \
+                   branch: -b\ncache_dir: /var/lib/hyprnux/droplets\nlocal_dirs:\n  - /srv/d\n";
+        fs::write(&path, old).unwrap();
+        let config = RepoConfig::load_from(path_str).unwrap();
+        assert!(config.has_legacy_repos());
+        assert_eq!(config.local_dirs, vec![PathBuf::from("/srv/d")]);
+        config.save_to(path_str).unwrap();
+        let again = RepoConfig::load_from(path_str).unwrap();
+        assert!(again.has_legacy_repos());
+        assert_eq!(again.repos, config.repos);
+
+        for odd in [
+            "repos:\n",
+            "repos: ~\n",
+            "repos: []\n",
+            "repos: {}\n",
+            "repos: ''\n",
+        ] {
+            fs::write(&path, odd).unwrap();
+            let config = RepoConfig::load_from(path_str).unwrap();
+            assert!(!config.has_legacy_repos(), "{odd}");
+        }
+        for odd in ["repos: nonsense\n", "repos: 3\n", "repos:\n  one: two\n"] {
+            fs::write(&path, odd).unwrap();
+            let config = RepoConfig::load_from(path_str).unwrap();
+            assert!(config.has_legacy_repos(), "{odd}");
+        }
     }
 
     // Removing one folder of two drops the uid only the removed
@@ -808,26 +683,6 @@ mod tests {
         assert!(config.local_dirs.is_empty() && !config.local_apply);
     }
 
-    #[test]
-    fn test_replace_existing_repo() {
-        let mut config = RepoConfig::default();
-        let updated_repo = Repository {
-            name: RepoName::new("official".to_string()).unwrap(),
-            url: url("https://new-url.com/droplets.git"),
-            branch: None,
-            tag: Some("v2.0".to_string()),
-            enabled: true,
-        };
-
-        config.add_repo(updated_repo);
-        assert_eq!(config.repos.len(), 1);
-        assert_eq!(
-            config.repos[0].url.as_str(),
-            "https://new-url.com/droplets.git"
-        );
-        assert_eq!(config.repos[0].tag, Some("v2.0".to_string()));
-    }
-
     // The config is read the way the engine reads its other bounded files:
     // a link is not followed, a FIFO is refused without waiting for a
     // writer, a folder is not a file, and a file past the bound is not read.
@@ -849,10 +704,9 @@ mod tests {
         fs::write(&real, "repos: []\n").unwrap();
         std::os::unix::fs::symlink(&real, dir.join("link.yaml")).unwrap();
         assert!(refused("link.yaml").contains("symbolic link"));
-        assert!(RepoConfig::load_from(real.to_str().unwrap())
+        assert!(!RepoConfig::load_from(real.to_str().unwrap())
             .unwrap()
-            .repos
-            .is_empty());
+            .has_legacy_repos());
 
         let fifo = CString::new(dir.join("fifo.yaml").as_os_str().as_bytes()).unwrap();
         // SAFETY: `fifo` is a valid NUL-terminated path that outlives the call.
@@ -883,7 +737,7 @@ mod tests {
         for missing in ["absent.yaml", "real.yaml/below.yaml"] {
             let path = dir.join(missing);
             let config = RepoConfig::load_from(path.to_str().unwrap()).unwrap();
-            assert_eq!(config.repos.len(), 1);
+            assert!(!config.has_legacy_repos());
         }
     }
 }

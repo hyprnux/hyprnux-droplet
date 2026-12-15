@@ -29,13 +29,6 @@ pub fn view<'a>(data: &'a AppData, theme: &'a HyprnuxTheme) -> Element<'a, Messa
         theme,
     );
 
-    let cache_path = data.config.cache_dir.display().to_string();
-    let cache_info = components::section(
-        "Cache Directory",
-        primitives::mono(&cache_path, theme),
-        theme,
-    );
-
     let applied_count = data.state.applied_droplets.len().to_string();
     let history_count = data.state.history.len().to_string();
     let state_info = components::section(
@@ -70,8 +63,7 @@ pub fn view<'a>(data: &'a AppData, theme: &'a HyprnuxTheme) -> Element<'a, Messa
 
     components::page(
         "Settings",
-        column![appearance, cache_info, state_info, edition_info, about]
-            .spacing(theme.spacing().md),
+        column![appearance, state_info, edition_info, about].spacing(theme.spacing().md),
         theme,
     )
 }

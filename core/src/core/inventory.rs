@@ -905,12 +905,10 @@ fn state_only_row(record: &AppliedDroplet) -> DropletRow {
     }
 }
 
-/// A git cache is a source the engine no longer reads; if one ever shows up
-/// it is shown as local, the contract's fallback.
 fn source_kind(source: &DropletSource) -> SourceKind {
     match source {
         DropletSource::System => SourceKind::System,
-        DropletSource::Git { .. } | DropletSource::Dir => SourceKind::Local,
+        DropletSource::Dir => SourceKind::Local,
         DropletSource::Catalog => SourceKind::Catalog,
     }
 }
