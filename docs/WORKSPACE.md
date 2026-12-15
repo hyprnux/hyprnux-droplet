@@ -18,7 +18,7 @@ hyprnux-droplet/
 │       ├── core/           # Droplet, hardware, resolver
 │       ├── engine/         # Patcher, files, packages, journal, state (no script runner)
 │       ├── error.rs
-│       └── repo/           # Repository management
+│       └── repo/           # The repository config (repos.yaml)
 ├── cli/                    # CLI binary
 │   ├── Cargo.toml
 │   └── src/
@@ -29,7 +29,7 @@ hyprnux-droplet/
 │           ├── info.rs     # status, list, plan, validate
 │           ├── inventory.rs # inventory (hardware and droplets for Settings)
 │           ├── mod.rs      # Command routing
-│           ├── repo.rs     # Repository commands
+│           ├── repo.rs     # repo list and repo local
 │           └── sources.rs  # --droplets-dir and --sysroot options
 ├── gui/                    # GUI binary
 │   ├── Cargo.toml
@@ -63,7 +63,7 @@ Core library containing:
 - Patch engine
 - Package management
 - State tracking
-- Repository management
+- The repository config
 
 ### `hyprnux-droplet` (CLI)
 
@@ -72,7 +72,7 @@ Command-line interface providing:
 - `status`: show hardware and active droplets
 - `list`: list available droplets
 - `install`: apply resolved droplets
-- `repo`: repository management
+- `repo`: the local droplet folders
 - all other CLI commands
 
 Binary: `hyprnux-droplet`.
@@ -83,7 +83,7 @@ Graphical interface using the iced framework:
 
 - Status view with hardware info
 - Active droplets display
-- Repository management (planned)
+- Local folders view
 - Droplet browser (planned)
 
 Binary: `hyprnux-droplet-gui`. The views and their limits are in [GUI-README.md](GUI-README.md).

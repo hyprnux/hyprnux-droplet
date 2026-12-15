@@ -80,7 +80,7 @@ Like the others, these texts belong to that page, not to the Settings app.
 `hyprnux-droplet inventory` needs no root and writes nothing. `--sysroot DIR`
 and `--droplets-dir DIR` move the reads, as for `plan`. With no flag, the
 droplets read are the ones a real `install` reads (the system folder and the
-local folders root allowed with `local_apply`), never a git cache. The edition
+local folders root allowed with `local_apply`). The edition
 is read like any read-only command: `HYPRNUX_EDITION`, else the edition file
 of the system. Without `--json` the command prints a short English summary
 for a person.

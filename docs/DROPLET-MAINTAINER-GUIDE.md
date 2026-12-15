@@ -91,11 +91,11 @@ A file is a droplet only when it is named `droplet.yaml`. Discovery
    folder and `droplet.yaml` there must be owned by root and not writable
    by group or others, or it is refused. `hyprnux-droplet` itself ships
    the hardware droplets of its `droplets/<name>/droplet.yaml` there.
-2. The git caches of the configured repositories.
+2. The `local_dirs` folders of `repos.yaml` (development machines), read as a
+   preview unless `local_apply` is set.
 
-The same name in both: the system copy wins, the git copy is ignored with
-a warning. The same name twice in one source (all git caches count as one):
-every copy is refused. A name held twice among the local folders is refused
+The same name in both: the system copy wins, the local copy is ignored with
+a warning. The same name twice in one source: every copy is refused. A name held twice among the local folders is refused
 there and never hides the system copy.
 
 **Reading another tree:** `--droplets-dir <DIR>` reads only that folder
@@ -105,9 +105,9 @@ hardware, system droplets and `repos.yaml` under DIR.
 Only system droplets are installed: the real `install` reads a
 payload (a patch `file:` or a `files:` `source`) from the folder its
 `droplet.yaml` was read from, still open, without following a link, owner
-root, not writable by group or others, 64 KiB at most. A droplet of a git
-cache or of `--droplets-dir` has no such folder, so it is listed and planned,
-never installed. A git repository is cloned over `https://` only.
+root, not writable by group or others, 64 KiB at most. A droplet of
+`--droplets-dir` has no such folder, so it is listed and planned, never
+installed.
 
 ## Creating a Droplet
 
@@ -495,23 +495,15 @@ chmod 644 patches/*.lua files/*
 ### Local Testing
 
 ```bash
-# 1. Add your repo to hyprnux-droplet: https:// only (http, ssh, git,
-#    file and ext:: URLs are refused). --channel is the branch to check
-#    out, default: stable
-sudo hyprnux-droplet repo add test https://github.com/you/droplets.git --channel main
+# 1. List the droplets of a folder, matching this machine
+hyprnux-droplet list --matching --droplets-dir /path/to/droplets
 
-# 2. Sync the repo
-sudo hyprnux-droplet repo sync
-
-# 3. List available droplets
-hyprnux-droplet list --matching
-
-# 4. Plan installation, then see what install would do (no root needed)
+# 2. Plan installation, then see what install would do (no root needed)
 hyprnux-droplet plan
 hyprnux-droplet install --dry-run
 ```
 
-A droplet of a git repository is listed and planned, never installed: only
+A droplet read from a folder is listed and planned, never installed: only
 the system source (`/usr/share/hyprnux/droplets`, from a package) is. To try
 one for real, package it, then run `sudo hyprnux-droplet install`, and
 `sudo hyprnux-droplet undo` to take the whole install back.
@@ -542,7 +534,7 @@ The fields of `inventory --json` are described in [SETTINGS-CONTRACT.md](SETTING
 
 1. Create a VM with matching hardware (or use PCI passthrough)
 2. Install hyprnux-droplet
-3. Add your test repository
+3. Package your droplet and install the package
 4. Verify droplet applies correctly
 5. Test removal/undo functionality
 

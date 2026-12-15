@@ -13,7 +13,6 @@ Hardware optimization droplets for Hyprnux: automatic, reversible, hardware-spec
 - **Reversible changes**: `disable` removes what a droplet added, and only while it is unchanged; a droplet that fails during install is rolled back; `undo` reverts the last install
 - **Upgrade, downgrade, repair**: a droplet applied at another version, or left half done, is brought to the shipped one
 - **Signed catalogue**: new and withdrawn droplets arrive in a signed catalogue, checked before anything counts
-- **Git repositories**: extra droplet repositories, cloned over `https://` only
 - **No scripts**: a droplet never runs a program; `scripts:` is refused on load
 - **Pacman hook**: reports applied droplets whose kernel modules no longer match the installed kernels
 
@@ -102,27 +101,16 @@ sudo hyprnux-droplet install
 hyprnux-droplet-gui
 ```
 
-The window shows the dashboard, the hardware, the droplets, the install plan, the repositories and the settings. It changes nothing by itself: where a change is needed, it shows the command line to run. See [docs/GUI-README.md](docs/GUI-README.md).
+The window shows the dashboard, the hardware, the droplets, the install plan, the local droplet folders and the settings. It changes nothing by itself: where a change is needed, it shows the command line to run. See [docs/GUI-README.md](docs/GUI-README.md).
 
-### Repository management
+### Local droplet folders
 
 ```bash
-# List configured repositories
+# List the local droplet folders of repos.yaml
 sudo hyprnux-droplet repo list
-
-# Add a custom repository (--channel is the branch to check out, default: stable).
-# https:// only: http, ssh, git, file and ext:: URLs are refused, and so is a
-# channel starting with '-'; the name is ASCII letters, digits, '-' and '_'.
-sudo hyprnux-droplet repo add custom https://github.com/user/droplets.git --channel main
-
-# Sync all repositories
-sudo hyprnux-droplet repo sync
-
-# Remove a repository
-sudo hyprnux-droplet repo remove custom
 ```
 
-A droplet from a git repository is listed and planned, never installed.
+Droplets come from the package and from the signed catalogue. Git repositories are no longer a source: `repo add`, `repo remove` and `repo sync` are refused, and a `repos` list left in `repos.yaml` is ignored (`status` says so once). See [Configuration](#configuration) for the local folders.
 
 ### Droplet management
 
@@ -136,7 +124,7 @@ sudo hyprnux-droplet disable nvidia-optimus
 sudo hyprnux-droplet install --only <name>
 
 # Install again: an applied droplet whose shipped version differs is brought
-# to it (this does not reach the network; `repo sync` does)
+# to it (this does not reach the network)
 sudo hyprnux-droplet upgrade
 
 # Undo the last install: disable each droplet it applied, last first
@@ -213,19 +201,11 @@ Exit codes and the engine's steps are in [docs/IMPLEMENTATION.md](docs/IMPLEMENT
 
 ## Configuration
 
-### Repositories
+### Local droplet folders
 
 Edit `/etc/hyprnux/droplets/repos.yaml` (the example `config/repos.yaml.example` in this repository shows the format):
 
 ```yaml
-repos:
-  - name: official
-    url: https://github.com/hyprnux/droplets.git
-    branch: main
-    enabled: true
-
-cache_dir: /var/lib/hyprnux/droplets
-
 # Optional, never set by default: local droplet folders, such as
 # the droplets/ folder of a checkout of this repository on a development machine.
 local_dirs:
@@ -261,7 +241,7 @@ After packages are installed, upgraded or removed, the hook runs `hyprnux-drople
 
 ## Compatibility
 
-- **Distribution**: Hyprnux (Arch Linux base), all three editions; it works through `pacman`, `git` (for repositories) and systemd units
+- **Distribution**: Hyprnux (Arch Linux base), all three editions; it works through `pacman`, `curl` (for the catalogue) and systemd units
 - **Hardware**: droplets match PCI, ACPI and DMI devices. The package ships droplets for Intel IPU6 cameras (`camera-ipu6`, `camera-ipu6-stack`, `camera-ov08x40-cvs`, `camera-hm1092-ir`, `camera-libcamera`) and the HM1092 face sensor (`face-ipu6-hm1092`); the HM1092 ones need kernel 7.3 or later
 - **Window**: Wayland; the glass effect uses the compositor blur when Hyprland provides it
 - **Settings**: the Hyprnux Settings app reads this tool through `inventory --json`, and stays optional ([docs/SETTINGS-CONTRACT.md](docs/SETTINGS-CONTRACT.md))

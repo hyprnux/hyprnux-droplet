@@ -14,7 +14,7 @@ All 10 phases of the implementation plan have been successfully completed.
 
 ### Phase 1: Core Types ✅
 - **Newtype wrappers** for type safety:
-  - `DropletName`, `DropletVersion`, `RepoName`
+  - `DropletName`, `DropletVersion`
   - `PciVendorId`, `PciDeviceId`, `PciClass`
 - **Selector enum** with matching logic:
   - PCI device matching (vendor, device, class)
@@ -58,20 +58,8 @@ All 10 phases of the implementation plan have been successfully completed.
 - **Undo**: disables every droplet of the last install, last applied first
 - State management tests
 
-### Phase 6: Git Repository Management ✅
-- **Repository configuration**: YAML-based at `/etc/hyprnux/droplets/repos.yaml`
-- **Git operations** by `/usr/bin/git` only:
-  - Clone with branch/tag checkout, `--` before the URL and the folder
-  - Sync (fetch + reset)
-  - `https://` URLs only, a branch or tag starting with `-` refused, at
-    `repo add` and on load; environment `GIT_CONFIG_NOSYSTEM=1`,
-    `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_TERMINAL_PROMPT=0`, no `HOME`;
-    `-c protocol.allow=never -c protocol.https.allow=always
-    -c core.hooksPath=/dev/null`
-  - Repository path resolution
-- **Default official repo**: https://github.com/hyprnux/droplets.git
-- **Cache directory**: `/var/lib/hyprnux/droplets`
-- Repository tests
+### Phase 6: Repository config ✅
+- **Repository configuration**: YAML-based at `/etc/hyprnux/droplets/repos.yaml`; it keeps `local_dirs`, `local_apply` and `local_owners`. A `repos` list written by an older version is read as it is and never used
 
 ### Phase 7: Package Management ✅
 - **Pacman wrapper** (`engine/packages.rs`, `Pacman`):
@@ -97,14 +85,13 @@ All 10 phases of the implementation plan have been successfully completed.
   - `plan`: Installation plan with resolution
   - `validate`: YAML validation
 - **Repo commands**:
-  - `list`: Show repositories
-  - `add/remove`: Manage repos
-  - `sync`: Clone/update all
+  - `list`: Show the local droplet folders
+  - `add/remove/sync`: refused with an error
 - **Action commands**:
   - `install`: Full droplet application
   - `disable`: Remove its patch and files by proof + the packages it added
   - `cleanup`: Show managed packages
-  - `upgrade`: Reinstall (no repository sync)
+  - `upgrade`: Reinstall (no network)
   - `undo`: Disable every droplet of the last install
   - `check-compat`: Pacman hook: reports applied droplets whose kernel modules are missing (never fails the transaction)
 - **Features**:
@@ -266,7 +253,7 @@ A machine already past its first boots (its `firstboot-done` marker is written) 
 
 ## Local droplet folders
 
-`local_dirs` entries are absolute, without `.` or `..`. `list`, `plan`, `validate` and `install --dry-run` read them after the system folder and before the git caches, at their own path (also under `--sysroot`), as `[local]`. The first source wins a name: system, then local, then git; the copy ignored is reported. A local folder must be owned by root or by the user running the command, without a group or other write bit; when root reads, root alone, so a user's checkout is refused whole. The real `install` never reads them. While the system folder holds a droplet, `plan` lists a matching local droplet as `NonSystemSource`; with no system droplet, it plans the local ones as a preview. `--droplets-dir` stays the only source and ignores `local_dirs`.
+`local_dirs` entries are absolute, without `.` or `..`. `list`, `plan`, `validate` and `install --dry-run` read them after the system folder, at their own path (also under `--sysroot`), as `[local]`. The first source wins a name: system, then local; the copy ignored is reported. A local folder must be owned by root or by the user running the command, without a group or other write bit; when root reads, root alone, so a user's checkout is refused whole. The real `install` never reads them. While the system folder holds a droplet, `plan` lists a matching local droplet as `NonSystemSource`; with no system droplet, it plans the local ones as a preview. `--droplets-dir` stays the only source and ignores `local_dirs`.
 
 **Applying local droplets (development machine only).** With `local_apply: true`, `install` (and `upgrade`) read the `local_dirs` folders too, first: a local droplet wins its name over the system copy, for every command (`list` shows `[local, applied]`, `plan` the source of each selected droplet, the losing copy is reported). Each local droplet applied prints a warning with its folder; the state records it as `repo: local:<folder>`. A folder not owned by root is still refused when root reads, unless its owner is in `local_owners`. Both keys are believed only from a `repos.yaml` owned by root, not writable by group or others, every folder above it too; otherwise they are dropped with a warning. Write them with one root line, idempotent: `hyprnux-droplet repo local add <dir> --apply --allow-user-owned` (`repo local remove <dir>` undoes it). Risk: whoever can write in that folder, or in a folder above it, gets root at the next `install`.
 
@@ -290,7 +277,6 @@ The package installs a pacman hook that runs `hyprnux-droplet check-compat --qui
 ✅ Intelligent conflict resolution with scoring
 ✅ Reversible marker-based file patching
 ✅ Package management integration
-✅ Git repository synchronization
 ✅ State tracking with history
 ✅ Comprehensive CLI with JSON output
 ✅ Pacman hook integration
