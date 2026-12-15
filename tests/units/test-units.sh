@@ -445,7 +445,7 @@ for line in \
     'Target = *' \
     '[Action]' \
     'When = PostTransaction' \
-    'Exec = /usr/bin/systemctl start --no-block hyprnux-droplet-catalog-fetch.service'; do
+    "Exec = /usr/bin/sh -c '[ -d /run/systemd/system ] || exit 0; exec /usr/bin/systemctl start --no-block hyprnux-droplet-catalog-fetch.service'"; do
     need "$HOOK" "$line"
 done
 if active "$HOOK" | grep -qE '^Operation = (Install|Remove)$'; then
