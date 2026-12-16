@@ -275,10 +275,10 @@ fi
 
 # --- the folder of the operation file is made at every boot ---
 TMPFILES=$PKG/tmpfiles.d/hyprnux-droplet.conf
-if [[ $(active "$TMPFILES") != 'd /run/hyprnux-droplet 0755 root root -' ]]; then
-    bad "hyprnux-droplet.conf (tmpfiles.d) must hold exactly the line 'd /run/hyprnux-droplet 0755 root root -'"
+if [[ $(active "$TMPFILES") != 'd /run/org.hyprnux.droplet 0755 root root -' ]]; then
+    bad "hyprnux-droplet.conf (tmpfiles.d) must hold exactly the line 'd /run/org.hyprnux.droplet 0755 root root -'"
 fi
-grep -qF 'pub const OPERATION_DIR: &str = "/run/hyprnux-droplet";' "$PKG/core/src/engine/operation.rs" \
+grep -qF 'pub const OPERATION_DIR: &str = "/run/org.hyprnux.droplet";' "$PKG/core/src/engine/operation.rs" \
     || bad "the tmpfiles.d folder is not the engine's OPERATION_DIR"
 if (( have_recipe )); then
 grep -qF 'install -Dm644 tmpfiles.d/hyprnux-droplet.conf "$pkgdir/usr/lib/tmpfiles.d/hyprnux-droplet.conf"' "$PKGBUILD" \
@@ -432,7 +432,7 @@ state_dir=$(active "$ADMIT" | sed -n 's/^StateDirectory=//p')
 if [[ -z $store_dir || $store_dir != "/var/lib/$state_dir" ]]; then
     bad "the admission unit's StateDirectory (/var/lib/${state_dir:-nothing}) is not the engine's STORE_DIR (${store_dir:-nothing})"
 fi
-need "$ADMIT" 'ReadWritePaths=-/run/hyprnux-droplet'
+need "$ADMIT" 'ReadWritePaths=-/run/org.hyprnux.droplet'
 need "$ADMIT" "ReadOnlyPaths=-$fetch_dir"
 group "the admission unit writes the store and the folder of the operation file, and only reads the fetch folder"
 

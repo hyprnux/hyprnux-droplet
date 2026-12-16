@@ -3,7 +3,7 @@
 //! `op` runs one change (an install, a removal, an undo, a search for the
 //! catalogue) for the Settings app, which cannot wait inside a polkit call
 //! for a package build that may take minutes. While it runs, `op` keeps
-//! `/run/hyprnux-droplet/operation.json` up to date, and Settings only reads
+//! `/run/org.hyprnux.droplet/operation.json` up to date, and Settings only reads
 //! that file: it never asks the engine anything again. The keys and their
 //! closed values are described in `docs/SETTINGS-CONTRACT.md`; this file is the one
 //! place that writes them.
@@ -65,7 +65,7 @@ use crate::error::DropletError;
 /// The schema this version writes: Settings reads no other.
 pub const SCHEMA: u32 = 1;
 /// The folder of the operation file, made by `tmpfiles.d`.
-pub const OPERATION_DIR: &str = "/run/hyprnux-droplet";
+pub const OPERATION_DIR: &str = "/run/org.hyprnux.droplet";
 /// The operation file, in [`OPERATION_DIR`].
 pub const OPERATION_FILE: &str = "operation.json";
 /// The compatibility report, in [`OPERATION_DIR`]: written by the same

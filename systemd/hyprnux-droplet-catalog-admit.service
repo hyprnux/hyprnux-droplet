@@ -7,7 +7,7 @@
 # anchors and every digest on the bytes it reads, writes the series with
 # names it builds itself, replaces the pointer by one rename, and writes the
 # status (status.json in the store, and its copy catalog.json in
-# /run/hyprnux-droplet, which wakes the Settings page that watches that
+# /run/org.hyprnux.droplet, which wakes the Settings page that watches that
 # folder). gpgv, the only parser of bytes that came from the network that
 # runs as root, therefore runs with no network, no write outside the store
 # and no capability but the one below.
@@ -58,7 +58,7 @@ Type=oneshot
 ExecStart=/usr/bin/hyprnux-droplet catalog admit
 Environment=PATH=/usr/bin LC_ALL=C
 StateDirectory=hyprnux/droplet-catalog
-ReadWritePaths=-/run/hyprnux-droplet
+ReadWritePaths=-/run/org.hyprnux.droplet
 ReadOnlyPaths=-/run/hyprnux-droplet-catalog
 CapabilityBoundingSet=CAP_DAC_READ_SEARCH
 PrivateNetwork=yes

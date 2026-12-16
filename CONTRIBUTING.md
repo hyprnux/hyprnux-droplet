@@ -116,7 +116,7 @@ CLI binary using clap derive.
 - `main.rs` — Entry point, root check, clap parsing
 - `cli/mod.rs` — `Commands` and `RepoCommands` enums, dispatch
 - `cli/actions.rs` — install, enable, disable, cleanup, upgrade, undo
-- `cli/compat.rs` — `check-compat`, the pacman hook: no run lock, always exits 0, writes `/run/hyprnux-droplet/compat.json` as root
+- `cli/compat.rs` — `check-compat`, the pacman hook: no run lock, always exits 0, writes `/run/org.hyprnux.droplet/compat.json` as root
 - `cli/info.rs` — status, list, plan, validate (read-only, no root); `status` shows device counts, never DMI or CPU
 - `cli/inventory.rs` — `inventory` (read-only, no root): the typed inventory of `core/inventory.rs` as JSON (schema 1, golden `tests/golden/inventory-v1.json`, contract in `docs/SETTINGS-CONTRACT.md`) or as short text; `inventory --json` gives the vendor and the model; `status` gives neither, and neither shows the BIOS or the CPU
 - `cli/dry_run.rs` — `install --dry-run` (read-only, no root): the plan, then per droplet the packages to add, patches, files and checks run (golden JSON `tests/fixtures/golden/`)

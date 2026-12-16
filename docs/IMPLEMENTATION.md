@@ -268,7 +268,7 @@ State is stored in `/etc/hyprnux/droplets/state.yaml` (`0644`, root-owned, writt
 
 ## Pacman hook
 
-The package installs a pacman hook that runs `hyprnux-droplet check-compat --quiet` after packages are installed, upgraded or removed. The `check-compat` command checks each applied droplet against the kernels the machine can boot, prints one line for each droplet that may no longer work (for example a DKMS module not built for a new kernel), writes `/run/hyprnux-droplet/compat.json` as root so that Settings looks again, and always exits 0 so that it never fails the transaction.
+The package installs a pacman hook that runs `hyprnux-droplet check-compat --quiet` after packages are installed, upgraded or removed. The `check-compat` command checks each applied droplet against the kernels the machine can boot, prints one line for each droplet that may no longer work (for example a DKMS module not built for a new kernel), writes `/run/org.hyprnux.droplet/compat.json` as root so that Settings looks again, and always exits 0 so that it never fails the transaction.
 
 ## Key Features Delivered
 

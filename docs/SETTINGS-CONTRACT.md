@@ -410,7 +410,7 @@ command-line interface for people (`install`, `disable` and `undo` are).
 
 ### The file
 
-`/run/hyprnux-droplet/operation.json`, schema 1. Only `op` writes it; the
+`/run/org.hyprnux.droplet/operation.json`, schema 1. Only `op` writes it; the
 engine keeps one file, for the operation in progress or the last one since the
 boot. Only the operation that holds the run lock writes its progress there;
 an operation that is refused (see below) writes its closed file only when the
@@ -450,7 +450,7 @@ A droplet left `partial` by a run that was interrupted is `interrupted`, not
 
 The file is written like this, so that a reader never sees half of it:
 
-- the folder `/run/hyprnux-droplet` is made at boot (`tmpfiles.d`), and `op`
+- the folder `/run/org.hyprnux.droplet` is made at boot (`tmpfiles.d`), and `op`
   makes it if it is missing. `op` writes nothing unless the folder is a real
   folder (not a link) owned by root that nobody else can write in; otherwise
   it says so on its standard error and the operation goes on without a file;
@@ -558,7 +558,7 @@ it is stopped, as for the others.
 
 ### The status of the catalogue
 
-`/run/hyprnux-droplet/catalog.json` is the copy of the store's `status.json`
+`/run/org.hyprnux.droplet/catalog.json` is the copy of the store's `status.json`
 that the admission writes as root, under the same folder lock and by the same
 rename as the other files of that folder, after every pass, so that a page
 that watches the folder wakes up. It is one JSON object, at most 4 KiB, with
@@ -597,12 +597,12 @@ as "not checked yet".
   asked from Settings, the first-boot script) out until the replay has ended.
   A failed replay shows in the failed units, and the journal stays for the
   next boot.
-- `tmpfiles.d/hyprnux-droplet.conf` makes `/run/hyprnux-droplet`
+- `tmpfiles.d/hyprnux-droplet.conf` makes `/run/org.hyprnux.droplet`
   (`0755 root root`) at every boot.
 
 ## 5. Compatibility file
 
-`/run/hyprnux-droplet/compat.json`, schema 1: a wake-up and a summary, never
+`/run/org.hyprnux.droplet/compat.json`, schema 1: a wake-up and a summary, never
 the source of truth. The inventory is: after the file changes, Settings runs
 `inventory --json` again and reads `droplets[].compat` there.
 

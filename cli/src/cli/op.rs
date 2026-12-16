@@ -2,7 +2,7 @@
 //! boot unit.
 //!
 //! `op install <name>`, `op remove <name>`, `op undo` and `op sync` make one
-//! change and keep the operation file (`/run/hyprnux-droplet/operation.json`, described
+//! change and keep the operation file (`/run/org.hyprnux.droplet/operation.json`, described
 //! in `docs/SETTINGS-CONTRACT.md`) up to date from the first moment to the last,
 //! so that Settings, which only reads that file, can show what is going on
 //! even after its window was closed. Each one is the same run as the command
