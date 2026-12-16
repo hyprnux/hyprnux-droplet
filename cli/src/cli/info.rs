@@ -939,6 +939,74 @@ mod tests {
         );
     }
 
+    const READER_HWDB: &str = "usr/lib/udev/hwdb.d/60-autosuspend-fingerprint-reader.hwdb";
+
+    /// [`machine`] without hardware of its own, plus one USB device
+    /// `vendor:product`, and `hwdb` as the fingerprint reader file when given.
+    fn usb_machine(vendor: &str, product: &str, hwdb: Option<&str>) -> crate::test_dirs::Scratch {
+        let root = machine(&[], &[]);
+        let dir = root.join("sys/bus/usb/devices/1-3");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("idVendor"), format!("{vendor}\n")).unwrap();
+        std::fs::write(dir.join("idProduct"), format!("{product}\n")).unwrap();
+        if let Some(text) = hwdb {
+            let file = root.join(READER_HWDB);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        root
+    }
+
+    // The fingerprint droplet is planned on a machine whose USB reader is in
+    // the hardware database of systemd, and on no other machine.
+    #[test]
+    fn test_shipped_fingerprint_droplet_follows_the_reader() {
+        const LISTED: &str = "usb:v27C6p634C*\n ID_AUTOSUSPEND=1\n";
+
+        let reader = usb_machine("27c6", "634c", Some(LISTED));
+        assert_eq!(
+            plan_on(&reader),
+            (strings(&["fingerprint-reader"]), Vec::new())
+        );
+        assert_eq!(packages_on(&reader), strings(&["fprintd"]));
+
+        // The device is there, the database does not list it or is missing.
+        let unlisted = usb_machine("27c6", "634c", Some("usb:v06CBp00BD*\n"));
+        assert_eq!(plan_on(&unlisted), (Vec::new(), Vec::new()));
+        let no_database = usb_machine("27c6", "634c", None);
+        assert_eq!(plan_on(&no_database), (Vec::new(), Vec::new()));
+
+        // The database lists it, another USB device is plugged in.
+        let other = usb_machine("1234", "abcd", Some(LISTED));
+        assert_eq!(plan_on(&other), (Vec::new(), Vec::new()));
+
+        let bare = machine(&[], &[]);
+        assert_eq!(plan_on(&bare), (Vec::new(), Vec::new()));
+    }
+
+    // With fprintd already installed, the detailed plan says so.
+    #[test]
+    fn test_shipped_fingerprint_droplet_says_fprintd_is_installed() {
+        let shipped = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../droplets/fingerprint-reader/droplet.yaml");
+        let yaml = std::fs::read_to_string(&shipped).unwrap();
+        let droplet = Droplet::from_yaml_str(&yaml, &shipped).unwrap();
+        let mut facts = hyprnux_droplet_core::core::system::SystemFacts {
+            kernels: Ok(Vec::new()),
+            packages: Ok(["fprintd".to_string()].into_iter().collect()),
+            notes: Vec::new(),
+        };
+        assert_eq!(
+            package_lines(&droplet, &facts),
+            strings(&["fprintd: already installed"])
+        );
+        facts.packages = Ok(Default::default());
+        assert_eq!(
+            package_lines(&droplet, &facts),
+            strings(&["fprintd: to install"])
+        );
+    }
+
     // Both camera DKMS droplets check, once their packages are
     // installed, that DKMS built their drivers for the 7.3 series; the
     // OV08X40 droplet still has no plan-time check.

@@ -240,7 +240,7 @@ After packages are installed, upgraded or removed, the hook runs `hyprnux-drople
 ## Compatibility
 
 - **Distribution**: Hyprnux (Arch Linux base), all three editions; it works through `pacman`, `curl` (for the catalogue) and systemd units
-- **Hardware**: droplets match PCI, ACPI and DMI devices. The package ships droplets for Intel IPU6 cameras (`camera-ipu6`, `camera-ipu6-stack`, `camera-ov08x40-cvs`, `camera-hm1092-ir`, `camera-libcamera`) and the HM1092 face sensor (`face-ipu6-hm1092`); the HM1092 ones need kernel 7.3 or later
+- **Hardware**: droplets match PCI, ACPI and DMI devices, and USB fingerprint readers. The package ships droplets for Intel IPU6 cameras (`camera-ipu6`, `camera-ipu6-stack`, `camera-ov08x40-cvs`, `camera-hm1092-ir`, `camera-libcamera`) and the HM1092 face sensor (`face-ipu6-hm1092`); the HM1092 ones need kernel 7.3 or later. `fingerprint-reader` installs fprintd on a machine with a USB fingerprint reader, nothing else
 - **Window**: Wayland; the glass effect uses the compositor blur when Hyprland provides it
 - **Settings**: the Hyprnux Settings app reads this tool through `inventory --json`, and stays optional ([docs/SETTINGS-CONTRACT.md](docs/SETTINGS-CONTRACT.md))
 

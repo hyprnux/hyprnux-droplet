@@ -1,0 +1,15 @@
+# A machine with a fingerprint reader gets fprintd, the service that enrolls
+# and checks fingers. The rule is `type: family`: a USB device listed in the
+# fingerprint reader file of the systemd hardware database
+# (60-autosuspend-fingerprint-reader.hwdb). Nothing else is installed or
+# changed: no patch, no file, no PAM change.
+name: fingerprint-reader
+version: 1
+description: "Fingerprint reader: fprintd, the service that enrolls and checks fingers; passwords keep working"
+family: fingerprint
+selectors:
+  - type: family
+    family: fingerprint
+packages:
+  install:
+    - fprintd

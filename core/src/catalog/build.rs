@@ -972,6 +972,32 @@ mod tests {
         assert!(!out.exists() || fs::read_dir(&out).unwrap().next().is_none());
     }
 
+    // The droplets this package ships pass the builder, and every version in
+    // the index carries the format of this engine: the fingerprint droplet
+    // uses the `family` selector, which an engine of format 1 cannot read.
+    #[test]
+    fn test_the_shipped_droplets_build_at_the_format_of_the_engine() {
+        let tmp = scratch();
+        let droplets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../droplets");
+        let out = tmp.path().join("out");
+        build(&BuildRequest {
+            droplets: &droplets,
+            withdrawn: &droplets.join(WITHDRAWN_FILE_NAME),
+            previous: None,
+            out: &out,
+            now: UnixTime(T0),
+            promotions: &[],
+        })
+        .unwrap();
+
+        let versions = versions_of(&out, "fingerprint-reader");
+        let [entry] = versions.as_slice() else {
+            panic!("{versions:?}");
+        };
+        assert_eq!(entry.version, 1);
+        assert_eq!(entry.format, DROPLET_FORMAT);
+    }
+
     #[test]
     fn test_build_of_two_droplets_is_a_publication_l1_parses() {
         let tmp = scratch();

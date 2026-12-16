@@ -1019,6 +1019,56 @@ mod tests {
         assert_eq!(apply[0]["from_version"], 0);
     }
 
+    /// The fingerprint reader droplet this package ships, alone in a
+    /// discovery.
+    fn reader_discovery() -> Discovery {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../droplets/fingerprint-reader/droplet.yaml");
+        Discovery {
+            droplets: vec![DiscoveredDroplet {
+                droplet: Droplet::from_yaml(&path).unwrap(),
+                path,
+                source: DropletSource::Dir,
+                access: None,
+            }],
+            issues: Vec::new(),
+            ..Default::default()
+        }
+    }
+
+    // With a reader and fprintd already installed, the dry run lists the
+    // droplet and adds no package; without fprintd it adds it; without a
+    // reader the droplet is not in the plan.
+    #[test]
+    fn test_dry_run_of_the_fingerprint_droplet_adds_no_installed_package() {
+        let discovery = reader_discovery();
+        let mut hw = camera_options().hardware().unwrap();
+        hw.fingerprint_reader = true;
+        let mut facts = camera_options().system_facts();
+
+        facts.packages = Ok(["fprintd".to_string()].into_iter().collect());
+        let run = plan(&discovery, &hw, &facts, &State::new(), Edition::Community).unwrap();
+        assert_eq!(run.steps.len(), 1, "{:?}", run.result);
+        let step = &run.steps[0];
+        assert_eq!(step.name.as_str(), "fingerprint-reader");
+        assert!(step.packages_to_add.is_empty());
+        assert_eq!(step.packages_present, ["fprintd"]);
+        assert!(step.patches.is_empty() && step.files.is_empty());
+        let text = dry_run_lines(&run).join("\n");
+        assert!(text.contains("already installed: fprintd"), "{text}");
+        assert!(!text.contains("packages to add"), "{text}");
+
+        facts.packages = Ok(Default::default());
+        let run = plan(&discovery, &hw, &facts, &State::new(), Edition::Community).unwrap();
+        assert_eq!(run.steps[0].packages_to_add, ["fprintd"]);
+        let text = dry_run_lines(&run).join("\n");
+        assert!(text.contains("packages to add: fprintd"), "{text}");
+
+        hw.fingerprint_reader = false;
+        let run = plan(&discovery, &hw, &facts, &State::new(), Edition::Community).unwrap();
+        assert!(run.steps.is_empty(), "{:?}", run.result);
+    }
+
     /// The PCI vendor the first selector of `droplet` asks for.
     fn droplet_vendor(droplet: &Droplet) -> hyprnux_droplet_core::core::types::PciVendorId {
         use hyprnux_droplet_core::core::selector::Selector;
