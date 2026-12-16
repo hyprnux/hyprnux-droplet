@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD polkit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/software/polkit/policyconfig-1.dtd">
+<!--
+  hyprnux-droplet's Settings helper: the Droplets pages of Settings run
+  `pkexec /usr/lib/hyprnux-droplet/settings-helper droplets-v1 install|remove
+  <droplet>` or `droplets-v1 undo` to start one change of the hardware
+  droplets of this computer. An administrator's password, asked every time
+  (auth_admin, never kept): each change installs or removes system packages.
+  The action names the program and its first argument, the contract label
+  droplets-v1, and not the other arguments, so the helper alone checks them
+  (closed verbs, a validated name, see its header). The label is annotated
+  (exec.argv1) on purpose: pkexec takes the first action whose path matches
+  and whose argv1, when it has one, matches, in an order polkit does not
+  define. An action with no argv1 would match every call of this helper and
+  could win over a second action of the same helper meant for another
+  contract label. A call with another first argument falls to the generic
+  action of pkexec (org.freedesktop.policykit.exec), and the helper refuses
+  it itself. Installed as
+  /usr/share/polkit-1/actions/org.hyprnux.droplet.apply.policy.
+-->
+<policyconfig>
+  <vendor>Hyprnux</vendor>
+  <vendor_url>https://hyprnux.org</vendor_url>
+  <action id="org.hyprnux.droplet.apply">
+    <description>Change the hardware droplets of this computer</description>
+    <description xml:lang="fr">Modifier les droplets matériels de l’ordinateur</description>
+    <message>Settings wants to install or remove hardware droplets on this computer.</message>
+    <message xml:lang="fr">Réglages veut installer ou retirer des droplets matériels sur cet ordinateur.</message>
+    <icon_name>preferences-system</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/hyprnux-droplet/settings-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">droplets-v1</annotate>
+  </action>
+</policyconfig>

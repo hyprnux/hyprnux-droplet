@@ -1,0 +1,129 @@
+#!/bin/bash -p
+# hyprnux-droplet: settings-helper. Installed as
+# /usr/lib/hyprnux-droplet/settings-helper (root:root 0755) and run by
+# pkexec under the org.hyprnux.droplet.apply polkit action. It starts ONE
+# change of the hardware droplets (install, remove or undo) as a transient
+# systemd unit and returns at once: a DKMS build can take longer than any
+# prompt-bound call should wait, and the engine writes its progress itself.
+#
+# argv: droplets-v1 install <droplet>
+#       droplets-v1 remove <droplet>
+#       droplets-v1 undo
+#
+# THIS SCRIPT IS THE ONLY BARRIER. The polkit action names the program and
+# its first argument (the contract label), nothing else, and whoever passes
+# the generic pkexec prompt can still give it any arguments at all.
+# Everything the caller can influence is checked here, in this order,
+# before anything starts:
+#   1. the contract label, the verb and the number of arguments;
+#   2. the droplet name, which must match ^[a-z0-9][a-z0-9_-]{0,63}$
+#      (checked with pattern matching alone, no external tool);
+#   3. root;
+#   4. the engine /usr/bin/hyprnux-droplet: a regular file, not a link,
+#      owned by root, not writable by the group or by others.
+# The one thing that reaches the engine is the validated name. The command
+# line is fixed and written out in full below, the unit's environment is
+# closed (PATH and LC_ALL only), no caller variable is read, nothing goes
+# through a shell, and there is no hidden option or variable that stands in
+# for a program. The script runs with bash -p, which ignores BASH_ENV, ENV
+# and functions imported from the environment. A refused argument is never
+# copied into a message.
+#
+# The unit has the fixed name hyprnux-droplet-op: the name is the lock. A
+# second start fails while the first unit exists, and the engine's own lock
+# covers the rest. The unit's main process is the engine itself
+# (op install|remove|undo), stopped with SIGINT (KillMode=mixed) so that
+# pacman ends the package it is on; the shutdown inhibitor is the engine's
+# own business, and ExecStopPost closes the operation file of a process
+# that was killed.
+#
+# Exit codes (the Settings pages map them to their messages):
+#   0 the unit was started (not: the change is done; the engine reports it)
+#   2 bad arguments (label, verb or number of arguments)
+#   3 not run as root
+#   4 the droplet name is refused
+#   5 a change is already running
+#   6 the unit could not be started, for another reason
+#   7 the engine is missing or not trustworthy
+set -euo pipefail
+# A closed stderr pipe must make printf fail with EPIPE, not kill the helper
+# with SIGPIPE: the exit code is the message that counts.
+trap '' PIPE
+set -f
+shopt -s globasciiranges
+export PATH=/usr/bin LC_ALL=C
+umask 077
+IFS=$' \t\n'
+
+readonly ENGINE=/usr/bin/hyprnux-droplet
+readonly UNIT=hyprnux-droplet-op
+
+# The code always wins: a message that can't be written (stderr closed) is
+# dropped. The messages are fixed texts, never an argument.
+die() { printf 'settings-helper: %s\n' "$2" >&2 || :; exit "$1"; }
+
+# valid_name NAME: ^[a-z0-9][a-z0-9_-]{0,63}$ with case patterns only. Any
+# other character, a newline included, makes the whole name fail.
+valid_name() {
+    local n=$1
+    (( ${#n} >= 1 && ${#n} <= 64 )) || return 1
+    case $n in
+        *[!a-z0-9_-]*) return 1 ;;
+        [a-z0-9]*) return 0 ;;
+    esac
+    return 1
+}
+
+# engine_ok: a regular file, never a link, owned by root, executable, and
+# not writable by the group or by others.
+engine_ok() {
+    local info owner mode
+    [[ ! -L $ENGINE && -f $ENGINE && -x $ENGINE ]] || return 1
+    info=$(/usr/bin/stat --format='%u %a' -- "$ENGINE" 2>/dev/null) || return 1
+    owner=${info%% *}
+    mode=${info#* }
+    [[ $owner == 0 ]] || return 1
+    case $mode in '' | *[!0-7]*) return 1 ;; esac
+    (( (8#$mode & 8#022) == 0 ))
+}
+
+# --- arguments ---
+usage() { die 2 "bad arguments: droplets-v1 install|remove NAME, or droplets-v1 undo"; }
+[[ ${1-} == droplets-v1 ]] || usage
+verb=${2-}
+case $verb in
+    install | remove) (( $# == 3 )) || usage ;;
+    undo) (( $# == 2 )) || usage ;;
+    *) usage ;;
+esac
+name=
+if [[ $verb != undo ]]; then
+    name=$3
+    valid_name "$name" || die 4 "not a droplet name"
+fi
+(( EUID == 0 )) || die 3 "must run as root"
+engine_ok || die 7 "the engine is missing or not trustworthy"
+
+# --- the change: one transient unit, started without waiting ---
+argv=(op "$verb")
+[[ $verb == undo ]] || argv+=("$name")
+if /usr/bin/env -i PATH=/usr/bin LC_ALL=C /usr/bin/systemd-run \
+    --unit="$UNIT" --collect --quiet --no-block \
+    --description="Hyprnux hardware droplets" \
+    --setenv=PATH=/usr/bin --setenv=LC_ALL=C \
+    --property=KillMode=mixed --property=KillSignal=SIGINT \
+    --property=TimeoutStopSec=20min --property=Nice=10 \
+    --property="ExecStopPost=$ENGINE op finish" \
+    -- "$ENGINE" "${argv[@]}"; then
+    exit 0
+fi
+
+# The start failed. A unit of that name that is loaded or active is the
+# lock held by a change in progress; anything else is another failure.
+state=$(/usr/bin/env -i PATH=/usr/bin LC_ALL=C /usr/bin/systemctl show \
+    --property=LoadState --property=ActiveState -- "$UNIT.service" 2>/dev/null) || state=
+case $state in
+    *LoadState=loaded* | *ActiveState=active* | *ActiveState=deactivating* | *ActiveState=reloading*)
+        die 5 "a change is already running" ;;
+esac
+die 6 "the change could not be started"
