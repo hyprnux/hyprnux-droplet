@@ -264,6 +264,8 @@ HYPRNUX_BLESS_INVENTORY=1 cargo test -p hyprnux-droplet test_inventory_matches_g
 ./target/release/hyprnux-droplet-gui
 ```
 
+The tests of the Settings provider (`settings/provider/`, a crate of its own: run `cargo test` in that folder) include `tests/sandbox.rs`, which runs the built binary in the bubblewrap sandbox of Settings; it skips with a line that starts with `SKIP: bubblewrap can't make a sandbox here:` where bubblewrap cannot create a user namespace (a Docker container), and must then be run on a machine that can.
+
 ## Packaging
 
 The split PKGBUILD (in the hyprnux-packages repository, folder `hyprnux-droplet`, which builds it from an export of this repository) produces two Arch packages:
