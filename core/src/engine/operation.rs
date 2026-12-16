@@ -42,6 +42,14 @@
 //! catalogue status, `catalog.json`, which the admission writes after each
 //! pass.
 //!
+//! The inventory `inventory.json` is the last file of the folder. It is the
+//! value of `hyprnux-droplet inventory --json`, written by root so that the
+//! Settings pages, which run as the person in a sandbox that reads neither
+//! `/sys`, `/etc` nor `/var`, can show it. It goes through the same checked
+//! path and the same lock, and is the one file that may pass 4 KiB: it is
+//! refused whole past 1 MiB (it is a single value, so cutting it would break
+//! it).
+//!
 //! The inhibitor keeps the machine from shutting down during the run. `op`
 //! holds it itself, as a child process connected by a pipe: when `op` ends
 //! or dies the pipe closes, the child ends and the lock goes away, so no
@@ -74,8 +82,15 @@ pub const COMPAT_FILE: &str = "compat.json";
 /// The copy of the catalogue status, in [`OPERATION_DIR`]: written by the
 /// same writer, so a change of it wakes the readers that watch the folder.
 pub const CATALOG_FILE: &str = "catalog.json";
-/// The largest file written.
+/// The inventory, in [`OPERATION_DIR`]: written by the same writer, so a
+/// change of it wakes the readers that watch the folder.
+pub const INVENTORY_FILE: &str = "inventory.json";
+/// The largest operation file, report or status written. The inventory has
+/// its own bound, [`INVENTORY_MAX_BYTES`].
 pub const WRITE_MAX_BYTES: usize = 4 * 1024;
+/// The largest inventory written: far over what a machine's devices and the
+/// droplets make, and a bound a sandboxed reader can hold in memory.
+pub const INVENTORY_MAX_BYTES: usize = 1024 * 1024;
 /// The most a reader takes of the file.
 pub const READ_MAX_BYTES: u64 = 64 * 1024;
 const FILE_MODE: u32 = 0o644;
@@ -617,6 +632,24 @@ impl OperationWriter {
         self.store(&guard, CATALOG_FILE, &bytes)
     }
 
+    /// Writes `inventory` as `inventory.json` through the same checked path
+    /// and the same lock as [`Self::write`]: its JSON on one line and a new
+    /// line, refused whole when that is over 1 MiB. Nothing is cut, since a
+    /// part of an inventory is not an inventory.
+    pub fn write_inventory(&self, inventory: &impl Serialize) -> Result<(), DropletError> {
+        let mut bytes = serde_json::to_vec(inventory)?;
+        bytes.push(b'\n');
+        if bytes.len() > INVENTORY_MAX_BYTES {
+            let shown = self.dir.join(INVENTORY_FILE).display().to_string();
+            return Err(refused(
+                &shown,
+                format!("the file would be {} bytes, over 1 MiB", bytes.len()),
+            ));
+        }
+        let guard = self.lock_for_write()?;
+        self.store(&guard, INVENTORY_FILE, &bytes)
+    }
+
     /// The operation file, if there is one: from a clean folder, a regular
     /// file of the right owner that no link led to, at most 64 KiB. `None`
     /// when there is no folder or no file.
@@ -939,14 +972,28 @@ mod tests {
         file
     }
 
-    /// The five ways of writing, by name.
-    const WAYS: [&str; 5] = [
+    /// The six ways of writing, by name.
+    const WAYS: [&str; 6] = [
         "write",
         "write_unless_live",
         "write_compat",
         "write_catalog_status",
+        "write_inventory",
         "close_if_running",
     ];
+
+    /// A small inventory-shaped value, as the command's JSON would give it.
+    fn inventory_sample() -> serde_json::Value {
+        serde_json::json!({
+            "schema": 1,
+            "edition": "community",
+            "resolution_error": false,
+            "machine": {"vendor": "Example Vendor", "model": "21XX0000"},
+            "devices": [{"id": "pci:0000:00:05.0", "state": "applied"}],
+            "droplets": [{"name": "camera-ipu6", "state": "applied"}],
+            "last_run": null
+        })
+    }
 
     /// The status of an admission that took in the series 1790000100.
     fn catalog_sample() -> CatalogStatus {
@@ -968,6 +1015,7 @@ mod tests {
             "write_unless_live" => writer.write_unless_live(&refusal()).map(|_| ()),
             "write_compat" => writer.write_compat(&compat_sample(1)),
             "write_catalog_status" => writer.write_catalog_status(&catalog_sample()),
+            "write_inventory" => writer.write_inventory(&inventory_sample()),
             _ => writer.close_if_running().map(|_| ()),
         }
     }
@@ -1325,6 +1373,125 @@ mod tests {
         let text = fs::read_to_string(&path).unwrap();
         assert_eq!(serde_json::from_str::<CatalogStatus>(&text).unwrap(), next);
         assert_eq!(writer.read().unwrap(), Some(sample()));
+    }
+
+    // The inventory is written like the other files: the folder made `0755`,
+    // the file `0644`, one line, read back equal, replaced whole by the next
+    // write, no temporary file left, and the other files of the folder
+    // untouched.
+    #[test]
+    fn test_write_inventory_makes_a_0644_file_that_reads_back_equal() {
+        let (dir, uid) = bench();
+        let writer = writer_in(&dir, uid);
+        let folder = dir.path().join("hyprnux-droplet");
+        writer.write(&sample()).unwrap();
+        let value = inventory_sample();
+        writer.write_inventory(&value).unwrap();
+        let path = folder.join(INVENTORY_FILE);
+        assert_eq!(INVENTORY_FILE, "inventory.json");
+        let meta = fs::metadata(&path).unwrap();
+        assert_eq!(meta.mode() & 0o7777, 0o644);
+        assert_eq!(meta.uid(), uid);
+        assert_eq!(
+            fs::metadata(&folder).unwrap().mode() & 0o7777,
+            0o755,
+            "folder"
+        );
+        assert_eq!(
+            names_in(&folder),
+            [".lock", "inventory.json", "operation.json"]
+        );
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.ends_with('\n'));
+        assert_eq!(text.matches('\n').count(), 1, "one line");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+            value
+        );
+        assert_eq!(writer.read().unwrap(), Some(sample()));
+
+        let mut next = inventory_sample();
+        next["droplets"] = serde_json::json!([]);
+        writer.write_inventory(&next).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+            next
+        );
+        assert_eq!(
+            names_in(&folder),
+            [".lock", "inventory.json", "operation.json"]
+        );
+    }
+
+    // The inventory may pass 4 KiB, which the other files may not, up to
+    // 1 MiB with its new line: a file of exactly that size is written, one
+    // byte more is refused whole and the file in place is left as it was.
+    #[test]
+    fn test_write_inventory_is_bounded_at_1_mib() {
+        assert_eq!(INVENTORY_MAX_BYTES, 1024 * 1024);
+        let (dir, uid) = bench();
+        let writer = writer_in(&dir, uid);
+        let folder = dir.path().join("hyprnux-droplet");
+        let path = folder.join(INVENTORY_FILE);
+        let padded = |pad: usize| serde_json::json!({ "pad": "x".repeat(pad) });
+        let base = serde_json::to_vec(&padded(0)).unwrap().len() + 1;
+
+        let fits = padded(INVENTORY_MAX_BYTES - base);
+        writer.write_inventory(&fits).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().len(),
+            INVENTORY_MAX_BYTES as u64
+        );
+        let before = fs::read(&path).unwrap();
+
+        match writer.write_inventory(&padded(INVENTORY_MAX_BYTES - base + 1)) {
+            Err(DropletError::WriteRefused { path, reason }) => {
+                assert!(path.ends_with(INVENTORY_FILE), "{path}");
+                assert!(reason.contains("1 MiB"), "{reason}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(names_in(&folder), [".lock", "inventory.json"]);
+    }
+
+    // A folder that is not clean gets no inventory either: a link, another
+    // owner, a group or other write; nothing is left behind.
+    #[test]
+    fn test_write_inventory_in_an_unclean_folder_writes_nothing() {
+        let (dir, uid) = bench();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::set_permissions(&real, Permissions::from_mode(0o755)).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let refusals = [
+            (OperationWriter::new(link, uid), "not a real folder"),
+            (
+                OperationWriter::new(real.clone(), uid + 1),
+                "belongs to user",
+            ),
+        ];
+        for (writer, why) in refusals {
+            match writer.write_inventory(&inventory_sample()) {
+                Err(DropletError::WriteRefused { reason, .. }) => {
+                    assert!(reason.contains(why), "{reason}")
+                }
+                other => panic!("expected a refusal ({why}), got {other:?}"),
+            }
+        }
+        for mode in [0o775, 0o757, 0o777] {
+            fs::set_permissions(&real, Permissions::from_mode(mode)).unwrap();
+            let writer = OperationWriter::new(real.clone(), uid);
+            match writer.write_inventory(&inventory_sample()) {
+                Err(DropletError::WriteRefused { reason, .. }) => {
+                    assert!(reason.contains("can write"), "{mode:o}: {reason}")
+                }
+                other => panic!("expected a refusal for {mode:o}, got {other:?}"),
+            }
+        }
+        assert!(names_in(&real).is_empty(), "{:?}", names_in(&real));
     }
 
     // A folder that is not clean gets no report either: a link, another
@@ -1761,7 +1928,7 @@ mod tests {
     // No write skips the lock, and the file is replaced in one place only:
     // the one call that moves a file is in the function that asks for the
     // folder's guard, no other call moves a file or writes one in a single
-    // call, and the four ways of writing each take the lock before they store.
+    // call, and each way of writing takes the lock before it stores.
     #[test]
     fn test_the_file_is_replaced_only_under_the_folder_lock() {
         let source = include_str!("operation.rs");
@@ -1773,13 +1940,14 @@ mod tests {
         let start = code[..at].rfind("\n    fn ").unwrap();
         let signature = &code[start..start + code[start..].find('{').unwrap()];
         assert!(signature.contains("&FolderLock"), "{signature}");
-        assert_eq!(code.matches(".store(").count(), 5);
+        assert_eq!(code.matches(".store(").count(), 6);
         assert_eq!(code.matches("lock_folder(").count(), 3);
         for name in [
             "write",
             "write_unless_live",
             "write_compat",
             "write_catalog_status",
+            "write_inventory",
             "close_if_running",
         ] {
             let start = code.find(&format!("pub fn {name}(")).unwrap();

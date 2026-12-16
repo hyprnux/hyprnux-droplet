@@ -14,7 +14,10 @@
 //! with `--quiet`, which only drops the line that says all is well. As root
 //! it also writes `compat.json` next to the operation file, even when the
 //! list is empty, so that a Settings page watching the folder hears that a
-//! problem went away.
+//! problem went away. It writes `inventory.json` there too, since the
+//! transaction may have added or removed a device's driver or a kernel; that
+//! write starts no process and only warns on standard error (see
+//! `inventory::refresh`).
 
 use std::path::Path;
 
@@ -28,6 +31,7 @@ use hyprnux_droplet_core::engine::operation::{OperationWriter, COMPAT_FILE};
 use hyprnux_droplet_core::engine::state::State;
 use hyprnux_droplet_core::repo::config::RepoConfig;
 
+use super::inventory::{refresh, Refresh};
 use super::sources::print_issues;
 
 /// The line that says all is well, left out by `--quiet`.
@@ -66,6 +70,9 @@ pub(super) fn check(quiet: bool, dry_run: bool) -> anyhow::Result<()> {
     let writes = crate::is_root() && !dry_run;
     let writer = writes.then(OperationWriter::system);
     report(&entries, quiet, writer.as_ref());
+    if writes {
+        refresh(Refresh::Hook);
+    }
     Ok(())
 }
 

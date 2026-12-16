@@ -26,6 +26,10 @@ pub enum Commands {
     Inventory {
         #[command(flatten)]
         read: ReadOptions,
+        /// Root only: write the value of --json as inventory.json in the
+        /// run folder, for the Settings pages (the boot unit)
+        #[arg(long, hide = true, conflicts_with_all = ["droplets_dir", "sysroot"])]
+        write: bool,
     },
     #[command(about = "List available droplets")]
     List {
@@ -205,8 +209,9 @@ pub enum LocalCommands {
 }
 
 /// `install --dry-run` only reads: it needs no root. Every other mutation
-/// command does, dry run or not. `inventory` only reads too: Settings runs it
-/// as the user. `op` and `resume` change the machine and need root. So do the
+/// command does, dry run or not. `inventory` only reads too: a person runs it
+/// as themselves, except `inventory --write`, which writes the run folder and
+/// needs root. `op` and `resume` change the machine and need root. So do the
 /// verbs of `catalog` that write the machine: `admit`, `auto`, `source` and
 /// `refresh`, which starts the two units.
 /// `catalog fetch` never asks for root: it runs as the user of its unit. The match
@@ -216,11 +221,11 @@ pub enum LocalCommands {
 pub fn requires_root(command: &Commands, dry_run: bool) -> bool {
     match command {
         Commands::Install { .. } => !dry_run,
+        Commands::Inventory { write, .. } => *write,
         Commands::Status
         | Commands::List { .. }
         | Commands::Plan { .. }
         | Commands::Validate { .. }
-        | Commands::Inventory { .. }
         | Commands::CheckCompat { .. } => false,
         Commands::Catalog { action } => match action {
             CatalogCommands::Admit
@@ -240,6 +245,44 @@ pub fn requires_root(command: &Commands, dry_run: bool) -> bool {
         | Commands::Undo
         | Commands::Op { .. }
         | Commands::Resume => true,
+    }
+}
+
+/// Whether the command, once it has run, leaves the state or the droplet
+/// sources changed, so that `inventory.json` is written again: the commands
+/// that write the state (`install`, `disable`, `upgrade`, `undo`, `resume`),
+/// and `repo local add|remove`, which move what the inventory reads. A dry
+/// run changes nothing. `op` is not here: it writes the file itself, before
+/// it closes its own, so that a page that sees the operation end finds the
+/// new inventory. `enable` only prints a note, and `check-compat` writes the
+/// file on its own, since the hook runs it. The match names every command,
+/// with no catch-all, so that a command added later is placed here.
+pub fn changes_state(command: &Commands, dry_run: bool) -> bool {
+    match command {
+        Commands::Install { .. }
+        | Commands::Disable { .. }
+        | Commands::Upgrade
+        | Commands::Undo
+        | Commands::Resume => !dry_run,
+        Commands::Repo { action } => match action {
+            RepoCommands::Local { action } => match action {
+                LocalCommands::Add { .. } | LocalCommands::Remove { .. } => !dry_run,
+            },
+            RepoCommands::List
+            | RepoCommands::Add { .. }
+            | RepoCommands::Remove { .. }
+            | RepoCommands::Sync => false,
+        },
+        Commands::Status
+        | Commands::Inventory { .. }
+        | Commands::List { .. }
+        | Commands::Plan { .. }
+        | Commands::Enable { .. }
+        | Commands::Cleanup
+        | Commands::Validate { .. }
+        | Commands::CheckCompat { .. }
+        | Commands::Op { .. }
+        | Commands::Catalog { .. } => false,
     }
 }
 
@@ -310,7 +353,21 @@ fn refuse_read_flags(read: &ReadOptions) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Runs the command. The inventory file is written again here, once, after
+/// every command that changes the state ([`changes_state`]), whether it
+/// succeeded or failed, once its own state write is done and its run lock
+/// released. That step only warns on standard error: the result, and so the
+/// exit code, is the command's own.
 pub fn execute(command: Commands, dry_run: bool, json: bool) -> anyhow::Result<()> {
+    let refresh = changes_state(&command, dry_run);
+    let result = dispatch(command, dry_run, json);
+    if refresh {
+        inventory::refresh(inventory::Refresh::AfterChange);
+    }
+    result
+}
+
+fn dispatch(command: Commands, dry_run: bool, json: bool) -> anyhow::Result<()> {
     match command {
         Commands::Repo { action } => match action {
             RepoCommands::List => repo::cmd_list(json),
@@ -329,7 +386,10 @@ pub fn execute(command: Commands, dry_run: bool, json: bool) -> anyhow::Result<(
             },
         },
         Commands::Status => info::cmd_status(json),
-        Commands::Inventory { read } => inventory::cmd_inventory(json, &read),
+        Commands::Inventory { write: true, .. } if dry_run => {
+            anyhow::bail!("inventory --write changes the machine: it takes no --dry-run")
+        }
+        Commands::Inventory { read, write } => inventory::cmd_inventory(json, &read, write),
         Commands::List { matching, read } => info::cmd_list(matching, json, &read),
         Commands::Plan { verbose, read } => info::cmd_plan(verbose, json, &read),
         Commands::Install {
@@ -401,6 +461,7 @@ mod tests {
         // `inventory` only reads: no root, with or without --dry-run.
         let inventory = Commands::Inventory {
             read: ReadOptions::default(),
+            write: false,
         };
         assert!(!requires_root(&inventory, false));
         assert!(!requires_root(&inventory, true));
@@ -621,7 +682,14 @@ mod tests {
                 true,
             ),
             (Commands::Status, false, false),
-            (Commands::Inventory { read: read() }, false, false),
+            (
+                Commands::Inventory {
+                    read: read(),
+                    write: false,
+                },
+                false,
+                false,
+            ),
             (
                 Commands::List {
                     matching: false,
@@ -803,6 +871,140 @@ mod tests {
             let sub = command.find_subcommand(name).unwrap();
             assert!(sub.is_hide_set(), "{name}");
         }
+    }
+
+    // `inventory --write` writes the run folder: it needs root, dry run or
+    // not, while the read form still needs none. It is hidden, takes no read
+    // option and refuses `--dry-run` before it reads anything.
+    #[test]
+    fn test_inventory_write_needs_root_is_hidden_and_takes_no_read_option() {
+        use clap::CommandFactory;
+        let write = parse(&["inventory", "--write"]).ok().unwrap();
+        assert!(matches!(write, Commands::Inventory { write: true, .. }));
+        assert!(requires_root(&write, false));
+        assert!(requires_root(&write, true));
+        let read = parse(&["inventory"]).ok().unwrap();
+        assert!(matches!(read, Commands::Inventory { write: false, .. }));
+        assert!(!requires_root(&read, false));
+        assert!(!requires_root(&read, true));
+
+        let command = Wrap::command();
+        let inventory = command.find_subcommand("inventory").unwrap();
+        assert!(!inventory.is_hide_set());
+        let flag = inventory
+            .get_arguments()
+            .find(|arg| arg.get_id().as_str() == "write")
+            .unwrap();
+        assert!(flag.is_hide_set());
+
+        for bad in [
+            &["inventory", "--write", "--sysroot", "/r"][..],
+            &["inventory", "--sysroot", "/r", "--write"],
+            &["inventory", "--write", "--droplets-dir", "/d"],
+            &["inventory", "--write", "extra"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?} accepted");
+        }
+        let error = execute(write, true, false).unwrap_err().to_string();
+        assert!(error.contains("--dry-run"), "{error}");
+    }
+
+    // The commands that write the state ask for the inventory file to be
+    // written again, and only for a real run; the read commands do not, and
+    // `op` and `check-compat` write it themselves.
+    #[test]
+    fn test_changes_state_names_the_commands_that_write_the_state() {
+        let name = || "x".to_string();
+        let dir = || PathBuf::from("/d");
+        let changing = [
+            Commands::Install {
+                only: None,
+                upgrade_only: false,
+                read: ReadOptions::default(),
+            },
+            Commands::Disable { name: name() },
+            Commands::Upgrade,
+            Commands::Undo,
+            Commands::Resume,
+            Commands::Repo {
+                action: RepoCommands::Local {
+                    action: LocalCommands::Add {
+                        dir: dir(),
+                        apply: false,
+                        allow_user_owned: false,
+                    },
+                },
+            },
+            Commands::Repo {
+                action: RepoCommands::Local {
+                    action: LocalCommands::Remove { dir: dir() },
+                },
+            },
+        ];
+        for command in &changing {
+            assert!(changes_state(command, false), "{}", number(command));
+            assert!(!changes_state(command, true), "{}", number(command));
+        }
+        let quiet = [
+            Commands::Status,
+            Commands::Inventory {
+                read: ReadOptions::default(),
+                write: false,
+            },
+            Commands::Inventory {
+                read: ReadOptions::default(),
+                write: true,
+            },
+            Commands::List {
+                matching: false,
+                read: ReadOptions::default(),
+            },
+            Commands::Plan {
+                verbose: false,
+                read: ReadOptions::default(),
+            },
+            Commands::Enable { name: name() },
+            Commands::Cleanup,
+            Commands::Validate {
+                read: ReadOptions::default(),
+            },
+            Commands::CheckCompat { quiet: true },
+            Commands::Op {
+                action: OpCommands::Undo,
+            },
+            Commands::Op {
+                action: OpCommands::Install { name: name() },
+            },
+            Commands::Repo {
+                action: RepoCommands::List,
+            },
+            Commands::Repo {
+                action: RepoCommands::Sync,
+            },
+            Commands::Catalog {
+                action: CatalogCommands::Status,
+            },
+        ];
+        for command in &quiet {
+            assert!(!changes_state(command, false), "{}", number(command));
+            assert!(!changes_state(command, true), "{}", number(command));
+        }
+    }
+
+    // `execute` writes the inventory file once, after the command has run,
+    // whatever its result, and nothing else in this file writes it.
+    #[test]
+    fn test_execute_refreshes_the_inventory_after_the_command() {
+        let source = include_str!("mod.rs");
+        let code = source.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+        let start = code.find("pub fn execute(").unwrap();
+        let body = &code[start..start + code[start..].find("\n}\n").unwrap()];
+        let ran = body.find("dispatch(").unwrap();
+        let refreshed = body.find("inventory::refresh(").unwrap();
+        assert!(ran < refreshed, "{body}");
+        assert!(body.contains("changes_state(&command, dry_run)"));
+        assert!(body.trim_end().ends_with("result"));
+        assert_eq!(code.matches("inventory::refresh(").count(), 1);
     }
 
     // `--dry-run` never turns `op` or `resume` into a real run by being

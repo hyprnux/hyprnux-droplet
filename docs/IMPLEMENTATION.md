@@ -268,7 +268,11 @@ State is stored in `/etc/hyprnux/droplets/state.yaml` (`0644`, root-owned, writt
 
 ## Pacman hook
 
-The package installs a pacman hook that runs `hyprnux-droplet check-compat --quiet` after packages are installed, upgraded or removed. The `check-compat` command checks each applied droplet against the kernels the machine can boot, prints one line for each droplet that may no longer work (for example a DKMS module not built for a new kernel), writes `/run/org.hyprnux.droplet/compat.json` as root so that Settings looks again, and always exits 0 so that it never fails the transaction.
+The package installs a pacman hook that runs `hyprnux-droplet check-compat --quiet` after packages are installed, upgraded or removed. The `check-compat` command checks each applied droplet against the kernels the machine can boot, prints one line for each droplet that may no longer work (for example a DKMS module not built for a new kernel), writes `/run/org.hyprnux.droplet/compat.json` as root so that Settings looks again (and `inventory.json`, see below), and always exits 0 so that it never fails the transaction.
+
+## Inventory file for Settings
+
+The Settings pages run as the person in a sandbox that reads neither `/sys`, `/etc` nor `/var`, so they cannot run `hyprnux-droplet inventory --json`. Root writes its value as `/run/org.hyprnux.droplet/inventory.json` (the same path rules, lock and rename as `operation.json`, at most 1 MiB): at every boot by `hyprnux-droplet-inventory.service` (`inventory --write`, hidden, root only, no read flag), after every command that changes the state (`execute` in `cli/mod.rs` calls `inventory::refresh` once, success or failure), after `op install|remove|undo` just before the operation file closes, and by `check-compat`. The write after a pacman transaction asks pacman nothing. A write that fails is one line on standard error and never changes an exit code. The file is described in section 6 of `SETTINGS-CONTRACT.md`.
 
 ## Key Features Delivered
 

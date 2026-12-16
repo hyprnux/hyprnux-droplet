@@ -33,6 +33,10 @@
 //! middle of it costs one check that is made again, and there is no journal
 //! to resume.
 //!
+//! The three verbs that change droplets write `inventory.json` again once the
+//! work is done and before the operation file is closed (see `inventory.rs`),
+//! so that a page that sees the operation end reads the new inventory.
+//!
 //! `op finish` closes a file that still says `running` for a process that is
 //! gone (the process was killed or stopped past its time) and touches
 //! nothing else. `resume` replays the journal a cut left, which the boot unit
@@ -63,6 +67,7 @@ use hyprnux_droplet_core::repo::config::RepoConfig;
 use hyprnux_droplet_core::DropletError;
 
 use super::actions::{self, Scope, Watch};
+use super::inventory::{self, Refresh};
 use super::sources::print_issues;
 use super::{special_exit_code, OpCommands, RunInterrupted};
 
@@ -276,6 +281,11 @@ fn operate(tracker: &mut Tracker, writer: &Writer, lock: &RunLock, job: Job) -> 
         Job::Sync => Err(anyhow::anyhow!("a sync changes no droplet")),
     };
     tracker.step(Step::Finishing);
+    // The inventory file is written again before the operation file is
+    // closed, so that a page that sees the operation end reads the new
+    // inventory. Whatever the outcome: the state is written by now. It only
+    // warns on stderr and never changes the result.
+    inventory::refresh(Refresh::AfterChange);
     let mut failure = outcome.err();
     let partial = match State::load() {
         Ok(reloaded) => left_partial(&reloaded, &tracker.file.droplets),
@@ -950,6 +960,24 @@ mod tests {
         assert!(!body("refuse").contains(".write("));
         // The lock is taken alone, with no state read before it.
         assert!(!code[..at("writer.lock()")].contains("State::load"));
+    }
+
+    // The inventory file is written again once the work is done and before
+    // the operation file is closed, so that a page that sees the operation
+    // end reads the new inventory; a sync changes no droplet and goes before.
+    #[test]
+    fn test_op_writes_the_inventory_before_it_closes_its_file() {
+        let operate = body("operate");
+        let sync_at = operate.find("synchronise(tracker)").unwrap();
+        let work = operate.find("let outcome = match &job {").unwrap();
+        let written = operate
+            .find("inventory::refresh(Refresh::AfterChange)")
+            .unwrap();
+        let closed = operate
+            .rfind("conclude(tracker, failure, partial)")
+            .unwrap();
+        assert!(sync_at < work && work < written && written < closed);
+        assert_eq!(operate.matches("inventory::refresh(").count(), 1);
     }
 
     /// A refresh that both units finished, with a status of this word, or

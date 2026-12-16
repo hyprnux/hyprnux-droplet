@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Static checks of the first-boot, resume and upgrade units of
+# Static checks of the first-boot, resume, upgrade and inventory units of
 # hyprnux-droplet, of the units, the user and the hook of the catalogue
 # fetch, of the PKGBUILD lines that install them and of the paths the
 # scripts share with the units and the engine. It only reads files: bash and
@@ -285,6 +285,80 @@ grep -qF 'install -Dm644 tmpfiles.d/hyprnux-droplet.conf "$pkgdir/usr/lib/tmpfil
     || bad "the PKGBUILD does not install the tmpfiles.d rule in usr/lib/tmpfiles.d"
 fi
 group "tmpfiles.d makes the folder of the operation file, the one the engine writes in"
+
+# --- the inventory the Settings pages read is written at boot, by root ---
+INVENTORY=$SD/hyprnux-droplet-inventory.service
+for line in \
+    'Type=oneshot' \
+    'ExecStart=/usr/bin/hyprnux-droplet inventory --write' \
+    'Environment=PATH=/usr/bin LC_ALL=C' \
+    'After=local-fs.target hyprnux-droplet-resume.service' \
+    'WantedBy=multi-user.target' \
+    'UMask=0022' \
+    'NoNewPrivileges=yes' \
+    'ProtectSystem=strict' \
+    'ReadWritePaths=/run/org.hyprnux.droplet' \
+    'ProtectHome=read-only' \
+    'PrivateTmp=yes' \
+    'PrivateDevices=yes' \
+    'PrivateNetwork=yes' \
+    'ProtectKernelLogs=yes' \
+    'ProtectControlGroups=yes' \
+    'ProtectClock=yes' \
+    'CapabilityBoundingSet=' \
+    'RestrictAddressFamilies=AF_UNIX' \
+    'RestrictNamespaces=yes' \
+    'RestrictSUIDSGID=yes' \
+    'RestrictRealtime=yes' \
+    'LockPersonality=yes' \
+    'MemoryDenyWriteExecute=yes' \
+    'SystemCallArchitectures=native'; do
+    need "$INVENTORY" "$line"
+done
+group "the inventory unit runs once at boot, as root, after the resume unit, with no network and the Secure Boot unit's hardening"
+
+# The inventory reads /usr/lib/modules, so the unit must not hide it; it only
+# writes the one folder, which tmpfiles.d makes, not a runtime folder of its
+# own; it never restarts, stays active or waits for anything.
+if active "$INVENTORY" | grep -qE '^(ProtectKernelModules|RuntimeDirectory[A-Za-z]*|Restart|RemainAfterExit|User|Group|DynamicUser)='; then
+    bad "the inventory unit hides /usr/lib/modules, owns a runtime folder, restarts itself, stays active or runs as someone other than root"
+fi
+if active "$INVENTORY" | grep -E '^(ReadWritePaths|ReadWriteDirectories)=' | grep -vxF 'ReadWritePaths=/run/org.hyprnux.droplet' | grep -q .; then
+    bad "the inventory unit may write somewhere other than /run/org.hyprnux.droplet"
+fi
+if active "$INVENTORY" | grep -E '^(Before|Requires|RequiredBy|Wants|WantedBy)=' | grep -vxF 'WantedBy=multi-user.target' | grep -q .; then
+    bad "the inventory unit orders itself before, or pulls in, something other than multi-user.target"
+fi
+if active "$INVENTORY" | grep -qE '^Condition'; then
+    bad "the inventory unit has a condition: it must run on every boot"
+fi
+timeout_inventory=$(active "$INVENTORY" | sed -n 's/^TimeoutStartSec=//p')
+[[ $timeout_inventory =~ ^[0-9]+(s|min)$ ]] \
+    || bad "TimeoutStartSec of the inventory unit is not a bound (got '${timeout_inventory:-nothing}')"
+group "the inventory unit keeps /usr/lib/modules readable, writes one folder, owns no runtime folder and never restarts"
+
+# The command, the folder and the file the unit names are the engine's.
+grep -qF 'pub const INVENTORY_FILE: &str = "inventory.json";' "$PKG/core/src/engine/operation.rs" \
+    || bad "the engine's inventory file is not inventory.json"
+grep -qF 'conflicts_with_all = ["droplets_dir", "sysroot"]' "$PKG/cli/src/cli/mod.rs" \
+    || bad "the --write flag of inventory is not refused with a read flag in cli/src/cli/mod.rs"
+grep -qF 'hide = true, conflicts_with_all' "$PKG/cli/src/cli/mod.rs" \
+    || bad "the --write flag of inventory is not hidden from the help"
+grep -qF 'check-compat --quiet' "$PKG/hooks/hyprnux-droplet.hook" \
+    || bad "the pacman hook no longer runs check-compat, which writes the inventory again"
+grep -qxF 'ReadWritePaths=/run/org.hyprnux.droplet' <<< "$(active "$INVENTORY")" \
+    && [[ $(active "$TMPFILES" | awk '{print $2}') == /run/org.hyprnux.droplet ]] \
+    || bad "the inventory unit writes a folder that tmpfiles.d does not make"
+group "the inventory unit runs the engine's own command and writes the folder tmpfiles.d makes"
+if (( have_recipe )); then
+grep -qF 'install -Dm644 systemd/hyprnux-droplet-inventory.service \' "$PKGBUILD" \
+    && grep -qF '"$pkgdir/usr/lib/systemd/system/hyprnux-droplet-inventory.service"' "$PKGBUILD" \
+    || bad "the PKGBUILD does not install the inventory unit in usr/lib/systemd/system"
+grep -qF 'ln -s ../hyprnux-droplet-inventory.service \' "$PKGBUILD" \
+    && grep -qF '"$pkgdir/usr/lib/systemd/system/multi-user.target.wants/hyprnux-droplet-inventory.service"' "$PKGBUILD" \
+    || bad "the PKGBUILD does not ship the inventory unit's link in multi-user.target.wants"
+group "the package installs the inventory unit and its link"
+fi
 
 # --- the catalogue fetch: no privilege, the narrowest unit there is ---
 FETCH=$SD/hyprnux-droplet-catalog-fetch.service

@@ -11,7 +11,7 @@ These are contracts the rest of Hyprnux relies on. Breaking one is a bug, whatev
 - **Every write goes through the staging folder, then a rename.** Folders are opened without following a link, and a file is removed only while it is exactly what was written. Anything else is kept and the droplet stays `partial` with the reason.
 - **A droplet touches only what its own folder declares:** one Lua fragment (`40-droplet-<name>.lua`) and whole files under the closed allow-list, created and never overwritten. Packages the install added are the only ones a disable removes.
 - **Domain identifiers are validated newtypes**, never raw strings.
-- **Read commands need no root, and never write.** `status`, `inventory`, `list`, `plan`, `validate` and `install --dry-run` read only; the real `install` refuses `--droplets-dir` and `--sysroot`.
+- **Read commands need no root, and never write.** `status`, `inventory`, `list`, `plan`, `validate` and `install --dry-run` read only; the real `install` refuses `--droplets-dir` and `--sysroot`. The one exception is the hidden `inventory --write`, which root runs to write `inventory.json` for the Settings pages.
 - **A new droplet field, check or exit code is added to the schema, the docs and the tests in the same change.**
 - **No timers, no polling,** in the GUI or anywhere else: changes arrive by events.
 - **The GUI shows no mutation of its own.** Installation, enable, disable and repository changes show the command line to run.
@@ -116,16 +116,16 @@ CLI binary using clap derive.
 - `main.rs` — Entry point, root check, clap parsing
 - `cli/mod.rs` — `Commands` and `RepoCommands` enums, dispatch
 - `cli/actions.rs` — install, enable, disable, cleanup, upgrade, undo
-- `cli/compat.rs` — `check-compat`, the pacman hook: no run lock, always exits 0, writes `/run/org.hyprnux.droplet/compat.json` as root
+- `cli/compat.rs` — `check-compat`, the pacman hook: no run lock, always exits 0, writes `/run/org.hyprnux.droplet/compat.json` and `inventory.json` as root
 - `cli/info.rs` — status, list, plan, validate (read-only, no root); `status` shows device counts, never DMI or CPU
-- `cli/inventory.rs` — `inventory` (read-only, no root): the typed inventory of `core/inventory.rs` as JSON (schema 1, golden `tests/golden/inventory-v1.json`, contract in `docs/SETTINGS-CONTRACT.md`) or as short text; `inventory --json` gives the vendor and the model; `status` gives neither, and neither shows the BIOS or the CPU
+- `cli/inventory.rs` — `inventory` (read-only, no root): the typed inventory of `core/inventory.rs` as JSON (schema 1, golden `tests/golden/inventory-v1.json`, contract in `docs/SETTINGS-CONTRACT.md`) or as short text; `inventory --json` gives the vendor and the model; `status` gives neither, and neither shows the BIOS or the CPU. The hidden `inventory --write` (root, no read flag) writes the same value as `/run/org.hyprnux.droplet/inventory.json`; `refresh` writes it again after every command that changes the state (`execute`), after `op install|remove|undo` and after `check-compat`, as a warning on standard error at most, with no run lock
 - `cli/dry_run.rs` — `install --dry-run` (read-only, no root): the plan, then per droplet the packages to add, patches, files and checks run (golden JSON `tests/fixtures/golden/`)
 - `cli/sources.rs` — `ReadOptions` (`--droplets-dir`, `--sysroot`) shared by list, plan, validate, `install --dry-run`; adds the `local_dirs` folders of `repos.yaml` after the system source (owner root or the reading user; root alone when root reads; path not moved under `--sysroot`; with `local_apply`, local folders first and applied, `local_owners` trusted); discovery issues printed on stderr
 - `cli/repo.rs` — `repo list` and `repo local`; `repo add`, `remove` and `sync` are refused with an error
 
 **Key commands:** `status`, `inventory`, `list`, `plan`, `install`, `enable <name>`, `disable <name>`, `cleanup`, `upgrade`, `undo`, `validate`, `check-compat`, `repo {list,local}`
 
-**Root required for:** repo, install (not `install --dry-run`), enable, disable, cleanup, upgrade, undo
+**Root required for:** repo, install (not `install --dry-run`), enable, disable, cleanup, upgrade, undo, `inventory --write`
 
 **Global flags:** `--dry-run`, `--json`
 
@@ -179,6 +179,7 @@ GUI binary using iced 0.14 and the shared `hyprnux-ui` toolkit, with glass morph
 | `/usr/lib/hyprnux/os-release` | The edition (`VARIANT_ID`), read by the real install |
 | `/usr/share/hyprnux/droplets/` | System droplet definitions (packaged from `droplets/`; read first) |
 | `/usr/share/libalpm/hooks/hyprnux-droplet.hook` | Pacman hook |
+| `/run/org.hyprnux.droplet/` | Files root writes for the Settings pages: `operation.json`, `compat.json`, `catalog.json`, `inventory.json` (`0755`, made by `tmpfiles.d`; contract in `docs/SETTINGS-CONTRACT.md`) |
 
 ## Droplet YAML Schema
 

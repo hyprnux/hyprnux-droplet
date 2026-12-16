@@ -2,13 +2,18 @@
 
 This file is the public contract between `hyprnux-droplet` and the Hyprnux
 Settings app. Settings never reads the engine's files (the state, the
-journal, the droplet folders): it runs the engine and reads what the engine
-prints or writes in the formats below. Anything not described here is not part
-of the contract and can change in any release.
+journal, the droplet folders) and does not run the engine to read: its pages
+run as the person, in a sandbox that reads neither `/sys`, `/etc` nor `/var`,
+so they read the files that root writes in `/run/org.hyprnux.droplet` in the
+formats below (the inventory, the operation file, the compatibility file and
+the status of the catalogue). The only thing Settings asks the engine to do is
+a change, through `hyprnux-droplet op ...`, run as root by its helper (section
+4). Anything not described here is not part of the contract and can change in
+any release.
 
 The contract has one version number per document, `schema`. The inventory
-(`hyprnux-droplet inventory --json`), the operation file (section 4) and the
-compatibility file (section 5) are all at schema 1. The engine carries the
+(`hyprnux-droplet inventory --json`, and the file of section 6), the operation
+file (section 4) and the compatibility file (section 5) are all at schema 1. The engine carries the
 contract in this file and in its golden file,
 [`tests/golden/inventory-v1.json`](../tests/golden/inventory-v1.json), which the
 test `test_inventory_matches_golden_file` compares with the real output on a
@@ -77,7 +82,8 @@ Like the others, these texts belong to that page, not to the Settings app.
 
 ## 3. `inventory --json`, schema 1
 
-`hyprnux-droplet inventory` needs no root and writes nothing. `--sysroot DIR`
+`hyprnux-droplet inventory` needs no root and writes nothing (the hidden
+`--write` of section 6 is the one exception, for root). `--sysroot DIR`
 and `--droplets-dir DIR` move the reads, as for `plan`. With no flag, the
 droplets read are the ones a real `install` reads (the system folder and the
 local folders root allowed with `local_apply`). The edition
@@ -574,9 +580,11 @@ these keys:
 | `serial` | integer | The series now current. Absent when there is none. |
 
 The file is not an inventory and not the source of truth: after it changes,
-Settings reads `inventory --json` again. It does not exist before the first
-pass of a boot (the folder is made again at every boot), and its absence reads
-as "not checked yet".
+Settings reads `inventory.json` (section 6) again for the `catalog` block.
+That block is as recent as the last write of section 6: the end of an
+admission does not write the inventory. The status file does not exist before
+the first pass of a boot (the folder is made again at every boot), and its
+absence reads as "not checked yet".
 
 ### Units
 
@@ -597,14 +605,19 @@ as "not checked yet".
   asked from Settings, the first-boot script) out until the replay has ended.
   A failed replay shows in the failed units, and the journal stays for the
   next boot.
+- `hyprnux-droplet-inventory.service` (enabled by the package, no timer): runs
+  `hyprnux-droplet inventory --write` once at every boot, after the local
+  filesystems and the resume unit, and writes `inventory.json` (section 6).
+  It may write in `/run/org.hyprnux.droplet` only, and has no network.
 - `tmpfiles.d/hyprnux-droplet.conf` makes `/run/org.hyprnux.droplet`
   (`0755 root root`) at every boot.
 
 ## 5. Compatibility file
 
 `/run/org.hyprnux.droplet/compat.json`, schema 1: a wake-up and a summary, never
-the source of truth. The inventory is: after the file changes, Settings runs
-`inventory --json` again and reads `droplets[].compat` there.
+the source of truth. The inventory is: after the file changes, Settings reads
+`inventory.json` (section 6) again and reads `droplets[].compat` there. The
+command writes that file too, right after `compat.json`.
 
 The pacman hook (`hooks/hyprnux-droplet.hook`) runs
 `hyprnux-droplet check-compat --quiet` after every transaction. As root, the
@@ -631,3 +644,47 @@ A reader accepts a regular file only, owned by root, of at most 64 KiB, and
 reads it without following links, like the operation file. A missing file
 means no check has run since the boot. Reading the file never replaces
 reading the inventory: it can be older than the machine's state.
+
+## 6. Inventory file
+
+`/run/org.hyprnux.droplet/inventory.json`: exactly the value of
+`hyprnux-droplet inventory --json` for this machine, schema 1, with the keys
+and meanings of section 3, on one line followed by a new line. It exists
+because a Settings page cannot run the engine (see the top of this file); the
+pages that show the detected hardware and the compatible droplets read it, and
+read nothing else about the machine.
+
+Root writes it with the hidden command `hyprnux-droplet inventory --write`. The
+command reads `/` only and takes no `--json`, `--dry-run`, `--sysroot` or
+`--droplets-dir`. It is written:
+
+- at every boot, by `hyprnux-droplet-inventory.service` (section 4);
+- after each command that changes the state (`install`, `disable`, `upgrade`,
+  `undo`, `resume`, the first-boot installs, and `repo local add|remove`), once
+  the state is written, whether the command succeeded or failed;
+- after `op install`, `op remove` and `op undo`, once the work is done and just
+  before the operation file is closed, so that a page that sees the operation
+  end reads the new inventory;
+- by `check-compat --quiet`, which the pacman hook runs after every
+  transaction, right after `compat.json`. That write runs inside the
+  transaction, so it does not ask pacman whether system updates are pending:
+  `system_update_needed` is not set by it, and the next write sets it again.
+
+It is not written at any other time. A USB reader plugged in during the
+session appears only at the next of these writes.
+
+The file goes through the same checked path as the files of section 4: the
+folder must be a real folder owned by root that nobody else can write in, the
+write is made under the same lock, to a new name that is synced then renamed
+over the old file, and the folder is synced. Owner root, mode 0644. The size
+is at most 1 MiB; an inventory that would be larger is not written (it is not
+cut) and the file in place stays. A file that cannot be written is one line on
+the standard error of the command that tried, and never changes its exit code.
+Reading the machine for it takes no run lock and uses no network, so it is the
+same while an install or a pacman transaction runs.
+
+A reader accepts a regular file only, owned by root, of at most 1 MiB, and
+reads it without following links. A missing file means no inventory has been
+written since the boot: the page shows "not available yet" and waits, since
+the folder is watched and the file appears when it is written. A file can be
+older than the machine, by the rule above, but it is never half written.

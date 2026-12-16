@@ -1,0 +1,73 @@
+# hyprnux-droplet-inventory.service: at each boot, writes the inventory the
+# "Detected hardware" and "Compatible" pages of Settings show
+# (/run/org.hyprnux.droplet/inventory.json). The pages' provider runs as the
+# person in a sandbox that reads neither /sys, /etc nor /var and cannot start
+# the engine, so root writes down what it reads: the same value as
+# `hyprnux-droplet inventory --json`, schema 1 (docs/SETTINGS-CONTRACT.md).
+# /run is emptied at each boot, so a page never shows a previous boot's
+# inventory. A oneshot with no timer and no socket: it runs once, writes one
+# file and ends. The file is written again, by the engine itself, after every
+# command that changes the state and after each pacman transaction (the hook
+# of check-compat); a device plugged in during the session shows up at the
+# next of those writes. Enabled by a link in multi-user.target.wants shipped
+# by the package.
+#
+# The command takes no run lock of the engine, so it never waits for a run
+# that is going on, and it starts no network: its one process is pacman's
+# read-only listing of pending updates, by its fixed path.
+#
+# The folder. tmpfiles.d (hyprnux-droplet.conf) makes /run/org.hyprnux.droplet
+# at each boot, before this unit starts, and the engine checks it on every
+# write (a real folder, root's, nobody else can write in it). The unit does
+# not use RuntimeDirectory= for it: that folder is shared with the files of
+# `op`, of the pacman hook and of the catalogue admission, and a runtime
+# folder of a oneshot is removed when the unit ends unless it is preserved,
+# and has its mode set again at each start, so the unit would become the
+# owner of files it does not write. ReadWritePaths= names it without a
+# leading "-" on purpose: if the folder is missing the unit fails to start,
+# which shows in `systemctl --failed`, where a skipped path would only show as
+# a warning in the journal.
+#
+# The rest is the Secure Boot state unit's hardening: the file system is
+# read-only but for that folder, there is no network, no new privilege, no
+# device but the pseudo ones, no capability. Two settings differ because the
+# inventory reads what that unit does not: ProtectKernelModules= is not set
+# (it hides /usr/lib/modules, which the inventory reads to check each droplet
+# against the kernels), and ProtectHome=read-only (the folders of local
+# droplets may be under a home). The empty capability set is the design's
+# value and has not been confirmed by a real run yet: if the first run on a
+# machine ends with a permission error on a file it reads, CAP_DAC_READ_SEARCH
+# is the first thing to look at.
+#
+# No Restart= and no RemainAfterExit=: a failed run is a failed unit.
+[Unit]
+Description=Hyprnux droplets: write the inventory the Settings pages show
+After=local-fs.target hyprnux-droplet-resume.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/hyprnux-droplet inventory --write
+Environment=PATH=/usr/bin LC_ALL=C
+UMask=0022
+TimeoutStartSec=2min
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/run/org.hyprnux.droplet
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

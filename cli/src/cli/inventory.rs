@@ -1,6 +1,6 @@
 //! `inventory`: what this computer has and what each droplet would do about
-//! it. The command is read-only and needs no root, so the Settings app can
-//! run it as the user. With `--json` it prints the typed value of the core
+//! it. The command is read-only and needs no root, except with the hidden
+//! `--write` (below). With `--json` it prints the typed value of the core
 //! (`core::inventory`, schema 1, described in `docs/SETTINGS-CONTRACT.md`);
 //! without it, a short English summary for a person.
 //!
@@ -8,6 +8,16 @@
 //! shows device counts only, `inventory` names the maker and the model of the
 //! machine: the user reads their own computer in their own Settings. It never
 //! shows the BIOS version or the CPU.
+//!
+//! The Settings pages run as the person in a sandbox that reads neither
+//! `/sys`, `/etc` nor `/var` and cannot start this command, so root writes
+//! the same value as `inventory.json` in the run folder (see
+//! `docs/SETTINGS-CONTRACT.md`): `inventory --write` at boot, and
+//! [`refresh`] after every command that changes the state and after the
+//! pacman hook. Reading takes no run lock of the engine and starts no
+//! network: the state is one file replaced by a rename, and the one process
+//! is the read-only listing of pending updates, which the hook does not ask
+//! (it runs while pacman holds its transaction).
 
 use std::path::Path;
 
@@ -18,12 +28,28 @@ use hyprnux_droplet_core::core::devices;
 use hyprnux_droplet_core::core::discovery::{discover, install_sources_for, Discovery};
 use hyprnux_droplet_core::core::edition::Edition;
 use hyprnux_droplet_core::core::inventory::{self, Inventory};
+use hyprnux_droplet_core::core::system::SystemUpdates;
+use hyprnux_droplet_core::engine::operation::{OperationWriter, INVENTORY_FILE};
 use hyprnux_droplet_core::engine::state::State;
 use hyprnux_droplet_core::repo::config::RepoConfig;
 
 use super::sources::{print_issues, ReadOptions};
 
-pub fn cmd_inventory(json: bool, read: &ReadOptions) -> anyhow::Result<()> {
+/// Who asks for the inventory file to be written again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Refresh {
+    /// A command that changed the state, or `op`, once it has ended.
+    AfterChange,
+    /// The pacman hook, which runs while pacman holds its transaction: no
+    /// process is started, and a machine with no edition is skipped in
+    /// silence, as the compatibility check that comes with it does.
+    Hook,
+}
+
+pub fn cmd_inventory(json: bool, read: &ReadOptions, write: bool) -> anyhow::Result<()> {
+    if write {
+        return cmd_inventory_write(json, read);
+    }
     let edition = read.edition()?;
     let state = read.state()?;
     let inventory = collect(read, edition, &state)?;
@@ -39,6 +65,92 @@ pub fn cmd_inventory(json: bool, read: &ReadOptions) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `inventory --write`, run as root by the boot unit: the value `--json`
+/// gives for this machine, written as `inventory.json`. It reads `/` only and
+/// prints nothing on standard output. What stops it from building the
+/// inventory (no edition, an unreadable state) is an error, so that the unit
+/// shows as failed; a file that cannot be written is a warning on standard
+/// error and never changes the exit code.
+fn cmd_inventory_write(json: bool, read: &ReadOptions) -> anyhow::Result<()> {
+    if json || read.is_set() {
+        anyhow::bail!(
+            "--write reads this machine at / only: it takes no --json, --droplets-dir or --sysroot"
+        );
+    }
+    let edition = Edition::for_real_install()?;
+    let state = State::load()?;
+    write_collected(
+        &OperationWriter::system(),
+        &ReadOptions::default(),
+        edition,
+        &state,
+        true,
+        true,
+    )
+}
+
+/// Builds the inventory and publishes it. `Err` only when it could not be
+/// built; the write is [`publish`], which never fails the caller.
+fn write_collected(
+    writer: &OperationWriter,
+    read: &ReadOptions,
+    edition: Edition,
+    state: &State,
+    ask_pacman: bool,
+    say: bool,
+) -> anyhow::Result<()> {
+    let inventory = collect_with(read, edition, state, ask_pacman, say)?;
+    publish(writer, &inventory);
+    Ok(())
+}
+
+/// Writes `inventory.json`. A failure is one line on standard error, in the
+/// form of `check-compat`'s, and nothing more: `false` says it, and no caller
+/// lets it change an exit code.
+fn publish(writer: &OperationWriter, inventory: &Inventory) -> bool {
+    match writer.write_inventory(inventory) {
+        Ok(()) => true,
+        Err(error) => {
+            not_written(&error);
+            false
+        }
+    }
+}
+
+fn not_written(error: &dyn std::fmt::Display) {
+    eprintln!("inventory: {INVENTORY_FILE} is not written ({error})");
+}
+
+/// Writes `inventory.json` again, as root, after something changed. It is
+/// called once, by `execute`, after the commands that change the state, by
+/// `op` before it closes its file, and by `check-compat`: the state is
+/// already written when it runs, whether the change succeeded or not. Every
+/// failure is a warning on standard error; nothing here changes an exit
+/// code. It takes no run lock, and the hook does not even ask pacman.
+pub(super) fn refresh(mode: Refresh) {
+    let edition = match Edition::for_real_install() {
+        Ok(edition) => edition,
+        Err(_) if mode == Refresh::Hook => return,
+        Err(error) => return not_written(&error),
+    };
+    let state = match State::load() {
+        Ok(state) => state,
+        Err(error) => return not_written(&error),
+    };
+    let ask_pacman = mode == Refresh::AfterChange;
+    let read = ReadOptions::default();
+    if let Err(error) = write_collected(
+        &OperationWriter::system(),
+        &read,
+        edition,
+        &state,
+        ask_pacman,
+        false,
+    ) {
+        not_written(&format!("the inventory cannot be built: {error}"));
+    }
+}
+
 /// Reads the machine and the droplet sources, then assembles the inventory.
 /// The edition and the state come from the caller, so a test can give its
 /// own; the command reads them the way every read-only command does. Nothing
@@ -48,18 +160,39 @@ pub(super) fn collect(
     edition: Edition,
     state: &State,
 ) -> anyhow::Result<Inventory> {
+    collect_with(read, edition, state, true, true)
+}
+
+/// [`collect`], with a say in what it asks and prints. `ask_pacman` false
+/// leaves the listing of pending updates unasked (its answer is then
+/// `Unknown`, as under a read flag); `say` false keeps the discovery issues,
+/// the notes and the warnings off standard error, for a caller whose own
+/// command has already printed them.
+fn collect_with(
+    read: &ReadOptions,
+    edition: Edition,
+    state: &State,
+    ask_pacman: bool,
+    say: bool,
+) -> anyhow::Result<Inventory> {
     let root = read.sysroot.as_deref().unwrap_or(Path::new("/"));
     let hardware = read.hardware()?;
     let system = read.system_facts();
     // Asked only on the real root, silently: Settings calls the inventory
     // often, and a droplet an install would set aside for pending system
     // updates shows the same code here.
-    let updates = read.updates();
+    let updates = if ask_pacman {
+        read.updates()
+    } else {
+        SystemUpdates::Unknown
+    };
     let scan = devices::scan(root);
-    let (found, catalog) = discover_droplets(read, edition, state)?;
-    print_issues(&found);
-    for note in &system.notes {
-        eprintln!("{} {}", "!".yellow(), note);
+    let (found, catalog) = discover_droplets(read, edition, state, say)?;
+    if say {
+        print_issues(&found);
+        for note in &system.notes {
+            eprintln!("{} {}", "!".yellow(), note);
+        }
     }
     let mut inventory =
         inventory::assemble(edition, &hardware, &scan, &found, &system, state, updates);
@@ -84,12 +217,13 @@ fn discover_droplets(
     read: &ReadOptions,
     edition: Edition,
     state: &State,
+    say: bool,
 ) -> anyhow::Result<(Discovery, Option<CatalogRead>)> {
     if read.is_set() {
         return Ok((discover(&read.sources()?), None));
     }
     let (local, warning) = RepoConfig::for_real_install();
-    if let Some(warning) = warning {
+    if let (true, Some(warning)) = (say, warning) {
         eprintln!("{} {}", "!".yellow(), warning);
     }
     let found = discover(&install_sources_for(local.as_ref()));
@@ -451,5 +585,146 @@ mod tests {
         let text = inventory_lines(&inventory).join("\n");
         assert!(text.contains("Computer: unknown"), "{text}");
         assert!(text.contains("Last run: none"), "{text}");
+    }
+
+    /// The state word of the droplet `name` in an inventory's JSON.
+    fn droplet_state(value: &serde_json::Value, name: &str) -> String {
+        let row = value["droplets"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["name"] == name))
+            .unwrap_or_else(|| panic!("{name} is not in the inventory"));
+        row["state"].as_str().unwrap().to_string()
+    }
+
+    /// The names in `dir`, sorted.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    // The file is the value `--json` gives, as a file `0644` of root's
+    // folder: after a change of the state, the next write holds the new
+    // state, replaced whole, with no other file left but the lock.
+    #[test]
+    fn test_the_written_file_follows_the_state() {
+        use std::os::unix::fs::MetadataExt;
+        let tree = golden_tree();
+        let read = ReadOptions {
+            droplets_dir: None,
+            sysroot: Some(tree.to_path_buf()),
+        };
+        let out = crate::test_dirs::scratch("cli-inventory-out-");
+        let uid = std::fs::metadata(&*out).unwrap().uid();
+        let folder = out.join("run");
+        let writer = OperationWriter::new(folder.clone(), uid);
+        let path = folder.join(INVENTORY_FILE);
+        let read_back = || -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap()
+        };
+
+        write_collected(
+            &writer,
+            &read,
+            Edition::Community,
+            &State::new(),
+            false,
+            false,
+        )
+        .unwrap();
+        let before = read_back();
+        assert_eq!(droplet_state(&before, "camera-ipu6"), "available");
+
+        // The install ran: the state now records the droplet.
+        let state = golden_state();
+        write_collected(&writer, &read, Edition::Community, &state, false, false).unwrap();
+        let after = read_back();
+        assert_eq!(droplet_state(&after, "camera-ipu6"), "applied");
+        let expected = collect(&read, Edition::Community, &state).unwrap();
+        assert_eq!(after, serde_json::to_value(&expected).unwrap());
+        assert_eq!(after["schema"], 1);
+
+        let meta = std::fs::metadata(&path).unwrap();
+        assert_eq!(meta.mode() & 0o7777, 0o644);
+        assert_eq!(names_in(&folder), [".lock", "inventory.json"]);
+    }
+
+    // A file that cannot be written is a warning for the caller to ignore:
+    // the write says `false`, the build still returns `Ok`, and nothing is
+    // left in the folder, whether it is writable by others or another
+    // user's.
+    #[test]
+    fn test_a_write_that_fails_changes_nothing_for_the_caller() {
+        use std::os::unix::fs::MetadataExt;
+        let tree = golden_tree();
+        let read = ReadOptions {
+            droplets_dir: None,
+            sysroot: Some(tree.to_path_buf()),
+        };
+        let out = crate::test_dirs::scratch("cli-inventory-fail-");
+        let uid = std::fs::metadata(&*out).unwrap().uid();
+        let folder = out.join("run");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::set_permissions(&folder, Permissions::from_mode(0o777)).unwrap();
+        let state = State::new();
+        let inventory = collect_with(&read, Edition::Community, &state, false, false).unwrap();
+
+        let open = OperationWriter::new(folder.clone(), uid);
+        assert!(!publish(&open, &inventory));
+        assert!(write_collected(&open, &read, Edition::Community, &state, false, false).is_ok());
+
+        std::fs::set_permissions(&folder, Permissions::from_mode(0o755)).unwrap();
+        let stranger = OperationWriter::new(folder.clone(), uid + 1);
+        assert!(!publish(&stranger, &inventory));
+        assert!(
+            write_collected(&stranger, &read, Edition::Community, &state, false, false).is_ok()
+        );
+        assert!(names_in(&folder).is_empty(), "{:?}", names_in(&folder));
+
+        // A clean folder is written, and says so.
+        assert!(publish(&OperationWriter::new(folder, uid), &inventory));
+    }
+
+    // `--write` reads this machine at `/` only: a read flag or `--json` is
+    // refused before anything is read or written.
+    #[test]
+    fn test_write_takes_no_read_option_and_no_json() {
+        let with = |droplets_dir, sysroot| ReadOptions {
+            droplets_dir,
+            sysroot,
+        };
+        let cases = [
+            (false, with(Some(PathBuf::from("/d")), None)),
+            (false, with(None, Some(PathBuf::from("/r")))),
+            (true, ReadOptions::default()),
+        ];
+        for (json, read) in cases {
+            let error = cmd_inventory(json, &read, true).unwrap_err().to_string();
+            assert!(error.contains("--write"), "{error}");
+        }
+    }
+
+    // The refresh takes no run lock, and the hook alone never asks pacman:
+    // it runs while pacman holds its transaction.
+    #[test]
+    fn test_the_refresh_takes_no_run_lock_and_the_hook_asks_no_pacman() {
+        let source = include_str!("inventory.rs");
+        let code = source.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+        for marker in [
+            "RunLock",
+            "lock_and_resume",
+            "take_lock",
+            "take_state",
+            "resume_run",
+            ".lock(",
+            "Command::new",
+            "curl",
+        ] {
+            assert!(!code.contains(marker), "{marker} in inventory.rs");
+        }
+        assert!(code.contains("let ask_pacman = mode == Refresh::AfterChange;"));
     }
 }
