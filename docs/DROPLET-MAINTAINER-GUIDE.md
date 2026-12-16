@@ -275,6 +275,37 @@ selectors:
   `functional` needs bits `0x01`, `0x02` and `0x08`.
 - The status is read again on every run, never cached.
 
+#### Family Selector (Fingerprint Reader)
+
+```yaml
+selectors:
+  - type: family
+    family: fingerprint          # Required: the only word accepted
+```
+
+- Matches when a USB device of the machine is listed in the fingerprint
+  reader file of the systemd hardware database
+  (`/usr/lib/udev/hwdb.d/60-autosuspend-fingerprint-reader.hwdb`, one
+  `usb:vVVVVpPPPP*` line per reader). Sysfs and this file are read without root, and
+  the result is read again on every run.
+- `family` is required and takes `fingerprint` only. Any other word
+  (`camera`, `graphics`, a typo) fails to load, and so does any unknown
+  field: a wider rule would select almost every machine.
+- A reader missing from the hardware database is not seen, and being in the
+  database does not mean libfprint can drive it. A missing or unreadable
+  database or sysfs means no reader, never an error.
+- This is the `type: family` selector, not the top-level `family:` key
+  above: the key labels the droplet, the selector decides whether it
+  matches. A droplet usually sets both.
+- Inventory: a USB device of the family fingerprint is linked to the
+  droplets with this rule (an `or` is searched), so the droplet names it in
+  `device_ids`. The rule adds nothing to `targets[]`.
+- The rule needs `droplet.yaml` format 2 (`DROPLET_FORMAT`); an engine that
+  reads format 1 skips a version that uses it.
+- To try it on a hand-made tree for `--sysroot`, give the tree the USB device
+  (`sys/bus/usb/devices/<name>/idVendor` and `idProduct`) and the hwdb file
+  under the same root: without the file, no device is a reader.
+
 #### OR Selector (Match Any)
 
 ```yaml

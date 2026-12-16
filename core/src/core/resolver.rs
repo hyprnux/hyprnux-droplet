@@ -699,6 +699,7 @@ mod tests {
                 },
             ],
             acpi_devices: Vec::new(),
+            fingerprint_reader: false,
             dmi: DmiInfo {
                 sys_vendor: "Dell Inc.".to_string(),
                 product_name: "Precision 7560".to_string(),
@@ -995,6 +996,7 @@ mod system_tests {
         Hardware {
             pci_devices: Vec::new(),
             acpi_devices: Vec::new(),
+            fingerprint_reader: false,
             dmi: crate::core::hardware::DmiInfo {
                 sys_vendor: String::new(),
                 product_name: String::new(),
@@ -1303,6 +1305,7 @@ mod layered_tests {
         Hardware {
             pci_devices: Vec::new(),
             acpi_devices: Vec::new(),
+            fingerprint_reader: false,
             dmi: DmiInfo {
                 sys_vendor: String::new(),
                 product_name: String::new(),

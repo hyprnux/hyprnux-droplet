@@ -440,7 +440,7 @@ mod tests {
     #[test]
     fn test_choose_takes_the_selection_and_notes_the_version_passed_over() {
         let newer = VersionEntry {
-            format: 2,
+            format: DROPLET_FORMAT + 1,
             ..entry(3, "m3")
         };
         let cam = droplet("cam", vec![entry(1, "m1"), entry(2, "m2"), newer]);

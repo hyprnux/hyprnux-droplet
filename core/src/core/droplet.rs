@@ -21,7 +21,7 @@ use crate::error::DropletError;
 /// key could not read the file, and only a raised format lets it skip the
 /// version first. The test `test_droplet_keys_match_the_format` fails when
 /// the keys the structs accept stop matching its list for the current format.
-pub const DROPLET_FORMAT: u32 = 1;
+pub const DROPLET_FORMAT: u32 = 2;
 
 /// Most patches per droplet: its one `40-droplet-<name>.lua`.
 pub const MAX_PATCHES: usize = 1;
@@ -374,14 +374,16 @@ mod tests {
         keys
     }
 
-    // The keys of `droplet.yaml` are those of format 1. A key added without
+    // The keys of `droplet.yaml` are those of format 2. A key added without
     // raising `DROPLET_FORMAT` fails here, because an older engine would then
     // refuse the whole file instead of skipping its version; raising the
     // format fails the first line, and the list of the new format is then
     // written beside this one, keeping this one for the engines that read it.
+    // Format 2 added the `family` selector rule, which these lists do not
+    // reach: no block of the file gained a key, so the lists match format 1.
     #[test]
     fn test_droplet_keys_match_the_format() {
-        assert_eq!(DROPLET_FORMAT, 1, "write the key lists of the new format");
+        assert_eq!(DROPLET_FORMAT, 2, "write the key lists of the new format");
         let cases: [(&str, &str, &[&str]); 7] = [
             (
                 "the top level",

@@ -3,6 +3,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
 
+use super::devices;
 use super::types::{AcpiHid, PciClass, PciDeviceId, PciVendorId};
 use crate::error::DropletError;
 
@@ -32,6 +33,11 @@ pub struct Hardware {
     /// `_STA` status is never stored in the state file.
     #[serde(default)]
     pub acpi_devices: Vec<AcpiDevice>,
+    /// True when a USB device is listed in the fingerprint reader file of
+    /// systemd's hardware database. Read again by each command, never stored
+    /// in the state file; an older file without the key reads as `false`.
+    #[serde(default)]
+    pub fingerprint_reader: bool,
     pub dmi: DmiInfo,
     pub cpu: CpuInfo,
 }
@@ -102,6 +108,7 @@ impl Hardware {
         Ok(Self {
             pci_devices: detect_pci_devices(root)?,
             acpi_devices: detect_acpi_devices(root)?,
+            fingerprint_reader: devices::has_fingerprint_reader(root),
             dmi: detect_dmi_info(root)?,
             cpu: detect_cpu_info(root)?,
         })
@@ -537,5 +544,82 @@ mod acpi_tests {
         fs::write(dir.join("status"), "0\n").unwrap();
         let second = Hardware::detect_from(tmp.path()).unwrap();
         assert_eq!(statuses(&second, "OVTI08F4"), vec![Some(0)]);
+    }
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    const HWDB: &str = "usr/lib/udev/hwdb.d/60-autosuspend-fingerprint-reader.hwdb";
+
+    fn usb_device(root: &Path, name: &str, vendor: &str, product: &str) {
+        let dir = root.join("sys/bus/usb/devices").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("idVendor"), format!("{vendor}\n")).unwrap();
+        fs::write(dir.join("idProduct"), format!("{product}\n")).unwrap();
+    }
+
+    fn hwdb(root: &Path, text: &str) {
+        let path = root.join(HWDB);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn test_listed_usb_device_is_a_reader() {
+        let tmp = TempDir::new().unwrap();
+        usb_device(tmp.path(), "1-3", "27c6", "634c");
+        hwdb(
+            tmp.path(),
+            "# Supported by libfprint\nusb:v06CBp00BD*\n ID_AUTOSUSPEND=1\n\n\
+             usb:v27C6p634C*\n ID_AUTOSUSPEND=1\n",
+        );
+
+        let hw = Hardware::detect_from(tmp.path()).unwrap();
+        assert!(hw.fingerprint_reader);
+    }
+
+    #[test]
+    fn test_unlisted_usb_device_is_not_a_reader() {
+        let tmp = TempDir::new().unwrap();
+        usb_device(tmp.path(), "1-4", "1234", "abcd");
+        hwdb(tmp.path(), "usb:v27C6p634C*\n ID_AUTOSUSPEND=1\n");
+
+        let hw = Hardware::detect_from(tmp.path()).unwrap();
+        assert!(!hw.fingerprint_reader);
+    }
+
+    #[test]
+    fn test_listed_reader_that_is_not_plugged_in_is_not_found() {
+        let tmp = TempDir::new().unwrap();
+        hwdb(tmp.path(), "usb:v27C6p634C*\n ID_AUTOSUSPEND=1\n");
+
+        let hw = Hardware::detect_from(tmp.path()).unwrap();
+        assert!(!hw.fingerprint_reader);
+    }
+
+    #[test]
+    fn test_missing_hwdb_or_sysfs_is_no_reader_and_no_error() {
+        let tmp = TempDir::new().unwrap();
+        usb_device(tmp.path(), "1-3", "27c6", "634c");
+        let hw = Hardware::detect_from(tmp.path()).unwrap();
+        assert!(!hw.fingerprint_reader);
+
+        let empty = TempDir::new().unwrap();
+        let hw = Hardware::detect_from(empty.path()).unwrap();
+        assert!(!hw.fingerprint_reader);
+    }
+
+    // A hardware record written before the key existed still loads.
+    #[test]
+    fn test_hardware_without_the_key_deserializes() {
+        let tmp = TempDir::new().unwrap();
+        let hw = Hardware::detect_from(tmp.path()).unwrap();
+        let mut value = serde_json::to_value(&hw).unwrap();
+        value.as_object_mut().unwrap().remove("fingerprint_reader");
+        let back: Hardware = serde_json::from_value(value).unwrap();
+        assert!(!back.fingerprint_reader);
     }
 }

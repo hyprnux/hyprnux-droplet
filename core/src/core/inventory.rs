@@ -460,8 +460,9 @@ pub struct Target {
     pub id: String,
 }
 
-/// The kinds of selector leaf that name hardware. A CPU leaf names none and
-/// is left out.
+/// The kinds of selector leaf that name hardware. A CPU leaf and a family
+/// leaf name none and are left out: the contract has no fallback value for
+/// a new kind, so a family leaf links a device through `device_ids` instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetKind {
@@ -963,10 +964,11 @@ fn leaves<'a>(selector: &'a Selector, out: &mut Vec<&'a Selector>) {
     }
 }
 
-/// The hardware a droplet looks for. A negated PCI leaf and a CPU leaf name
-/// no hardware and are left out. A PCI leaf with a device is `vendor:device`;
-/// with only a class it is `pci_class` as `vendor:class`; with neither, the
-/// vendor alone. A DMI leaf gives one target for each text it sets.
+/// The hardware a droplet looks for. A negated PCI leaf, a CPU leaf and a
+/// family leaf name no hardware and are left out. A PCI leaf with a device is
+/// `vendor:device`; with only a class it is `pci_class` as `vendor:class`;
+/// with neither, the vendor alone. A DMI leaf gives one target for each text
+/// it sets.
 fn targets(droplet: &Droplet) -> Vec<Target> {
     let mut found = Vec::new();
     for selector in &droplet.selectors {
@@ -975,7 +977,10 @@ fn targets(droplet: &Droplet) -> Vec<Target> {
     let mut targets = Vec::new();
     for leaf in found {
         match leaf {
-            Selector::Pci { not: true, .. } | Selector::Cpu { .. } | Selector::Or { .. } => {}
+            Selector::Pci { not: true, .. }
+            | Selector::Cpu { .. }
+            | Selector::Or { .. }
+            | Selector::Family(_) => {}
             Selector::Pci {
                 vendor,
                 device: Some(device),
@@ -1039,7 +1044,23 @@ fn pci_leaf_matches(selector: &Selector, ids: &PciIds) -> bool {
                     .is_none_or(|c| ids.class.starts_with(c.as_str()))
         }
         Selector::Or { or } => or.iter().any(|inner| pci_leaf_matches(inner, ids)),
-        Selector::Dmi { .. } | Selector::Cpu { .. } | Selector::Acpi(_) => false,
+        Selector::Dmi { .. } | Selector::Cpu { .. } | Selector::Acpi(_) | Selector::Family(_) => {
+            false
+        }
+    }
+}
+
+/// Whether a family leaf of `selector` (an `or` is searched) names this one
+/// scanned device: a USB device the scan put in that family.
+fn family_leaf_matches(selector: &Selector, device: &ScannedDevice) -> bool {
+    match selector {
+        Selector::Family(rule) => {
+            device.bus == Bus::Usb && device.class_family == Some(rule.family.family())
+        }
+        Selector::Or { or } => or.iter().any(|inner| family_leaf_matches(inner, device)),
+        Selector::Pci { .. } | Selector::Dmi { .. } | Selector::Cpu { .. } | Selector::Acpi(_) => {
+            false
+        }
     }
 }
 
@@ -1098,8 +1119,9 @@ fn device_state(chosen: Option<DropletState>, has_driver: bool) -> DeviceState {
 /// with a PCI leaf that matches it and a family that agrees with the class
 /// table ([`families_agree`]); a device outside the six families that no
 /// droplet claims is left out. A droplet's family names a device the class
-/// table does not know. A USB device is never linked: the engine has no USB
-/// selector.
+/// table does not know. A USB device is linked only to the droplets with a
+/// `type: family` leaf that names its family (a fingerprint reader); any
+/// other USB device, a camera included, is linked to nothing.
 fn scanned_builds(scan: &DeviceScan, entries: &[Entry<'_>]) -> Vec<DeviceBuild> {
     let mut builds = Vec::new();
     for device in &scan.devices {
@@ -1115,7 +1137,15 @@ fn scanned_builds(scan: &DeviceScan, entries: &[Entry<'_>]) -> Vec<DeviceBuild> 
                 })
                 .map(|(index, _)| index)
                 .collect(),
-            None => Vec::new(),
+            None => entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    e.droplet
+                        .is_some_and(|d| d.selectors.iter().any(|s| family_leaf_matches(s, device)))
+                })
+                .map(|(index, _)| index)
+                .collect(),
         };
         let chosen = strongest(entries, &linked).map(|index| &entries[index].row);
         if let Some(row) = scanned_row(device, chosen) {
@@ -1343,6 +1373,7 @@ mod tests {
                 })
                 .collect(),
             acpi_devices: Vec::new(),
+            fingerprint_reader: false,
             dmi: DmiInfo {
                 sys_vendor: "Example Vendor".to_string(),
                 product_name: "21XX0000".to_string(),
@@ -2201,7 +2232,7 @@ mod tests {
     }
 
     #[test]
-    fn test_usb_device_is_never_linked_and_keeps_its_family() {
+    fn test_usb_device_without_a_family_droplet_is_not_linked_and_keeps_its_family() {
         let discovery = discovery(vec![pci_droplet("cam", "7d19", "family: camera\n")]);
         let scan = DeviceScan {
             devices: vec![
@@ -2241,6 +2272,122 @@ mod tests {
             DeviceState::Unsupported
         );
         assert!(droplet_row(&inventory, "cam").device_ids.is_empty());
+    }
+
+    fn usb_scan(id: &str, hw_id: &str, driver: Option<&str>, family: Family) -> ScannedDevice {
+        ScannedDevice {
+            id: format!("usb:{id}"),
+            bus: Bus::Usb,
+            hw_id: hw_id.to_string(),
+            name: format!("Device {hw_id}"),
+            driver: driver.map(str::to_string),
+            class_family: Some(family),
+            pci: None,
+        }
+    }
+
+    fn reader_droplet(selectors: &str) -> Droplet {
+        droplet("reader", &format!("family: fingerprint\n{selectors}"))
+    }
+
+    fn reader_machine() -> Hardware {
+        let mut hardware = pci_hardware(&[]);
+        hardware.fingerprint_reader = true;
+        hardware
+    }
+
+    fn reader_scan() -> DeviceScan {
+        DeviceScan {
+            devices: vec![
+                usb_scan("3-4", "27c6:634c", Some("libfprint"), Family::Fingerprint),
+                usb_scan("3-5", "0bda:5678", Some("uvcvideo"), Family::Camera),
+            ],
+        }
+    }
+
+    const FAMILY_RULE: &str = "selectors:\n  - type: family\n    family: fingerprint\n";
+
+    #[test]
+    fn test_reader_is_linked_to_the_family_droplet() {
+        let discovery = discovery(vec![reader_droplet(FAMILY_RULE)]);
+        let inventory = run(
+            &reader_machine(),
+            &reader_scan(),
+            &discovery,
+            &facts(&[]),
+            &State::new(),
+        );
+
+        let row = droplet_row(&inventory, "reader");
+        assert_eq!(row.state, DropletState::Available);
+        assert_eq!(row.device_ids, ["usb:3-4"]);
+        assert!(row.targets.is_empty());
+
+        let reader = device_row(&inventory, "usb:3-4");
+        assert_eq!(reader.state, DeviceState::Available);
+        assert_eq!(reader.droplet.as_deref(), Some("reader"));
+        assert_eq!(reader.droplet_state, Some(DropletState::Available));
+
+        // A USB camera is linked to nothing.
+        let camera = device_row(&inventory, "usb:3-5");
+        assert_eq!(camera.state, DeviceState::KernelDriver);
+        assert_eq!(camera.droplet, None);
+    }
+
+    #[test]
+    fn test_applied_family_droplet_makes_its_reader_applied() {
+        let discovery = discovery(vec![reader_droplet(FAMILY_RULE)]);
+        let state = state_with(vec![record("reader", DropletStatus::Applied)]);
+        let inventory = run(
+            &reader_machine(),
+            &reader_scan(),
+            &discovery,
+            &facts(&["fprintd"]),
+            &state,
+        );
+
+        let reader = device_row(&inventory, "usb:3-4");
+        assert_eq!(reader.state, DeviceState::Applied);
+        assert_eq!(reader.droplet_state, Some(DropletState::Applied));
+        assert_eq!(droplet_row(&inventory, "reader").device_ids, ["usb:3-4"]);
+    }
+
+    #[test]
+    fn test_family_leaf_inside_or_links_the_reader() {
+        let discovery = discovery(vec![reader_droplet(
+            "selectors:\n  - type: or\n    or:\n      - type: pci\n        vendor: \"10de\"\n      - type: family\n        family: fingerprint\n",
+        )]);
+        let inventory = run(
+            &reader_machine(),
+            &reader_scan(),
+            &discovery,
+            &facts(&[]),
+            &State::new(),
+        );
+
+        let row = droplet_row(&inventory, "reader");
+        assert_eq!(row.device_ids, ["usb:3-4"]);
+        assert_eq!(row.targets.len(), 1, "only the PCI leaf names hardware");
+    }
+
+    #[test]
+    fn test_family_droplet_without_a_reader_has_no_row_and_no_link() {
+        let discovery = discovery(vec![reader_droplet(FAMILY_RULE)]);
+        let scan = DeviceScan {
+            devices: vec![usb_scan("3-5", "0bda:5678", None, Family::Camera)],
+        };
+        let inventory = run(
+            &pci_hardware(&[]),
+            &scan,
+            &discovery,
+            &facts(&[]),
+            &State::new(),
+        );
+        assert!(inventory.droplets.is_empty());
+        assert_eq!(
+            device_row(&inventory, "usb:3-5").state,
+            DeviceState::Unsupported
+        );
     }
 
     #[test]

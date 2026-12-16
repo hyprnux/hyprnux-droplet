@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use super::family::Family;
 use super::hardware::Hardware;
 use super::types::{AcpiHid, PciClass, PciDeviceId, PciVendorId};
 
@@ -43,6 +44,45 @@ pub enum Selector {
     Or { or: Vec<Selector> },
     #[serde(rename = "acpi")]
     Acpi(AcpiSelector),
+    #[serde(rename = "family")]
+    Family(FamilySelector),
+}
+
+/// `type: family`: true when the machine has a device of this family that
+/// the hardware scan can name. Unknown fields are refused, and `family` is
+/// required.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FamilySelector {
+    pub family: SelectorFamily,
+}
+
+/// The families the `family` rule accepts: one word, `fingerprint`. A
+/// fingerprint reader is the only device the machine lists by its own table
+/// of readers, so the rule takes no other family: `graphics` or `camera`
+/// would select almost every machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SelectorFamily {
+    /// A USB fingerprint reader listed in the hardware database of systemd.
+    Fingerprint,
+}
+
+impl SelectorFamily {
+    /// The family of the inventory this word stands for.
+    pub const fn family(self) -> Family {
+        match self {
+            SelectorFamily::Fingerprint => Family::Fingerprint,
+        }
+    }
+}
+
+impl FamilySelector {
+    pub fn matches(&self, hardware: &Hardware) -> bool {
+        match self.family {
+            SelectorFamily::Fingerprint => hardware.fingerprint_reader,
+        }
+    }
 }
 
 /// `type: acpi`: true when one node of `/sys/bus/acpi/devices` has exactly
@@ -138,6 +178,7 @@ impl Selector {
                 .acpi_devices
                 .iter()
                 .any(|d| d.hid == acpi.hid && acpi.status.accepts(d.status)),
+            Selector::Family(family) => family.matches(hardware),
         }
     }
 
@@ -196,6 +237,7 @@ mod tests {
                 },
             ],
             acpi_devices: Vec::new(),
+            fingerprint_reader: false,
             dmi: DmiInfo {
                 sys_vendor: "Dell Inc.".to_string(),
                 product_name: "Precision 7560".to_string(),
@@ -461,6 +503,133 @@ selectors:
         let result =
             resolver::resolve(&droplets, &no_pci, crate::core::edition::Edition::Community)
                 .unwrap();
+        assert!(result.to_apply.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod family_tests {
+    use super::*;
+    use crate::core::droplet::Droplet;
+    use crate::core::hardware::{CpuInfo, DmiInfo};
+    use crate::core::resolver;
+
+    fn machine(fingerprint_reader: bool) -> Hardware {
+        Hardware {
+            pci_devices: Vec::new(),
+            acpi_devices: Vec::new(),
+            fingerprint_reader,
+            dmi: DmiInfo {
+                sys_vendor: String::new(),
+                product_name: String::new(),
+                product_version: String::new(),
+                product_family: String::new(),
+                bios_version: String::new(),
+            },
+            cpu: CpuInfo {
+                vendor_id: String::new(),
+                family: 0,
+                model: 0,
+                model_name: String::new(),
+            },
+        }
+    }
+
+    fn fingerprint() -> Selector {
+        Selector::Family(FamilySelector {
+            family: SelectorFamily::Fingerprint,
+        })
+    }
+
+    #[test]
+    fn test_family_yaml_is_read() {
+        let selector: Selector =
+            serde_yaml::from_str("type: family\nfamily: fingerprint\n").unwrap();
+        assert_eq!(selector, fingerprint());
+        assert_eq!(SelectorFamily::Fingerprint.family(), Family::Fingerprint);
+    }
+
+    #[test]
+    fn test_family_yaml_round_trip() {
+        let yaml = serde_yaml::to_string(&fingerprint()).unwrap();
+        assert!(yaml.contains("type: family"), "{yaml}");
+        assert!(yaml.contains("family: fingerprint"), "{yaml}");
+        let back: Selector = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(back, fingerprint());
+    }
+
+    #[test]
+    fn test_family_yaml_refuses_unknown_field_and_missing_family() {
+        for yaml in [
+            "type: family\nfamily: fingerprint\nvendor: \"27c6\"\n",
+            "type: family\nfamily: fingerprint\nnot: true\n",
+            "type: family\n",
+            "type: family\nvendor: \"27c6\"\n",
+        ] {
+            assert!(
+                serde_yaml::from_str::<Selector>(yaml).is_err(),
+                "{yaml:?} should be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn test_family_yaml_accepts_only_fingerprint() {
+        for word in ["camera", "infrared", "graphics", "wifi", "audio", "scanner"] {
+            let yaml = format!("type: family\nfamily: {word}\n");
+            assert!(
+                serde_yaml::from_str::<Selector>(&yaml).is_err(),
+                "family: {word} should be refused"
+            );
+        }
+        for word in ["Fingerprint", "\"\"", "[fingerprint]"] {
+            let yaml = format!("type: family\nfamily: {word}\n");
+            assert!(
+                serde_yaml::from_str::<Selector>(&yaml).is_err(),
+                "family: {word} should be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn test_family_matches_only_with_a_reader() {
+        assert!(fingerprint().matches(&machine(true)));
+        assert!(!fingerprint().matches(&machine(false)));
+    }
+
+    #[test]
+    fn test_family_inside_or() {
+        let yaml = r#"
+type: or
+or:
+  - type: pci
+    vendor: "10de"
+  - type: family
+    family: fingerprint
+"#;
+        let selector: Selector = serde_yaml::from_str(yaml).unwrap();
+        assert!(selector.matches(&machine(true)));
+        assert!(!selector.matches(&machine(false)));
+    }
+
+    #[test]
+    fn test_family_in_a_droplet_file_loads() {
+        let yaml = r#"
+name: reader-test
+version: 1
+description: "Test"
+selectors:
+  - type: family
+    family: fingerprint
+"#;
+        let droplet: Droplet = serde_yaml::from_str(yaml).unwrap();
+        droplet.validate().unwrap();
+        let droplets = [droplet];
+        let edition = crate::core::edition::Edition::Community;
+
+        let result = resolver::resolve(&droplets, &machine(true), edition).unwrap();
+        assert_eq!(result.to_apply.len(), 1);
+        let result = resolver::resolve(&droplets, &machine(false), edition).unwrap();
         assert!(result.to_apply.is_empty());
     }
 }

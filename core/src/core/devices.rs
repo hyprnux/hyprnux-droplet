@@ -113,6 +113,15 @@ pub fn scan(root: &Path) -> DeviceScan {
     DeviceScan { devices }
 }
 
+/// True when one USB device under `root` is listed in the fingerprint reader
+/// file of systemd's hardware database. The same rule as the inventory rows:
+/// a missing folder or file gives `false`, never an error.
+pub fn has_fingerprint_reader(root: &Path) -> bool {
+    scan_usb(root)
+        .iter()
+        .any(|d| d.class_family == Some(Family::Fingerprint))
+}
+
 /// One PCI device read from sysfs, before its name is looked up.
 struct PciRow {
     slot: String,

@@ -259,8 +259,9 @@ Which devices are listed:
   is linked to it.
 - USB devices: a UVC camera is `camera`, or `infrared` when its product text
   contains `infrared` or the word `IR` (a best-effort guess); a reader listed
-  in the fingerprint database of systemd-udev is `fingerprint`. A USB device is
-  never linked to a droplet, since droplets have no USB selector.
+  in the fingerprint database of systemd-udev is `fingerprint`. A USB device
+  is linked to a droplet only through a `type: family` selector (below); a USB
+  camera is never linked.
 - ACPI nodes: one row for each hardware id that an ACPI selector of a `camera`
   or `infrared` droplet matches on this machine, when that droplet is linked
   to no PCI device. A camera droplet shown on its imaging unit adds no ACPI
@@ -273,6 +274,12 @@ matches that device alone, an `or` being searched, and its family agrees with
 the device class: when both are known they must be equal. The infrared
 sensor's droplet also selects the imaging unit by its PCI id, but that unit is
 the colour camera's; the infrared droplet gets the sensor's ACPI row instead.
+
+A USB fingerprint reader is linked to every droplet with a selector
+`type: family, family: fingerprint` (an `or` being searched), whatever the
+family key of that droplet says. The device state follows the same rules as
+for a PCI device: `applied`, `available`, then `kernel_driver` (the reader
+reports `libfprint`).
 
 ### `droplets[]`
 
@@ -370,8 +377,10 @@ are present, the most serious wins.
 `pci` with `id` `vendor:device` (or the vendor alone when the selector has no
 device), `pci_class` with `id` `vendor:class`, `acpi` with the hardware id, or
 `dmi` with the text as written in the droplet file (one entry for each DMI text
-the selector sets). A negated PCI selector and a CPU selector name no hardware
-and are left out.
+the selector sets). A negated PCI selector, a CPU selector and a `family`
+selector name no hardware and are left out: `kind` has no fallback value in
+this contract, so a new value would raise `schema`. A `family` selector links
+a device through `device_ids` instead.
 
 `changes` is what the state recorded for a `partial` or `applied` droplet
 (packages the install added, whole files, patch files), and for any other

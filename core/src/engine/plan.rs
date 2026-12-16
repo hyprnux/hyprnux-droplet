@@ -1218,6 +1218,7 @@ mod tests {
         Hardware {
             pci_devices: Vec::new(),
             acpi_devices: Vec::new(),
+            fingerprint_reader: false,
             dmi: DmiInfo {
                 sys_vendor: String::new(),
                 product_name: String::new(),

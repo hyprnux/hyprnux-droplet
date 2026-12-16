@@ -498,6 +498,7 @@ mod tests {
         let hw = Hardware {
             pci_devices: Vec::new(),
             acpi_devices: Vec::new(),
+            fingerprint_reader: false,
             dmi: DmiInfo {
                 sys_vendor: "Example Vendor".to_string(),
                 product_name: "Example Product 1".to_string(),
