@@ -90,6 +90,28 @@ The golden file of `inventory --json` is rewritten only after a reviewed change 
 HYPRNUX_BLESS_INVENTORY=1 cargo test -p hyprnux-droplet test_inventory_matches_golden_file
 ```
 
+## Settings pages and their provider
+
+The package ships two pages of the Hyprnux Settings app, under System > Hardware > Droplets: "Detected hardware" and "Compatible". They are data and one small program, and Settings receives no code for them.
+
+| Path | What it is |
+|------|------------|
+| `settings/settings.d/droplets-detected.json`, `droplets-compatible.json` | The two page manifests |
+| `settings/settings.d/locales/en.json`, `fr.json` | Their texts, and one sentence for each shipped droplet (`droplet.about.<name>`) |
+| `settings/provider/` | The live provider (`live@1`), a crate of its own with its own `[workspace]`, never a member of the root workspace |
+| `settings/settings-helper`, `polkit/org.hyprnux.droplet.apply.policy` | The privileged helper the install, remove and undo buttons run through `pkexec` |
+
+The provider is installed as `/usr/lib/hyprnux-droplet/settings-provider`. Settings starts it as the person, in its sandbox, which grants it read access to one folder, `/run/org.hyprnux.droplet`, and nothing else. It reads `inventory.json` (1 MiB at most) and `operation.json` (64 KiB at most) there, never follows a link, and turns them into the rows of the pages. A file that is missing, too large, a link, of another `schema` or of another shape reads as "the hardware could not be read"; a word the program does not know in a closed list of `docs/SETTINGS-CONTRACT.md` takes the fallback that document gives. It runs nothing and writes nothing: its only action, `copy-report`, hands Settings one line of data to copy. The buttons are declared actions of the page, run by Settings through the helper once the person confirmed.
+
+The pages carry a zero `sha256` for the provider; the recipe fills it from the installed binary. Cargo.lock of `settings/provider/` is generated with the rest of the build, not edited by hand.
+
+```bash
+cd settings/provider
+cargo test
+```
+
+The tests read the pages and the catalogs next to the crate: every cited key is in both languages, every key the pages bind is one the snapshot gives, and every shipped droplet has its sentence.
+
 ## Development workflow
 
 ```bash

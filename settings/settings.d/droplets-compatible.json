@@ -1,0 +1,240 @@
+{
+  "$schema": "https://docs.hyprnux.org/standard/schema/manifest-v1.schema.json",
+  "schemaVersion": 1,
+  "requires": ["actions@1", "live-source@1", "providers@1"],
+  "app": "org.hyprnux.droplet",
+  "id": "droplets-compatible",
+  "name": "$droplet.compatible.name",
+  "icon": "puzzle-piece",
+  "category": "Hardware",
+  "group": "$droplet.group",
+  "groupIcon": "puzzle-piece",
+  "order": 141,
+  "providers": {
+    "droplets": {
+      "exec": "/usr/lib/hyprnux-droplet/settings-provider",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "protocol": 1,
+      "live": {
+        "access": {
+          "read": ["/run/org.hyprnux.droplet"]
+        }
+      }
+    }
+  },
+  "actions": {
+    "install": {
+      "label": "$droplet.install.label",
+      "inputs": {
+        "name": { "type": "text", "maxLength": 64, "pattern": "[a-z0-9][a-z0-9_-]{0,63}", "from": { "item": "name" } }
+      },
+      "confirm": {
+        "title": "$droplet.install.title",
+        "body": "$droplet.install.body",
+        "confirmLabel": "$droplet.install.confirmLabel"
+      },
+      "run": {
+        "kind": "program",
+        "exec": "/usr/bin/pkexec",
+        "argv": ["--disable-internal-agent", "/usr/lib/hyprnux-droplet/settings-helper", "droplets-v1", "install", "{name}"],
+        "timeout": 300
+      },
+      "results": {
+        "2": "$droplet.error.failed",
+        "3": "$droplet.error.failed",
+        "4": "$droplet.error.failed",
+        "5": "$droplet.result.busy",
+        "6": "$droplet.error.failed",
+        "7": "$droplet.error.failed"
+      }
+    },
+    "retry": {
+      "label": "$droplet.retry.label",
+      "inputs": {
+        "name": { "type": "text", "maxLength": 64, "pattern": "[a-z0-9][a-z0-9_-]{0,63}", "from": { "item": "name" } }
+      },
+      "confirm": {
+        "title": "$droplet.install.title",
+        "body": "$droplet.install.body",
+        "confirmLabel": "$droplet.retry.label"
+      },
+      "run": {
+        "kind": "program",
+        "exec": "/usr/bin/pkexec",
+        "argv": ["--disable-internal-agent", "/usr/lib/hyprnux-droplet/settings-helper", "droplets-v1", "install", "{name}"],
+        "timeout": 300
+      },
+      "results": {
+        "2": "$droplet.error.failed",
+        "3": "$droplet.error.failed",
+        "4": "$droplet.error.failed",
+        "5": "$droplet.result.busy",
+        "6": "$droplet.error.failed",
+        "7": "$droplet.error.failed"
+      }
+    },
+    "remove": {
+      "label": "$droplet.remove.label",
+      "destructive": true,
+      "inputs": {
+        "name": { "type": "text", "maxLength": 64, "pattern": "[a-z0-9][a-z0-9_-]{0,63}", "from": { "item": "name" } }
+      },
+      "confirm": {
+        "title": "$droplet.remove.title",
+        "body": "$droplet.remove.body",
+        "confirmLabel": "$droplet.remove.confirmLabel"
+      },
+      "run": {
+        "kind": "program",
+        "exec": "/usr/bin/pkexec",
+        "argv": ["--disable-internal-agent", "/usr/lib/hyprnux-droplet/settings-helper", "droplets-v1", "remove", "{name}"],
+        "timeout": 300
+      },
+      "results": {
+        "2": "$droplet.error.failed",
+        "3": "$droplet.error.failed",
+        "4": "$droplet.error.failed",
+        "5": "$droplet.result.busy",
+        "6": "$droplet.error.failed",
+        "7": "$droplet.error.failed"
+      }
+    },
+    "undo": {
+      "label": "$droplet.undo.label",
+      "destructive": true,
+      "confirm": {
+        "title": "$droplet.undo.label",
+        "body": "$droplet.undo.body",
+        "confirmLabel": "$droplet.undo.confirmLabel"
+      },
+      "run": {
+        "kind": "program",
+        "exec": "/usr/bin/pkexec",
+        "argv": ["--disable-internal-agent", "/usr/lib/hyprnux-droplet/settings-helper", "droplets-v1", "undo"],
+        "timeout": 300
+      },
+      "results": {
+        "2": "$droplet.error.failed",
+        "3": "$droplet.error.failed",
+        "4": "$droplet.error.failed",
+        "5": "$droplet.result.busy",
+        "6": "$droplet.error.failed",
+        "7": "$droplet.error.failed"
+      }
+    }
+  },
+  "sections": [
+    {
+      "id": "droplets",
+      "title": "",
+      "controls": [
+        {
+          "type": "info",
+          "label": "",
+          "variant": "warning",
+          "value": "$droplet.error.unreadable",
+          "condition": {
+            "source": "provider:droplets",
+            "key": "available",
+            "eq": false
+          }
+        },
+        {
+          "type": "progress",
+          "label": "$droplet.progress.label",
+          "source": "provider:droplets",
+          "doneKey": "operation.done",
+          "totalKey": "operation.total",
+          "toneKey": "operation.tone",
+          "messageKey": "operation.step",
+          "messages": {
+            "queued": "$droplet.step.preparing",
+            "planning": "$droplet.step.preparing",
+            "applying": "$droplet.step.applying",
+            "removing": "$droplet.step.removing",
+            "finishing": "$droplet.step.finishing"
+          },
+          "caption": "$droplet.progress.caption",
+          "condition": {
+            "source": "provider:droplets",
+            "key": "operation.running",
+            "eq": true
+          }
+        },
+        {
+          "type": "progress",
+          "label": "",
+          "source": "provider:droplets",
+          "doneKey": "operation.done",
+          "totalKey": "operation.total",
+          "toneKey": "operation.tone",
+          "messageKey": "operation.result",
+          "messages": {
+            "partial": "$droplet.result.partial",
+            "interrupted": "$droplet.result.interrupted",
+            "refused": "$droplet.result.refused",
+            "failed": "$droplet.result.failed",
+            "busy": "$droplet.result.busy"
+          },
+          "condition": {
+            "source": "provider:droplets",
+            "key": "operation.finished",
+            "eq": true
+          }
+        },
+        {
+          "type": "list",
+          "label": "",
+          "source": "provider:droplets",
+          "key": "droplets",
+          "groups": [
+            { "id": "repair", "title": "$droplet.state.partial" },
+            { "id": "applied", "title": "$droplet.groups.applied" },
+            { "id": "available", "title": "$droplet.groups.available" },
+            { "id": "unavailable", "title": "$droplet.groups.unavailable" }
+          ],
+          "itemTag": {
+            "facet": "state",
+            "tags": {
+              "partial": "$droplet.state.partial",
+              "broken": "$droplet.state.broken"
+            }
+          },
+          "itemActions": [
+            { "id": "@retry", "label": "$droplet.retry.label" },
+            { "id": "@install", "label": "$droplet.install.label" },
+            { "id": "@remove", "label": "$droplet.remove.label", "style": "destructive" }
+          ],
+          "emptyText": "$droplet.compatible.empty",
+          "loadingText": "$droplet.compatible.loading",
+          "condition": {
+            "source": "provider:droplets",
+            "key": "available",
+            "eq": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "last-run",
+      "title": "$droplet.sections.lastRun",
+      "condition": {
+        "source": "provider:droplets",
+        "key": "available",
+        "eq": true
+      },
+      "controls": [
+        {
+          "type": "list",
+          "label": "",
+          "source": "provider:droplets",
+          "key": "lastRun",
+          "itemActions": [
+            { "id": "@undo", "label": "$droplet.undo.label", "style": "destructive" }
+          ],
+          "emptyText": "$droplet.undo.none"
+        }
+      ]
+    }
+  ]
+}

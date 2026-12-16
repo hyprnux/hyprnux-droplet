@@ -1,0 +1,119 @@
+{
+  "droplet": {
+    "group": "Droplets",
+    "detected": {
+      "name": "Detected hardware",
+      "sections": {
+        "machine": "This computer",
+        "devices": "Hardware"
+      },
+      "machine": "Model",
+      "loading": "Reading the hardware…",
+      "empty": "No hardware was detected.",
+      "copy": "Copy the report"
+    },
+    "compatible": {
+      "name": "Compatible",
+      "loading": "Reading the droplets…",
+      "empty": "No droplet suits this computer."
+    },
+    "state": {
+      "hw": {
+        "applied": "Droplet applied",
+        "available": "Droplet available",
+        "kernel_driver": "Already supported",
+        "unsupported": "Not supported"
+      },
+      "partial": "Needs repair",
+      "broken": "Not working"
+    },
+    "groups": {
+      "applied": "Applied",
+      "available": "Available",
+      "unavailable": "Unavailable"
+    },
+    "retry": {
+      "label": "Try again"
+    },
+    "install": {
+      "label": "Install",
+      "confirmLabel": "Install",
+      "title": "Install {{name}}",
+      "body": "This droplet adds packages and changes system files."
+    },
+    "remove": {
+      "label": "Remove",
+      "confirmLabel": "Remove",
+      "title": "Remove {{name}}",
+      "body": "What it added is removed, except your own changes."
+    },
+    "sections": {
+      "lastRun": "Undo the last change"
+    },
+    "undo": {
+      "label": "Undo",
+      "confirmLabel": "Undo",
+      "body": "What was added is removed, except your own changes.",
+      "none": "Nothing to undo",
+      "nothing": "No recent change to undo.",
+      "afterRemove": "The last change was a removal."
+    },
+    "lastRun": {
+      "subtitle": "Done on {{date}} at {{time}}"
+    },
+    "reason": {
+      "otherEdition": "Not offered in your edition.",
+      "requiredBy": "Required by {{name}}.",
+      "blockedKernel": "The installed kernel does not fit.",
+      "blockedPackage": "An installed package prevents it.",
+      "blockedOther": "It cannot be checked on this computer.",
+      "conflict": "Two droplets conflict on this computer.",
+      "systemUpdateNeeded": "Update the system first, then try again."
+    },
+    "compat": {
+      "notBuilt": "A driver must be rebuilt for this kernel. Use Try again.",
+      "kernelNotCovered": "This droplet does not support the installed kernel yet.",
+      "kernelTooOld": "Kernel too old. Update the system.",
+      "other": "This droplet has a problem with the installed kernel."
+    },
+    "progress": {
+      "label": "Operation in progress",
+      "caption": "You can close this window, the operation carries on."
+    },
+    "step": {
+      "preparing": "Preparing…",
+      "applying": "Installing…",
+      "removing": "Removing…",
+      "finishing": "Checking the result…"
+    },
+    "result": {
+      "partial": "The operation is incomplete. Use Try again.",
+      "interrupted": "The operation was interrupted.",
+      "refused": "Hyprnux refused this operation.",
+      "failed": "That did not work.",
+      "busy": "An operation is already running. Wait, then try again."
+    },
+    "about": {
+      "camera-hm1092-ir": "Makes the HM1092 infrared camera work.",
+      "camera-ipu6": "Shared setup for the built-in cameras on Intel IPU6.",
+      "camera-ipu6-stack": "Makes the IPU6 camera work with Hyprnux’s camera software.",
+      "camera-libcamera": "Makes the camera of other Intel chips work.",
+      "camera-ov08x40-cvs": "Makes the OV08X40 camera of Intel IPU6 laptops work.",
+      "face-ipu6-hm1092": "Turns on face recognition with the HM1092 infrared camera.",
+      "fingerprint-reader": "Fingerprint reader; your password still works."
+    },
+    "error": {
+      "failed": "The operation failed. Try again in a moment.",
+      "unreadable": "The hardware could not be read."
+    },
+    "copied": "Report copied: {{report}}",
+    "family": {
+      "camera": "Camera",
+      "infrared": "Infrared sensor",
+      "fingerprint": "Fingerprint reader",
+      "graphics": "Graphics card",
+      "wifi": "Wi-Fi",
+      "audio": "Sound"
+    }
+  }
+}

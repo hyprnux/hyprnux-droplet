@@ -1,0 +1,93 @@
+{
+  "$schema": "https://docs.hyprnux.org/standard/schema/manifest-v1.schema.json",
+  "schemaVersion": 1,
+  "requires": ["live-source@1", "providers@1"],
+  "app": "org.hyprnux.droplet",
+  "id": "droplets-detected",
+  "name": "$droplet.detected.name",
+  "icon": "cpu",
+  "category": "Hardware",
+  "group": "$droplet.group",
+  "groupIcon": "puzzle-piece",
+  "order": 140,
+  "providers": {
+    "droplets": {
+      "exec": "/usr/lib/hyprnux-droplet/settings-provider",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "protocol": 1,
+      "live": {
+        "access": {
+          "read": ["/run/org.hyprnux.droplet"]
+        },
+        "actions": {
+          "copy-report": "readOnly"
+        }
+      }
+    }
+  },
+  "sections": [
+    {
+      "id": "machine",
+      "title": "$droplet.detected.sections.machine",
+      "controls": [
+        {
+          "type": "info",
+          "label": "$droplet.detected.machine",
+          "source": "provider:droplets",
+          "key": "machine.model",
+          "condition": {
+            "source": "provider:droplets",
+            "key": "machine.known",
+            "eq": true
+          }
+        },
+        {
+          "type": "info",
+          "label": "",
+          "variant": "warning",
+          "value": "$droplet.error.unreadable",
+          "condition": {
+            "source": "provider:droplets",
+            "key": "available",
+            "eq": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "devices",
+      "title": "$droplet.detected.sections.devices",
+      "condition": {
+        "source": "provider:droplets",
+        "key": "available",
+        "eq": true
+      },
+      "controls": [
+        {
+          "type": "list",
+          "label": "",
+          "source": "provider:droplets",
+          "key": "devices",
+          "itemTag": {
+            "facet": "state",
+            "tags": {
+              "applied": "$droplet.state.hw.applied",
+              "available": "$droplet.state.hw.available",
+              "kernel_driver": "$droplet.state.hw.kernel_driver",
+              "unsupported": "$droplet.state.hw.unsupported"
+            }
+          },
+          "emptyText": "$droplet.detected.empty",
+          "loadingText": "$droplet.detected.loading",
+          "footer": [
+            {
+              "label": "$droplet.detected.copy",
+              "action": "copy-report",
+              "icon": "copy"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

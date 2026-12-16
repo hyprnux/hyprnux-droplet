@@ -1,0 +1,119 @@
+{
+  "droplet": {
+    "group": "Droplets",
+    "detected": {
+      "name": "Matériel détecté",
+      "sections": {
+        "machine": "Cet ordinateur",
+        "devices": "Matériel"
+      },
+      "machine": "Modèle",
+      "loading": "Lecture du matériel…",
+      "empty": "Aucun matériel n’a été détecté.",
+      "copy": "Copier le rapport"
+    },
+    "compatible": {
+      "name": "Compatibles",
+      "loading": "Lecture des droplets…",
+      "empty": "Aucun droplet ne convient à cet ordinateur."
+    },
+    "state": {
+      "hw": {
+        "applied": "Droplet appliqué",
+        "available": "Droplet disponible",
+        "kernel_driver": "Déjà pris en charge",
+        "unsupported": "Non pris en charge"
+      },
+      "partial": "À réparer",
+      "broken": "Ne fonctionne pas"
+    },
+    "groups": {
+      "applied": "Appliqués",
+      "available": "Disponibles",
+      "unavailable": "Indisponibles"
+    },
+    "retry": {
+      "label": "Réessayer"
+    },
+    "install": {
+      "label": "Installer",
+      "confirmLabel": "Installer",
+      "title": "Installer {{name}}",
+      "body": "Ce droplet ajoute des paquets et modifie des fichiers système."
+    },
+    "remove": {
+      "label": "Retirer",
+      "confirmLabel": "Retirer",
+      "title": "Retirer {{name}}",
+      "body": "Ce qu’il a ajouté sera retiré, sauf vos modifications."
+    },
+    "sections": {
+      "lastRun": "Annuler la dernière modification"
+    },
+    "undo": {
+      "label": "Annuler",
+      "confirmLabel": "Annuler",
+      "body": "Ce qui a été ajouté sera retiré, sauf vos modifications.",
+      "none": "Rien à annuler",
+      "nothing": "Aucune modification récente à annuler.",
+      "afterRemove": "Le dernier changement était un retrait."
+    },
+    "lastRun": {
+      "subtitle": "Effectué le {{date}} à {{time}}"
+    },
+    "reason": {
+      "otherEdition": "Non proposé dans votre édition.",
+      "requiredBy": "Requis par {{name}}.",
+      "blockedKernel": "Le noyau installé ne convient pas.",
+      "blockedPackage": "Un paquet installé l’empêche.",
+      "blockedOther": "Vérification impossible sur cet ordinateur.",
+      "conflict": "Deux droplets entrent en conflit sur cet ordinateur.",
+      "systemUpdateNeeded": "Mettez d’abord le système à jour, puis réessayez."
+    },
+    "compat": {
+      "notBuilt": "Un pilote doit être reconstruit pour ce noyau. Utilisez Réessayer.",
+      "kernelNotCovered": "Ce droplet ne prend pas encore en charge le noyau installé.",
+      "kernelTooOld": "Noyau trop ancien. Mettez le système à jour.",
+      "other": "Ce droplet a un problème avec le noyau installé."
+    },
+    "progress": {
+      "label": "Opération en cours",
+      "caption": "Vous pouvez fermer cette fenêtre, l’opération continue."
+    },
+    "step": {
+      "preparing": "Préparation…",
+      "applying": "Installation en cours…",
+      "removing": "Retrait en cours…",
+      "finishing": "Vérification du résultat…"
+    },
+    "result": {
+      "partial": "L’opération est incomplète. Utilisez Réessayer.",
+      "interrupted": "L’opération a été interrompue.",
+      "refused": "Hyprnux a refusé cette opération.",
+      "failed": "Cela n’a pas abouti.",
+      "busy": "Une opération est déjà en cours. Patientez, puis réessayez."
+    },
+    "about": {
+      "camera-hm1092-ir": "Fait fonctionner la caméra infrarouge HM1092.",
+      "camera-ipu6": "Préparation commune aux caméras intégrées Intel IPU6.",
+      "camera-ipu6-stack": "Fait fonctionner la caméra IPU6 avec les logiciels Hyprnux.",
+      "camera-libcamera": "Fait fonctionner la caméra des autres puces Intel.",
+      "camera-ov08x40-cvs": "Fait fonctionner la caméra OV08X40 des portables Intel IPU6.",
+      "face-ipu6-hm1092": "Active la reconnaissance du visage avec la caméra HM1092.",
+      "fingerprint-reader": "Lecteur d’empreinte ; le mot de passe marche toujours."
+    },
+    "error": {
+      "failed": "L’opération a échoué. Réessayez dans un instant.",
+      "unreadable": "Le matériel n’a pas pu être lu."
+    },
+    "copied": "Rapport copié : {{report}}",
+    "family": {
+      "camera": "Caméra",
+      "infrared": "Capteur infrarouge",
+      "fingerprint": "Lecteur d’empreinte",
+      "graphics": "Carte graphique",
+      "wifi": "Wi-Fi",
+      "audio": "Son"
+    }
+  }
+}
