@@ -356,11 +356,11 @@ it can boot:
 
 | Code | Meaning | Repairable |
 |------|---------|------------|
-| `module_not_built` | A bootable kernel of the series the droplet's DKMS package builds for has no copy of a module of the droplet: the build failed or has not run. | Yes |
+| `module_not_built` | A bootable kernel of the series the droplet's DKMS package builds for has no DKMS copy of a module of the droplet (a copy outside the kernel tree, or one the DKMS records show it installed inside): the build failed or has not run. | Yes |
 | `kernel_series_not_covered` | No bootable kernel is of that series: the kernel moved on and only a new version of the DKMS package can follow. | No |
 | `kernel_too_old` | No bootable kernel is at least the droplet's `conditions.kernel.min`. | No |
 | `no_boot_kernel`, `kernels_unreadable`, `module_index_unreadable` | The kernels, or the module index of one, cannot be found or read. | No |
-| `module_masked`, `module_missing`, `external_module` | A module the droplet needs resolves outside the kernel tree, is missing, or has a copy outside the kernel tree. | No |
+| `module_masked`, `module_missing`, `external_module` | A module the droplet needs resolves to a DKMS copy, is missing, or has a DKMS copy (outside the kernel tree, or recorded by DKMS inside it). | No |
 
 Only `module_not_built` is repairable. Retry means `op install <name>` with
 the name of the droplet, as for a `partial` droplet: no new command. For a
