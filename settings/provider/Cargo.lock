@@ -52,6 +52,7 @@ name = "hyprnux-droplet-settings-provider"
 version = "0.1.0"
 dependencies = [
  "hyprnux-settings-provider",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",

@@ -48,6 +48,15 @@ fn plain(text: &str, max: usize) -> Option<String> {
     }
 }
 
+/// `text` cut to at most `max` bytes, on a character boundary.
+fn cut_bytes(text: &str, max: usize) -> String {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].trim_end().to_string()
+}
+
 /// The devices the report lists first: the ones nothing handles yet, and
 /// the ones a droplet could take.
 fn first(state: DeviceState) -> bool {
@@ -73,7 +82,13 @@ pub fn build(inventory: &Inventory) -> String {
         word @ ("community" | "pro" | "enterprise") => word,
         _ => "unknown",
     };
-    let mut line = format!("Hardware: {vendor} {model} {edition}");
+    // The whole line holds in MAX_BYTES, whatever the firmware says: the
+    // maker and the model share what the fixed words leave.
+    let head = "Hardware: ";
+    let room = MAX_BYTES - head.len() - " ".len() - " ".len() - edition.len();
+    let vendor = cut_bytes(&vendor, room / 2);
+    let model = cut_bytes(&model, room - vendor.len());
+    let mut line = format!("{head}{vendor} {model} {edition}");
 
     let mut items: Vec<String> = Vec::new();
     for want_first in [true, false] {
@@ -168,6 +183,19 @@ mod tests {
         let hidden: usize = plus.parse().unwrap();
         let shown = report.matches("camera available").count();
         assert_eq!(shown + hidden, 60, "{report}");
+    }
+
+    #[test]
+    fn a_long_maker_and_model_still_leave_the_line_within_the_bound() {
+        let wide = "\u{1d400}".repeat(200);
+        let report = build(&inventory(&json!({
+            "schema": 1, "edition": "enterprise",
+            "machine": {"vendor": wide, "model": wide},
+            "devices": [{"id": "a", "family": "audio", "hw_id": "8086:0001", "state": "applied"}]
+        })));
+        assert!(report.len() <= MAX_BYTES, "{}", report.len());
+        assert!(report.starts_with("Hardware: "));
+        assert!(std::str::from_utf8(report.as_bytes()).is_ok());
     }
 
     #[test]

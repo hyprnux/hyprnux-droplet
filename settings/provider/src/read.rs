@@ -9,9 +9,9 @@
 //! account but the person's reads as nobody, so root's files cannot be told
 //! by their owner there.
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 /// The folder root writes the files to: the one folder the pages let the
@@ -41,6 +41,21 @@ pub enum Refused {
     Unreadable,
 }
 
+/// `path` opened for reading, never blocking and never through a link: a
+/// pipe in place of the file opens at once (and is refused after), and a
+/// link swapped in after the look is refused by the open itself.
+fn open_plain(path: &Path) -> Result<File, Refused> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|fault| match fault.raw_os_error() {
+            Some(code) if code == libc::ELOOP => Refused::NotRegular,
+            _ if fault.kind() == ErrorKind::NotFound => Refused::Missing,
+            _ => Refused::Unreadable,
+        })
+}
+
 /// The bytes of the regular file `name` of `dir`, at most `max` of them.
 pub fn read_file(dir: &Path, name: &str, max: u64) -> Result<Vec<u8>, Refused> {
     let path = dir.join(name);
@@ -57,7 +72,7 @@ pub fn read_file(dir: &Path, name: &str, max: u64) -> Result<Vec<u8>, Refused> {
     if before.len() > max {
         return Err(Refused::TooLarge);
     }
-    let file = File::open(&path).map_err(|_| Refused::Unreadable)?;
+    let file = open_plain(&path)?;
     let after = file.metadata().map_err(|_| Refused::Unreadable)?;
     // The file opened is the one looked at: nothing was swapped between.
     if !after.is_file() || after.dev() != before.dev() || after.ino() != before.ino() {
@@ -117,6 +132,16 @@ mod tests {
             read_file(dir.path(), "a.json", 64),
             Err(Refused::NotRegular)
         );
+    }
+
+    #[test]
+    fn a_link_is_refused_by_the_open_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("real.json"), b"{}").unwrap();
+        let link = dir.path().join("a.json");
+        std::os::unix::fs::symlink(dir.path().join("real.json"), &link).unwrap();
+        assert_eq!(open_plain(&link).err(), Some(Refused::NotRegular));
+        assert!(open_plain(&dir.path().join("real.json")).is_ok());
     }
 
     #[test]
