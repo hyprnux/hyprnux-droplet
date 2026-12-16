@@ -1,0 +1,40 @@
+[package]
+name = "hyprnux-droplet-settings-provider"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Hyprnux Team"]
+description = "The live provider (live@1) of the Droplets pages of Settings: shows what root wrote in /run/org.hyprnux.droplet, runs no action"
+publish = false
+
+# Its own workspace root: a program of its own, never a member of the
+# workspace of the engine. It is installed by the package as
+# /usr/lib/hyprnux-droplet/settings-provider, the program the pages
+# (settings/settings.d/droplets-*.json) name by path and hash. Settings runs
+# it as the person, in its sandbox, with read access to one folder only
+# (/run/org.hyprnux.droplet). It needs nothing of the engine's crates and
+# nothing from Settings: the package works with no Settings installed, and
+# this program is not run without it.
+[workspace]
+
+[[bin]]
+name = "settings-provider"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0", default-features = false, features = ["std"] }
+# The live@1 server of the settings standard: hello, snapshot, invoke.
+hyprnux-settings-provider = { git = "https://github.com/hyprnux/hyprnux-toolkit", tag = "v1.3.0" }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# The pages name this binary by its SHA-256, taken in package() from what
+# build() made, so it is stripped here and the package keeps makepkg from
+# stripping it afterwards.
+[profile.release]
+strip = true
