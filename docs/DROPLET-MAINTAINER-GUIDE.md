@@ -100,7 +100,8 @@ there and never hides the system copy.
 
 **Reading another tree:** `--droplets-dir <DIR>` reads only that folder
 (handy to validate a droplet before packaging it); `--sysroot <DIR>` reads
-hardware, system droplets and `repos.yaml` under DIR.
+hardware, system droplets, `repos.yaml`, the kernel modules and the DKMS
+tree (`var/lib/dkms`) under DIR.
 
 Only system droplets are installed: the real `install` reads a
 payload (a patch `file:` or a `files:` `source`) from the folder its
@@ -373,10 +374,12 @@ kernel:
   kernels that meet it.
 - `modules_in_tree`: each module must be in `modules.builtin`, or under
   `kernel/` in `modules.dep`. A copy anywhere else (`updates/dkms/`,
-  `extra/`) blocks the droplet (`ModuleMasked`, with a remedy); a module
-  found nowhere blocks it too (`ModuleMissing`).
-- `modules_not_external`: no copy of the module outside `kernel/` in
-  `modules.dep` (`ExternalModule`).
+  `extra/`), or a copy under `kernel/` that the DKMS tree records as
+  installed for that kernel, blocks the droplet (`ModuleMasked`, with a
+  remedy); a module found nowhere blocks it too (`ModuleMissing`).
+- `modules_not_external`: no DKMS copy of the module in `modules.dep`
+  (`ExternalModule`): a copy outside `kernel/`, or a copy under `kernel/`
+  that the DKMS tree (`/var/lib/dkms`) records as installed for that kernel.
 - Module names use `a-z`, `0-9`, `_` and `-`; `-` and `_` are the same.
   Unknown fields in `kernel:` or `conditions.kernel:` fail to load.
 - `plan` cannot read the boot image (initramfs) without root: it says

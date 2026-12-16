@@ -87,10 +87,10 @@ impl CompatCode {
 }
 
 /// The compatibility of one `kernel.dkms_built` on `facts`: why it is not
-/// met, or `None` when every bootable kernel of the series holds a copy of
-/// each module outside `kernel/`. Where several things are wrong, the first
-/// of these wins: kernels unreadable, no kernel of the series, a module
-/// index unreadable, a module not built.
+/// met, or `None` when every bootable kernel of the series holds a DKMS copy
+/// of each module, as `ModuleIndex::external_copy` says. Where several
+/// things are wrong, the first of these wins: kernels unreadable, no kernel
+/// of the series, a module index unreadable, a module not built.
 pub fn dkms_compat(spec: &DkmsBuilt, facts: &SystemFacts) -> Option<CompatCode> {
     let Ok(kernels) = &facts.kernels else {
         return Some(CompatCode::KernelsUnreadable);

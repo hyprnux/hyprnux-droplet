@@ -109,7 +109,8 @@ pub struct KernelSpec {
     /// blocks the droplet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modules_in_tree: Vec<ModuleName>,
-    /// Each must have no copy outside the kernel tree in `modules.dep`.
+    /// Each must have no DKMS copy in `modules.dep`: outside the kernel
+    /// tree, or under `kernel/` with the DKMS tree recording it installed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modules_not_external: Vec<ModuleName>,
     /// Checked by the install once the packages are in. The plan only reads

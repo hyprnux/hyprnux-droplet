@@ -8,8 +8,9 @@
 //!   path under `kernel/` in `modules.dep`, both with no `..`, `.` or empty
 //!   part). A copy elsewhere (`updates/`, `extra/`, `kernel/../`) is
 //!   `ModuleMasked`; found nowhere is `ModuleMissing`;
-//! - `kernel.modules_not_external`: no copy outside `kernel/` in
-//!   `modules.dep` (`ExternalModule`);
+//! - `kernel.modules_not_external`: no DKMS copy in `modules.dep`
+//!   (`ExternalModule`): outside `kernel/`, or inside it with the DKMS
+//!   record of that kernel installed (see [`ModuleIndex::external_copy`]);
 //! - `kernel.dkms_built`: after the install, never in a plan;
 //!   see [`check_dkms_built`];
 //! - `packages.absent`: none of them installed (`PackagePresent`), read
@@ -20,7 +21,10 @@
 //! all, else the kernel facts are one error and every kernel check is
 //! blocked; at most 16384 pacman database entries, else the installed
 //! packages are an error; at most 64 notes, then one line for the rest.
-//! Nothing is read in part.
+//! Nothing is read in part. The DKMS tree (`var/lib/dkms`) has its own
+//! caps ([`MAX_DKMS_UNITS`], [`MAX_DKMS_UNIT_ENTRIES`],
+//! [`MAX_DKMS_MODULE_FILES`]); when it is missing, unreadable, a link or
+//! over a cap, it is ignored and only `modules.dep` speaks.
 //!
 //! The boot image (initramfs) is not read here: it needs root, so
 //! a plan says « not checked », never « free ».
@@ -35,7 +39,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::droplet::{DkmsBuilt, Droplet};
 use super::types::{KernelVersion, ModuleName, PackageName, KERNEL_RELEASE_MAX_LEN};
@@ -44,6 +48,17 @@ use super::types::{KernelVersion, ModuleName, PackageName, KERNEL_RELEASE_MAX_LE
 pub const MODULES_DIR: &str = "usr/lib/modules";
 /// pacman local database, relative to the system root.
 pub const PACMAN_LOCAL_DIR: &str = "var/lib/pacman/local";
+/// DKMS tree, relative to the system root.
+pub const DKMS_DIR: &str = "var/lib/dkms";
+/// More entries than this under the DKMS tree: it is ignored.
+pub const MAX_DKMS_UNITS: usize = 256;
+/// More entries than this in one DKMS unit folder (versions, one link per
+/// kernel, `original_module`): the DKMS tree is ignored.
+pub const MAX_DKMS_UNIT_ENTRIES: usize = 64;
+/// More entries than this in a `module/` folder: the DKMS tree is ignored.
+pub const MAX_DKMS_MODULE_FILES: usize = 64;
+/// Longest DKMS unit, version or architecture name read.
+pub const DKMS_NAME_MAX_LEN: usize = 128;
 /// File whose presence makes a kernel folder bootable.
 pub const KERNEL_IMAGE: &str = "vmlinuz";
 /// A `modules.dep` larger than this is refused unread.
@@ -72,7 +87,8 @@ pub enum ModuleLocation {
     /// `modules.dep` path under `kernel/`.
     InTree(String),
     /// `modules.dep` path outside `kernel/` (`updates/dkms/...`, `extra/`,
-    /// `kernel/../...`).
+    /// `kernel/../...`), or a path under `kernel/` of a module the DKMS
+    /// tree records as installed for this kernel (DKMS put it in place).
     OutOfTree(String),
     /// Neither in `modules.builtin` nor in `modules.dep`.
     Missing,
@@ -83,6 +99,8 @@ pub enum ModuleLocation {
 pub struct ModuleIndex {
     builtin: HashSet<String>,
     dep: HashMap<String, Vec<String>>,
+    /// Modules the DKMS tree records as installed for this kernel.
+    dkms: HashSet<String>,
 }
 
 impl ModuleIndex {
@@ -129,13 +147,30 @@ impl ModuleIndex {
         }
     }
 
-    /// First `modules.dep` path of `module` outside `kernel/`, if any.
+    /// The DKMS copy of `module` in `modules.dep`, if any: the first path
+    /// outside `kernel/`; else, when the DKMS tree records the module as
+    /// installed for this kernel, its first path under `kernel/` (DKMS
+    /// installs in place when it does not know the distribution). A copy
+    /// under `kernel/` with no such record is the kernel's own.
     pub fn external_copy(&self, module: &ModuleName) -> Option<&str> {
-        self.dep
-            .get(module.as_str())?
+        let paths = self.dep.get(module.as_str())?;
+        paths
             .iter()
             .find(|p| !is_in_tree(p))
+            .or_else(|| {
+                if self.dkms.contains(module.as_str()) {
+                    paths.first()
+                } else {
+                    None
+                }
+            })
             .map(String::as_str)
+    }
+
+    /// This index with the modules the DKMS tree records for its kernel.
+    fn with_dkms(mut self, installed: HashSet<String>) -> Self {
+        self.dkms = installed;
+        self
     }
 }
 
@@ -212,7 +247,7 @@ impl SystemFacts {
     /// kept as an error that blocks the droplets needing it.
     pub fn read(root: &Path) -> Self {
         let mut notes = Notes::default();
-        let kernels = read_boot_kernels(&root.join(MODULES_DIR), &mut notes);
+        let kernels = read_boot_kernels(&root.join(MODULES_DIR), &root.join(DKMS_DIR), &mut notes);
         let packages = read_installed_packages(&root.join(PACMAN_LOCAL_DIR), &mut notes);
         Self {
             kernels,
@@ -272,8 +307,14 @@ impl Notes {
 /// passed: more than [`MAX_MODULES_DIR_ENTRIES`] entries, more
 /// than [`MAX_BOOT_KERNELS`] bootable kernels, or index sizes over
 /// [`MAX_MODULE_INDEX_BYTES_PER_RUN`] in all. Every index is opened and
-/// sized before any is read; nothing is kept from a run that fails.
-fn read_boot_kernels(dir: &Path, notes: &mut Notes) -> Result<Vec<BootKernel>, String> {
+/// sized before any is read; nothing is kept from a run that fails. The
+/// DKMS tree `dkms_dir` adds to each index what DKMS installed for its
+/// kernel; it never fails the read (see [`read_dkms_installed`]).
+fn read_boot_kernels(
+    dir: &Path,
+    dkms_dir: &Path,
+    notes: &mut Notes,
+) -> Result<Vec<BootKernel>, String> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -351,7 +392,7 @@ fn read_boot_kernels(dir: &Path, notes: &mut Notes) -> Result<Vec<BootKernel>, S
     let mut kernels = Vec::with_capacity(opened.len());
     for (release, index) in opened {
         let modules = match index.map(|index| index.read(&release, &mut budget)) {
-            Ok(Ok(modules)) => Ok(modules),
+            Ok(Ok(modules)) => Ok(modules.with_dkms(read_dkms_installed(dkms_dir, &release))),
             Ok(Err(IndexError::OverBudget)) => return Err(over_budget()),
             Ok(Err(IndexError::File(error))) | Err(error) => Err(error),
         };
@@ -367,6 +408,138 @@ fn read_boot_kernels(dir: &Path, notes: &mut Notes) -> Result<Vec<BootKernel>, S
             .then_with(|| a.release.cmp(&b.release))
     });
     Ok(kernels)
+}
+
+/// Names of the modules the DKMS tree `dir` records as installed for kernel
+/// `release`, `-` folded to `_`; empty when the tree cannot be read as
+/// described in [`dkms_installed`]. Never an error: DKMS is only a second
+/// witness, and `modules.dep` alone speaks without it.
+fn read_dkms_installed(dir: &Path, release: &str) -> HashSet<String> {
+    dkms_installed(dir, release).unwrap_or_default()
+}
+
+/// The reading behind [`read_dkms_installed`], following `dkms` 3.4.5
+/// (`do_install`, `_is_module_installed`): `<dir>/<unit>/kernel-<release>-<arch>`
+/// is a link, read as text and never followed, to exactly
+/// `<version>/<release>/<arch>`, the folder `<dir>/<unit>/<version>/<release>/<arch>/`
+/// holds a `module/` folder, and the names of the `.ko`, `.ko.zst`, `.ko.xz`
+/// and `.ko.gz` files in it are the modules. Every folder on the way must be
+/// a real folder, not a link. `None` when `dir` is not a real folder, cannot
+/// be listed, or a cap is passed ([`MAX_DKMS_UNITS`], [`MAX_DKMS_UNIT_ENTRIES`],
+/// [`MAX_DKMS_MODULE_FILES`]); a unit or record that does not fit the layout
+/// is skipped.
+fn dkms_installed(dir: &Path, release: &str) -> Option<HashSet<String>> {
+    if !is_real_dir(dir) {
+        return None;
+    }
+    let link_prefix = format!("kernel-{release}-");
+    let mut installed = HashSet::new();
+    for (seen, unit) in fs::read_dir(dir).ok()?.enumerate() {
+        if seen >= MAX_DKMS_UNITS {
+            return None;
+        }
+        let Ok(unit) = unit else { continue };
+        if !unit.file_name().to_str().is_some_and(dkms_name_ok) {
+            continue;
+        }
+        let unit_dir = unit.path();
+        if !is_real_dir(&unit_dir) {
+            continue;
+        }
+        for (seen, entry) in fs::read_dir(&unit_dir).ok()?.enumerate() {
+            if seen >= MAX_DKMS_UNIT_ENTRIES {
+                return None;
+            }
+            let Ok(entry) = entry else { continue };
+            let file_name = entry.file_name();
+            let Some(arch) = file_name
+                .to_str()
+                .and_then(|name| name.strip_prefix(link_prefix.as_str()))
+                .filter(|arch| dkms_arch_ok(arch))
+            else {
+                continue;
+            };
+            let Some(version) = dkms_link_version(&entry.path(), release, arch) else {
+                continue;
+            };
+            let Some(module_dir) =
+                real_subdir(&unit_dir, &[version.as_str(), release, arch, "module"])
+            else {
+                continue;
+            };
+            for (seen, file) in fs::read_dir(&module_dir).ok()?.enumerate() {
+                if seen >= MAX_DKMS_MODULE_FILES {
+                    return None;
+                }
+                let Ok(file) = file else { continue };
+                let is_file = fs::symlink_metadata(file.path())
+                    .map(|m| m.is_file())
+                    .unwrap_or(false);
+                if let Some(name) = file.file_name().to_str().filter(|_| is_file) {
+                    if let Some(stem) = module_stem(name) {
+                        installed.insert(stem);
+                    }
+                }
+            }
+        }
+    }
+    Some(installed)
+}
+
+/// The version a `kernel-<release>-<arch>` link names: its text must be
+/// `<version>/<release>/<arch>` exactly, as `dkms` writes it, with a plain
+/// version name (an absolute path, `..` or any other shape gives `None`).
+fn dkms_link_version(link: &Path, release: &str, arch: &str) -> Option<String> {
+    if !fs::symlink_metadata(link).ok()?.file_type().is_symlink() {
+        return None;
+    }
+    let target = fs::read_link(link).ok()?;
+    let mut parts = target.to_str()?.split('/');
+    let (version, kernel, target_arch) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || kernel != release || target_arch != arch {
+        return None;
+    }
+    dkms_name_ok(version).then(|| version.to_string())
+}
+
+/// `base` followed by `parts`, when every folder on the way is a real
+/// folder and not a link.
+fn real_subdir(base: &Path, parts: &[&str]) -> Option<PathBuf> {
+    let mut folder = base.to_path_buf();
+    for part in parts {
+        folder.push(part);
+        if !is_real_dir(&folder) {
+            return None;
+        }
+    }
+    Some(folder)
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.is_dir())
+        .unwrap_or(false)
+}
+
+/// A DKMS unit or version folder name: at most [`DKMS_NAME_MAX_LEN`] bytes
+/// of ASCII letters, digits and `._+~:-`, not starting with a dot.
+fn dkms_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= DKMS_NAME_MAX_LEN
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._+~:-".contains(&b))
+}
+
+/// An architecture name: ASCII lowercase letters, digits and `_`, so it
+/// never holds the `-` that ends a `kernel-<release>-<arch>` link name.
+fn dkms_arch_ok(arch: &str) -> bool {
+    !arch.is_empty()
+        && arch.len() <= DKMS_NAME_MAX_LEN
+        && arch
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 /// Why an opened index could not be read.
@@ -806,10 +979,13 @@ pub fn series_not_covered(spec: &DkmsBuilt, facts: &SystemFacts) -> Option<Strin
 }
 
 /// `kernel.dkms_built`, run by the install once the droplet's packages are
-/// in: every bootable kernel of `spec.series` must hold a copy of
-/// each module outside `kernel/` in its `modules.dep` (DKMS installs under
-/// `updates/dkms/`), and at least one bootable kernel must be of that
-/// series. A bootable kernel of another series is not checked: the DKMS
+/// in: every bootable kernel of `spec.series` must hold a DKMS copy of
+/// each module in its `modules.dep`: outside `kernel/` (DKMS installs under
+/// `updates/dkms/` where it knows the distribution), or under `kernel/`
+/// with the DKMS tree recording the module as installed for that kernel
+/// (DKMS installs in place where it does not); see
+/// [`ModuleIndex::external_copy`]. At least one bootable kernel must be of
+/// that series. A bootable kernel of another series is not checked: the DKMS
 /// package does not build for it. The running kernel is never asked, so a
 /// kernel updated in the same session is checked and the old one is not.
 /// `Ok` lists the kernels checked; `Err` says what is missing, on one
@@ -1806,5 +1982,293 @@ updates/dkms/intel-ipu6-psys.ko.zst: kernel/drivers/media/pci/intel/ipu6/intel-i
         assert!(remedy.contains("update the system first"), "{remedy}");
         // Said in words: op's error, which Settings may show, names no command.
         assert!(!remedy.contains("pacman"), "{remedy}");
+    }
+
+    const KERNEL_A: &str = "7.3.6-arch1-2";
+    const KERNEL_B: &str = "7.3.7-arch1-1";
+    const IN_PLACE_DEP: &str = "\
+kernel/drivers/media/i2c/hm1092.ko.zst: kernel/drivers/media/v4l2-core/v4l2-fwnode.ko.zst
+";
+    const UNIT: &str = "hm1092-dkms";
+
+    /// The `module/` folder of build `1.0` of DKMS unit `unit` for
+    /// `release`, holding `files`; the unit folder is returned.
+    fn dkms_build(root: &Path, unit: &str, release: &str, files: &[&str]) -> PathBuf {
+        let unit_dir = root.join(DKMS_DIR).join(unit);
+        let module_dir = unit_dir.join("1.0").join(release).join("x86_64");
+        let module_dir = module_dir.join("module");
+        fs::create_dir_all(&module_dir).unwrap();
+        for file in files {
+            fs::write(module_dir.join(file), "").unwrap();
+        }
+        unit_dir
+    }
+
+    /// Records that build as installed for `release`, as dkms writes it.
+    fn dkms_install(root: &Path, unit: &str, release: &str) {
+        let link = root
+            .join(DKMS_DIR)
+            .join(unit)
+            .join(format!("kernel-{release}-x86_64"));
+        symlink(format!("1.0/{release}/x86_64"), link).unwrap();
+    }
+
+    /// A built and installed `hm1092` for `release`.
+    fn dkms_installed_hm1092(root: &Path, release: &str) {
+        dkms_build(root, UNIT, release, &["hm1092.ko.zst"]);
+        dkms_install(root, UNIT, release);
+    }
+
+    /// Whether `release` of the tree under `root` has a DKMS copy of `name`.
+    fn has_dkms_copy(root: &Path, release: &str, name: &str) -> bool {
+        let facts = SystemFacts::read(root);
+        let kernel = boot(&facts).iter().find(|k| k.release == release).unwrap();
+        let index = kernel.modules.as_ref().unwrap();
+        index.external_copy(&module(name)).is_some()
+    }
+
+    // A copy under kernel/ that DKMS installed in place counts, once its
+    // record says installed for that kernel: for the index, the locate
+    // answer, dkms_built and the two module checks.
+    #[test]
+    fn test_dkms_in_place_copy_counts_with_the_record() {
+        let tmp = scratch();
+        kernel(tmp.path(), KERNEL_A, true, IN_PLACE_DEP, "");
+        dkms_installed_hm1092(tmp.path(), KERNEL_A);
+        let facts = SystemFacts::read(tmp.path());
+        let path = "kernel/drivers/media/i2c/hm1092.ko.zst";
+
+        let index = boot(&facts)[0].modules.as_ref().unwrap();
+        assert_eq!(index.external_copy(&module("hm1092")), Some(path));
+        assert_eq!(
+            index.locate(&module("hm1092")),
+            ModuleLocation::OutOfTree(path.to_string())
+        );
+        assert_eq!(
+            check_dkms_built(&built_spec(), &facts),
+            Ok(vec![KERNEL_A.to_string()])
+        );
+        let external = droplet("kernel:\n  modules_not_external: [hm1092]\n");
+        assert_eq!(
+            check(&external, &facts),
+            SystemVerdict::Blocked(vec![BlockReason::ExternalModule {
+                kernel: KERNEL_A.to_string(),
+                module: module("hm1092"),
+                path: path.to_string(),
+            }])
+        );
+        let in_tree = droplet("kernel:\n  modules_in_tree: [hm1092]\n");
+        assert_eq!(
+            check(&in_tree, &facts),
+            SystemVerdict::Blocked(vec![BlockReason::ModuleMasked {
+                kernel: KERNEL_A.to_string(),
+                module: module("hm1092"),
+                path: path.to_string(),
+            }])
+        );
+    }
+
+    // The same copy with no record, or a build that was never installed, is
+    // the kernel's own module: not counted.
+    #[test]
+    fn test_dkms_in_place_copy_without_the_record_is_not_counted() {
+        let tmp = scratch();
+        kernel(tmp.path(), KERNEL_A, true, IN_PLACE_DEP, "");
+        let facts = SystemFacts::read(tmp.path());
+        assert_eq!(
+            check_dkms_built(&built_spec(), &facts),
+            Err(format!("kernel {KERNEL_A}: hm1092 not built"))
+        );
+        let in_tree = droplet("kernel:\n  modules_in_tree: [hm1092]\n");
+        assert_eq!(check(&in_tree, &facts), SystemVerdict::Ok);
+
+        dkms_build(tmp.path(), UNIT, KERNEL_A, &["hm1092.ko.zst"]);
+        assert!(!has_dkms_copy(tmp.path(), KERNEL_A, "hm1092"));
+    }
+
+    // Outside kernel/ the copy counts as before, with or without the tree.
+    #[test]
+    fn test_dkms_copy_outside_kernel_counts_with_or_without_the_tree() {
+        let tmp = scratch();
+        kernel(tmp.path(), KERNEL_A, true, HM1092_DKMS, "");
+        assert!(has_dkms_copy(tmp.path(), KERNEL_A, "hm1092"));
+        dkms_build(tmp.path(), "other-dkms", KERNEL_B, &["other.ko"]);
+        dkms_install(tmp.path(), "other-dkms", KERNEL_B);
+        assert!(has_dkms_copy(tmp.path(), KERNEL_A, "hm1092"));
+        dkms_installed_hm1092(tmp.path(), KERNEL_A);
+        assert!(has_dkms_copy(tmp.path(), KERNEL_A, "hm1092"));
+    }
+
+    // A record installed for another kernel only does not count on this one.
+    #[test]
+    fn test_dkms_record_for_another_kernel_is_not_counted() {
+        let tmp = scratch();
+        kernel(tmp.path(), KERNEL_A, true, IN_PLACE_DEP, "");
+        kernel(tmp.path(), KERNEL_B, true, IN_PLACE_DEP, "");
+        dkms_installed_hm1092(tmp.path(), KERNEL_B);
+        assert!(!has_dkms_copy(tmp.path(), KERNEL_A, "hm1092"));
+        assert!(has_dkms_copy(tmp.path(), KERNEL_B, "hm1092"));
+    }
+
+    // Every compression of the module file is read; other files are not
+    // modules.
+    #[test]
+    fn test_dkms_record_reads_every_module_suffix() {
+        for file in ["hm1092.ko", "hm1092.ko.zst", "hm1092.ko.xz", "hm1092.ko.gz"] {
+            let tmp = scratch();
+            kernel(tmp.path(), KERNEL_A, true, IN_PLACE_DEP, "");
+            dkms_build(tmp.path(), UNIT, KERNEL_A, &[file, "Module.symvers"]);
+            dkms_install(tmp.path(), UNIT, KERNEL_A);
+            assert!(has_dkms_copy(tmp.path(), KERNEL_A, "hm1092"), "{file}");
+        }
+    }
+
+    // A link that is missing, absolute, climbs out, names a version that is
+    // absent, another kernel or another architecture, or a build whose
+    // module/ holds no .ko, is no record. Every case is checked before the
+    // test fails.
+    #[test]
+    fn test_dkms_bad_records_are_not_counted() {
+        let k = KERNEL_A;
+        let ko: &[&str] = &["hm1092.ko.zst"];
+        let no_ko: &[&str] = &["Module.symvers", "hm1092.o"];
+        let cases: Vec<(&str, Option<String>, &[&str])> = vec![
+            ("no link", None, ko),
+            (
+                "absolute",
+                Some(format!("/{DKMS_DIR}/{UNIT}/1.0/{k}/x86_64")),
+                ko,
+            ),
+            ("climbs out", Some(format!("../{UNIT}/1.0/{k}/x86_64")), ko),
+            ("dot dot version", Some(format!("../{k}/x86_64")), ko),
+            ("dot dot last", Some(format!("1.0/{k}/..")), ko),
+            ("version absent", Some(format!("2.0/{k}/x86_64")), ko),
+            ("other kernel", Some("1.0/7.3.9-x/x86_64".to_string()), ko),
+            ("other arch", Some(format!("1.0/{k}/aarch64")), ko),
+            ("bare version", Some("1.0".to_string()), ko),
+            ("no module file", Some(format!("1.0/{k}/x86_64")), no_ko),
+        ];
+        let mut wrong = Vec::new();
+        for (label, target, files) in cases {
+            let tmp = scratch();
+            kernel(tmp.path(), k, true, IN_PLACE_DEP, "");
+            let unit_dir = dkms_build(tmp.path(), UNIT, k, files);
+            if let Some(target) = target {
+                symlink(target, unit_dir.join(format!("kernel-{k}-x86_64"))).unwrap();
+            }
+            if has_dkms_copy(tmp.path(), k, "hm1092") {
+                wrong.push(label);
+            }
+        }
+        assert!(wrong.is_empty(), "counted: {wrong:?}");
+    }
+
+    // A kernel-* entry that is a plain file is no record either.
+    #[test]
+    fn test_dkms_record_that_is_not_a_link_is_not_counted() {
+        let tmp = scratch();
+        kernel(tmp.path(), KERNEL_A, true, IN_PLACE_DEP, "");
+        let unit_dir = dkms_build(tmp.path(), UNIT, KERNEL_A, &["hm1092.ko.zst"]);
+        let record = unit_dir.join(format!("kernel-{KERNEL_A}-x86_64"));
+        fs::write(record, format!("1.0/{KERNEL_A}/x86_64")).unwrap();
+        assert!(!has_dkms_copy(tmp.path(), KERNEL_A, "hm1092"));
+    }
+
+    // A DKMS tree that is a link, or a unit that is a link, is ignored: the
+    // reading falls back on modules.dep alone, without an error.
+    #[test]
+    fn test_dkms_tree_or_unit_that_is_a_link_is_ignored() {
+        let elsewhere = scratch();
+        dkms_installed_hm1092(elsewhere.path(), KERNEL_A);
+
+        let linked_tree = scratch();
+        kernel(linked_tree.path(), KERNEL_A, true, IN_PLACE_DEP, "");
+        fs::create_dir_all(linked_tree.path().join("var/lib")).unwrap();
+        symlink(
+            elsewhere.path().join(DKMS_DIR),
+            linked_tree.path().join(DKMS_DIR),
+        )
+        .unwrap();
+        assert!(!has_dkms_copy(linked_tree.path(), KERNEL_A, "hm1092"));
+
+        let linked_unit = scratch();
+        kernel(linked_unit.path(), KERNEL_A, true, IN_PLACE_DEP, "");
+        fs::create_dir_all(linked_unit.path().join(DKMS_DIR)).unwrap();
+        symlink(
+            elsewhere.path().join(DKMS_DIR).join(UNIT),
+            linked_unit.path().join(DKMS_DIR).join(UNIT),
+        )
+        .unwrap();
+        assert!(!has_dkms_copy(linked_unit.path(), KERNEL_A, "hm1092"));
+
+        // The copy outside kernel/ still counts under a linked tree.
+        let outside = scratch();
+        kernel(outside.path(), KERNEL_A, true, HM1092_DKMS, "");
+        fs::create_dir_all(outside.path().join("var/lib")).unwrap();
+        symlink(
+            elsewhere.path().join(DKMS_DIR),
+            outside.path().join(DKMS_DIR),
+        )
+        .unwrap();
+        assert!(has_dkms_copy(outside.path(), KERNEL_A, "hm1092"));
+    }
+
+    // Recorded as installed but absent from modules.dep: nothing to count.
+    #[test]
+    fn test_dkms_record_absent_from_modules_dep_is_not_counted() {
+        let tmp = scratch();
+        kernel(tmp.path(), KERNEL_A, true, IN_TREE_DEP, "");
+        dkms_installed_hm1092(tmp.path(), KERNEL_A);
+        assert!(!has_dkms_copy(tmp.path(), KERNEL_A, "hm1092"));
+        let facts = SystemFacts::read(tmp.path());
+        assert_eq!(
+            check_dkms_built(&built_spec(), &facts),
+            Err(format!("kernel {KERNEL_A}: hm1092 not built"))
+        );
+    }
+
+    // End to end on two 7.3 kernels: one in place with its record, one
+    // under updates/dkms.
+    #[test]
+    fn test_dkms_built_on_an_in_place_and_an_updates_kernel() {
+        let tmp = scratch();
+        kernel(tmp.path(), KERNEL_A, true, IN_PLACE_DEP, "");
+        kernel(tmp.path(), KERNEL_B, true, HM1092_DKMS, "");
+        dkms_installed_hm1092(tmp.path(), KERNEL_A);
+        let facts = SystemFacts::read(tmp.path());
+        assert_eq!(
+            check_dkms_built(&built_spec(), &facts),
+            Ok(vec![KERNEL_B.to_string(), KERNEL_A.to_string()])
+        );
+    }
+
+    // Caps: 256 entries under the tree are read, one more and the tree is
+    // ignored; the same for 64 entries in a module/ folder.
+    #[test]
+    fn test_dkms_tree_over_a_cap_is_ignored() {
+        let units_over = |junk: usize| {
+            let tmp = scratch();
+            kernel(tmp.path(), KERNEL_A, true, IN_PLACE_DEP, "");
+            dkms_installed_hm1092(tmp.path(), KERNEL_A);
+            for i in 0..junk {
+                fs::write(tmp.path().join(DKMS_DIR).join(format!("junk-{i}")), "").unwrap();
+            }
+            has_dkms_copy(tmp.path(), KERNEL_A, "hm1092")
+        };
+        assert!(units_over(MAX_DKMS_UNITS - 1));
+        assert!(!units_over(MAX_DKMS_UNITS));
+
+        let files_over = |junk: usize| {
+            let tmp = scratch();
+            kernel(tmp.path(), KERNEL_A, true, IN_PLACE_DEP, "");
+            let names: Vec<String> = (0..junk).map(|i| format!("junk-{i}")).collect();
+            let mut files: Vec<&str> = names.iter().map(String::as_str).collect();
+            files.push("hm1092.ko.zst");
+            dkms_build(tmp.path(), UNIT, KERNEL_A, &files);
+            dkms_install(tmp.path(), UNIT, KERNEL_A);
+            has_dkms_copy(tmp.path(), KERNEL_A, "hm1092")
+        };
+        assert!(files_over(MAX_DKMS_MODULE_FILES - 1));
+        assert!(!files_over(MAX_DKMS_MODULE_FILES));
     }
 }

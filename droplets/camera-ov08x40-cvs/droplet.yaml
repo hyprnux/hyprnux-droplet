@@ -27,7 +27,7 @@
 #   The engine has no USB selector: this node stands for the bridge, USB
 #   06cb:0701. Without it, the 2-lane binned mode the sensor driver drops
 #   would also go on OV08X40 machines without a CVS chip, where it works.
-# No plan-time kernel check: the DKMS copies in updates/dkms are the point.
+# No plan-time kernel check: the DKMS copies are the point.
 # kernel.dkms_built: once its packages are installed, ov08x40 and
 # intel_cvs must be built for every bootable 7.3 kernel, the series of
 # BUILD_EXCLUSIVE_KERNEL in hyprnux-camera-dkms; else the droplet fails, its
