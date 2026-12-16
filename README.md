@@ -16,9 +16,7 @@ Hardware optimization droplets for Hyprnux: automatic, reversible, hardware-spec
 - **No scripts**: a droplet never runs a program; `scripts:` is refused on load
 - **Pacman hook**: reports applied droplets whose kernel modules no longer match the installed kernels
 
-## Install
-
-### Add the Hyprnux repository
+## Add the Hyprnux repository
 
 Hyprnux has its own pacman repository, named `hyprnux-testing`. It is signed, so pacman can check every package. You add it once per machine, in three steps:
 
@@ -52,7 +50,7 @@ Hyprnux has its own pacman repository, named `hyprnux-testing`. It is signed, so
    Server = https://repo.hyprnux.org/$repo/os/$arch
    ```
 
-### Install the packages
+## Install the packages
 
 ```bash
 # The command line tool, the pacman hook and the default configuration
