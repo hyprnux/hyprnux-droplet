@@ -50,7 +50,7 @@ match alone, and its `requires` would make the resolver refuse the whole
 plan.
 
 On a newer kernel with no 7.3 kernel installed, camera-hm1092-ir exits 20
-(« not applicable ») and this droplet, which requires it, is
+("not applicable") and this droplet, which requires it, is
 skipped.
 
 ## gazed stays disabled
@@ -62,16 +62,16 @@ authentication stays the user's choice.
 
 ## Turning it on
 
-1. An administrator starts gazed: `sudo systemctl enable --now
-   gazed.service`. The profile already sets the infrared camera
-   (`cameras.ir`), so `/etc/gaze/config.toml` needs no edit.
-2. The user enrols a face on the « Face » page of Settings (System,
-   Security section), with « Add a face », or runs
-   `gaze add-face default` as themselves. polkit asks for that user's own
-   password.
-3. The user turns on « Unlock the screen » on the same page. It is off
-   by default, and greyed until a face is enrolled
-   (the Face settings page of `hyprnux-settings`).
+Open the "Face" page of Settings, then:
+
+1. Turn on "Face recognition".
+2. Press "Add a face", sit facing the screen and turn your head slowly
+   as Settings asks.
+3. If you want, turn on "Unlock the screen". It is off by default.
+
+Without Settings, face recognition stays off: the preset reads
+`disable gazed.service`. The profile already sets the infrared camera
+(`cameras.ir`), so `/etc/gaze/config.toml` needs no edit.
 
 ## Turning it off
 
@@ -84,19 +84,20 @@ sudo hyprnux-droplet disable face-ipu6-hm1092
 This removes the packages this droplet's install added, and only those:
 packages that were already installed stay, and the infrared driver of
 camera-hm1092-ir stays. To keep the packages but stop face
-authentication, run `sudo systemctl disable --now gazed.service` instead.
+authentication, turn off "Face recognition" on the "Face" page of Settings
+instead.
 
 ## Proof
 
 - Development machine, measured on 2026-12-02: `hyprnux-droplet validate
-  --droplets-dir droplets` prints « All droplets are valid »;
+  --droplets-dir droplets` prints "All droplets are valid";
   `hyprnux-droplet install --dry-run --droplets-dir droplets` plans this
   droplet alone after camera-ipu6, camera-hm1092-ir and
   camera-ov08x40-cvs, already applied there, with its two packages
   already installed and its checks passed on a 7.3 kernel. The real
   `install` of this droplet has not been run.
 - Development machine, measured: face unlock reads the infrared stream
-  (« Proof » in [camera-hm1092-ir](../camera-hm1092-ir/README.md)).
+  ("Proof" in [camera-hm1092-ir](../camera-hm1092-ir/README.md)).
 - Second machine, deduced: same ACPI node `HIMX1092`, same kernel series;
   not tried there yet.
 - Plans on fake sysroots: `test_shipped_camera_plans_by_machine` plans
