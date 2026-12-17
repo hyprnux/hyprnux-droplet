@@ -382,9 +382,11 @@ fn why_skipped(droplet: &DropletWrites, outcome: &InstallOutcome, state: &State)
 /// leaves the recorded version whole when it fails, the old version is
 /// taken out ([`replace::take_out_old`]) and the new one is laid down by the
 /// ordinary journaled install. The take-out leaves the droplet in the state,
-/// `partial`, with what the old version left that this one goes on with, so
-/// if the laying down fails, or is cut, that record is still there and the
-/// next plan proposes a repair.
+/// `partial`, with what the old version left that this one goes on with, and
+/// naming the copy being laid down (its version, its `repo`, its manifest
+/// pin), so if the laying down fails, or is cut, that record is still there,
+/// the next plan proposes a repair of this copy, and a catalogue that no
+/// longer lists the old one does not stop it.
 ///
 /// That check fails the same way for a record that is `partial`, which
 /// stays as it is, but the error is then made partial
@@ -449,15 +451,7 @@ fn apply_one(
             },
         )?;
     }
-    let taken = replace::take_out_old(
-        writer,
-        lock,
-        state,
-        &droplet.name,
-        droplet.version,
-        &droplet.packages,
-        packages,
-    )?;
+    let taken = replace::take_out_old(writer, lock, state, droplet, packages)?;
     let mut notes: Vec<String> = Vec::new();
     if !taken.packages_removed.is_empty() {
         notes.push(format!(
@@ -506,6 +500,10 @@ fn said_after_take_out(error: DropletError, laid: &DropletWrites, from: u32) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::admit::test_support as catalog_bench;
+    use crate::catalog::build::test_support as published;
+    use crate::catalog::load::{load, LoadRequest};
+    use crate::catalog::reader::read_catalog;
     use crate::core::discovery::{discover, SourceSpec, Trust, SYSTEM_DROPLETS_DIR};
     use crate::core::edition::Edition;
     use crate::core::hardware::{CpuInfo, DmiInfo, Hardware, PciDevice};
@@ -519,6 +517,7 @@ mod tests {
     use crate::engine::plan::{plan, plan_with_updates, DropletAction};
     use crate::engine::state::{AppliedFile, AppliedPatch, DisableLeft, DropletStatus};
     use crate::test_dirs::scratch;
+    use hyprnux_settings_attest::ids::UnixTime;
     use std::cell::RefCell;
     use std::collections::BTreeSet;
     use std::fs::{self, Permissions};
@@ -1922,10 +1921,19 @@ mod tests {
         run: &mut Run,
         pacman: &FakePacman,
     ) -> (Plan, InstallOutcome) {
-        let discovery = b.discover(false);
+        plan_install_found(&b.discover(false), w, run, pacman)
+    }
+
+    /// [`plan_install`] on the droplets `discovery` found.
+    fn plan_install_found(
+        discovery: &Discovery,
+        w: &Writer,
+        run: &mut Run,
+        pacman: &FakePacman,
+    ) -> (Plan, InstallOutcome) {
         let system = facts(Ok(&[]));
         let planned = plan(
-            &discovery,
+            discovery,
             &hardware(),
             &system,
             &run.state,
@@ -1937,7 +1945,7 @@ mod tests {
             &run.lock,
             &mut run.state,
             &planned,
-            &discovery,
+            discovery,
             &system,
             pacman,
         )
@@ -2152,10 +2160,11 @@ mod tests {
             );
 
             // Nothing of version 2 was laid down, nothing was installed or
-            // removed, the file stays as the administrator left it.
+            // removed, the file stays as the administrator left it. The
+            // record names the copy being laid down (version 2).
             let state = b.state();
             let kept = state.get_droplet(&cam()).unwrap();
-            assert_eq!((kept.version, kept.status), (1, DropletStatus::Partial));
+            assert_eq!((kept.version, kept.status), (2, DropletStatus::Partial));
             assert_eq!((kept.patches.len(), kept.files.len()), left, "{edited}");
             assert_eq!(sorted(&kept.packages_added), ["t-keep", "t-old"]);
             assert_eq!(fs::read(&path).unwrap(), b"mine\n");
@@ -2163,12 +2172,12 @@ mod tests {
             assert!(pacman.removed.borrow().is_empty());
             assert!(!b.journal_exists());
             let planned = plan_of(&b, &run);
-            assert_eq!(actions(&planned), [("cam", DropletAction::Repair, Some(1))]);
+            assert_eq!(actions(&planned), [("cam", DropletAction::Repair, Some(2))]);
 
             // The gesture the message asks for, then the repair.
             fs::remove_file(&path).unwrap();
             let (planned, outcome) = plan_install(&b, &w, &mut run, &pacman);
-            assert_eq!(actions(&planned), [("cam", DropletAction::Repair, Some(1))]);
+            assert_eq!(actions(&planned), [("cam", DropletAction::Repair, Some(2))]);
             assert!(outcome.failed.is_empty(), "{edited}: {:?}", outcome.failed);
             let now = b.state().get_droplet(&cam()).unwrap().clone();
             assert_eq!((now.version, now.status), (2, DropletStatus::Applied));
@@ -2262,13 +2271,13 @@ mod tests {
             outcome.failed
         );
         let before = b.state().get_droplet(&cam()).unwrap().clone();
-        assert_eq!((before.version, before.status), (1, DropletStatus::Partial));
+        assert_eq!((before.version, before.status), (2, DropletStatus::Partial));
 
         ship_cam(&b, 2, "t-new", NEEDS_7_3);
         let tree = b.tree();
         let calls = pacman.calls.borrow().len();
         let (planned, outcome) = plan_install(&b, &w, &mut run, &pacman);
-        assert_eq!(actions(&planned), [("cam", DropletAction::Repair, Some(1))]);
+        assert_eq!(actions(&planned), [("cam", DropletAction::Repair, Some(2))]);
         assert!(outcome.applied.is_empty());
         let (name, error) = outcome.failed.first().unwrap();
         assert_eq!(name.as_str(), "cam");
@@ -2280,13 +2289,13 @@ mod tests {
         let text = error.to_string();
         assert!(text.contains("no kernel of series 7.3"), "{text}");
         assert!(
-            text.contains("stays recorded partial (version 1)"),
+            text.contains("stays recorded partial (version 2)"),
             "{text}"
         );
 
         assert_eq!(b.tree(), tree);
         let after = b.state().get_droplet(&cam()).unwrap().clone();
-        assert_eq!((after.version, after.status), (1, DropletStatus::Partial));
+        assert_eq!((after.version, after.status), (2, DropletStatus::Partial));
         assert_eq!(after.files, before.files);
         assert_eq!(after.patches.len(), before.patches.len());
         assert_eq!(after.packages_added, before.packages_added);
@@ -2295,7 +2304,7 @@ mod tests {
         assert!(!b.journal_exists());
         assert_eq!(
             actions(&plan_of(&b, &run)),
-            [("cam", DropletAction::Repair, Some(1))]
+            [("cam", DropletAction::Repair, Some(2))]
         );
     }
 
@@ -2347,12 +2356,12 @@ mod tests {
         assert!(!text.contains("Nothing was installed or removed"), "{text}");
         assert!(!text.contains("is not applied"), "{text}");
 
-        // The record is the one the take-out left: partial, still at the old
+        // The record is the one the take-out left: partial, naming the new
         // version, with the package both versions list; nothing of either
         // version is on the disk and no journal is left.
         let state = b.state();
         let kept = state.get_droplet(&cam()).unwrap();
-        assert_eq!((kept.version, kept.status), (1, DropletStatus::Partial));
+        assert_eq!((kept.version, kept.status), (2, DropletStatus::Partial));
         assert_eq!(sorted(&kept.packages_added), ["t-keep"]);
         assert!(kept.patches.is_empty() && kept.files.is_empty());
         assert!(!b.dir.path().join(CAM_PATCH).exists());
@@ -2360,7 +2369,7 @@ mod tests {
         assert!(!b.journal_exists());
         assert_eq!(
             actions(&plan_of(&b, &run)),
-            [("cam", DropletAction::Repair, Some(1))]
+            [("cam", DropletAction::Repair, Some(2))]
         );
     }
 
@@ -2427,7 +2436,7 @@ mod tests {
 
     // A new version whose laying down fails (pacman refuses one of
     // its packages) is rolled back. The old version is already gone, so the
-    // droplet stays recorded partial, at the old version, with the package
+    // droplet stays recorded partial, naming the new version, with the package
     // both versions list, still installed and still removable by a disable.
     // The next plan proposes a repair, which goes through once pacman does.
     #[test]
@@ -2454,7 +2463,7 @@ mod tests {
 
         let state = b.state();
         let kept = state.get_droplet(&cam()).unwrap();
-        assert_eq!((kept.version, kept.status), (1, DropletStatus::Partial));
+        assert_eq!((kept.version, kept.status), (2, DropletStatus::Partial));
         assert_eq!(sorted(&kept.packages_added), ["t-keep"]);
         assert!(kept.patches.is_empty() && kept.files.is_empty() && kept.dirs.is_empty());
         assert_eq!(*pacman.removed.borrow(), [vec!["t-old"]]);
@@ -2469,7 +2478,7 @@ mod tests {
 
         pacman.fail_on = None;
         let (planned, outcome) = plan_install(&b, &w, &mut run, &pacman);
-        assert_eq!(actions(&planned), [("cam", DropletAction::Repair, Some(1))]);
+        assert_eq!(actions(&planned), [("cam", DropletAction::Repair, Some(2))]);
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
         let now = b.state().get_droplet(&cam()).unwrap().clone();
         assert_eq!((now.version, now.status), (2, DropletStatus::Applied));
@@ -2529,12 +2538,12 @@ mod tests {
             "{text}"
         );
 
-        // The record is read again: partial at version 1, with no file,
+        // The record is read again: partial at version 2 (the new copy), with no file,
         // and both packages. pacman was asked for t-old only; every package
         // is still installed, and nothing of version 2 was laid down.
         let state = b.state();
         let kept = state.get_droplet(&cam()).unwrap();
-        assert_eq!((kept.version, kept.status), (1, DropletStatus::Partial));
+        assert_eq!((kept.version, kept.status), (2, DropletStatus::Partial));
         assert!(kept.patches.is_empty() && kept.files.is_empty());
         assert_eq!(sorted(&kept.packages_added), ["t-keep", "t-old"]);
         assert_eq!(*pacman.removed.borrow(), [vec!["t-old"]]);
@@ -2548,7 +2557,7 @@ mod tests {
 
         pacman.fail_remove_on = None;
         let (planned, outcome) = plan_install(&b, &w, &mut run, &pacman);
-        assert_eq!(actions(&planned), [("cam", DropletAction::Repair, Some(1))]);
+        assert_eq!(actions(&planned), [("cam", DropletAction::Repair, Some(2))]);
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
         let now = b.state().get_droplet(&cam()).unwrap().clone();
         assert_eq!((now.version, now.status), (2, DropletStatus::Applied));
@@ -2608,14 +2617,15 @@ mod tests {
     // old version's packages to the end of the laying down, then the next
     // run: the journal, if any, is resumed, and the plan says upgrade (the cut
     // came before the take-out wrote the state, so the old record is still
-    // there and its files are gone), repair at the old version (the take-out
-    // record, nothing of the new version kept), repair at the new version
-    // (the resume kept its packages) or nothing (the cut came after the
-    // record). The run after it ends with the new version applied whole, the
-    // package both versions list recorded as added, so that a disable removes
-    // it. The package only the old version listed is removed, again after a
-    // cut before the take-out wrote the state; the ones the new version lists
-    // are never removed by the replacement.
+    // there and its files are gone), repair at the new version on the record
+    // the take-out left (the run of the old version, nothing kept), repair at
+    // the new version on the record the resume merged (the run of the cut
+    // laying down) or nothing (the cut came after the record). The run after
+    // it ends with the new version applied whole, the package both versions
+    // list recorded as added, so that a disable removes it. The package only
+    // the old version listed is removed, again after a cut before the
+    // take-out wrote the state; the ones the new version lists are never
+    // removed by the replacement.
     #[test]
     fn test_cut_at_each_checkpoint_then_resume_then_repair() {
         let mut seen = [0; 4];
@@ -2629,6 +2639,7 @@ mod tests {
                 let mut run = start(&b, &w);
                 plan_install(&b, &w, &mut run, &pacman);
             }
+            let old_run = b.state().get_droplet(&cam()).unwrap().run.clone();
             ship_cam(&b, 2, "t-new", "");
 
             let mut w = b.writer();
@@ -2655,9 +2666,15 @@ mod tests {
             assert!(!b.journal_exists(), "cut {cut}");
             assert!(b.staging_names().is_empty(), "cut {cut}");
             let planned = plan_of(&b, &run);
+            let taken_out_run = run
+                .state
+                .get_droplet(&cam())
+                .is_some_and(|record| record.run == old_run);
             match actions(&planned).as_slice() {
                 [("cam", DropletAction::Upgrade, Some(1))] => seen[0] += 1,
-                [("cam", DropletAction::Repair, Some(1))] => seen[1] += 1,
+                // Repair at the new version: on the record the take-out left (the
+                // run of the old version), then on the one a resume merged into.
+                [("cam", DropletAction::Repair, Some(2))] if taken_out_run => seen[1] += 1,
                 [("cam", DropletAction::Repair, Some(2))] => seen[2] += 1,
                 [] => {
                     assert_eq!(planned.already_applied, ["cam"], "cut {cut}");
@@ -2767,7 +2784,7 @@ mod tests {
 
         let state = b.state();
         let kept = state.get_droplet(&cam()).unwrap();
-        assert_eq!((kept.version, kept.status), (1, DropletStatus::Partial));
+        assert_eq!((kept.version, kept.status), (2, DropletStatus::Partial));
         assert_eq!(sorted(&kept.packages_added), ["t-keep"]);
         assert_eq!(dir_paths(kept), CAM_DIRS);
         assert!(kept.patches.is_empty() && kept.files.is_empty());
@@ -2779,7 +2796,7 @@ mod tests {
 
         pacman.fail_on = None;
         let (planned, outcome) = plan_install(&b, &w, &mut run, &pacman);
-        assert_eq!(actions(&planned), [("cam", DropletAction::Repair, Some(1))]);
+        assert_eq!(actions(&planned), [("cam", DropletAction::Repair, Some(2))]);
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
         let now = b.state().get_droplet(&cam()).unwrap().clone();
         assert_eq!((now.version, now.status), (2, DropletStatus::Applied));
@@ -2891,7 +2908,7 @@ mod tests {
 
         let state = b.state();
         let kept = state.get_droplet(&cam()).unwrap();
-        assert_eq!((kept.version, kept.status), (1, DropletStatus::Partial));
+        assert_eq!((kept.version, kept.status), (2, DropletStatus::Partial));
         assert_eq!(kept.patches.len(), 1);
         assert_eq!(kept.patches[0].target, PathBuf::from(format!("/{OTHER}")));
         assert!(kept.files.is_empty());
@@ -2905,7 +2922,7 @@ mod tests {
 
         fs::remove_file(&foreign).unwrap();
         let (planned, outcome) = plan_install(&b, &w, &mut run, &pacman);
-        assert_eq!(actions(&planned), [("cam", DropletAction::Repair, Some(1))]);
+        assert_eq!(actions(&planned), [("cam", DropletAction::Repair, Some(2))]);
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
         let now = b.state().get_droplet(&cam()).unwrap().clone();
         assert_eq!((now.version, now.status), (2, DropletStatus::Applied));
@@ -2974,7 +2991,7 @@ mod tests {
         assert_eq!(fs::read(&outside).unwrap(), b"keep\n");
         let state = b.state();
         let kept = state.get_droplet(&cam()).unwrap();
-        assert_eq!((kept.version, kept.status), (1, DropletStatus::Partial));
+        assert_eq!((kept.version, kept.status), (2, DropletStatus::Partial));
         assert_eq!(kept.files.len(), 2);
         assert_eq!(dir_paths(kept), CAM_DIRS);
         assert_eq!(sorted(&kept.packages_added), ["t-keep", "t-old"]);
@@ -2996,6 +3013,7 @@ mod tests {
             .map(|n| PackageName::new(n.to_string()).unwrap())
             .collect();
         let yaml = |state: &State| serde_yaml::to_string(state).unwrap();
+        let new = copy_of_cam(&keep, "system", None);
         for case in ["blocked", "pacman refuses", "all out"] {
             let b = Bench::new();
             let w = b.writer();
@@ -3012,16 +3030,8 @@ mod tests {
 
             let mut failing = b.writer();
             failing.hooks.fail_before_rename = true;
-            let error = replace::take_out_old(
-                &failing,
-                &run.lock,
-                &mut run.state,
-                &cam(),
-                2,
-                &keep,
-                &pacman,
-            )
-            .unwrap_err();
+            let error = replace::take_out_old(&failing, &run.lock, &mut run.state, &new, &pacman)
+                .unwrap_err();
             assert!(
                 matches!(error, DropletError::WriteFailed { .. }),
                 "{case}: {error:?}"
@@ -3033,8 +3043,7 @@ mod tests {
 
             // The next try writes it: what is gone counts as removed.
             pacman.fail_remove_on = None;
-            let retried =
-                replace::take_out_old(&w, &run.lock, &mut run.state, &cam(), 2, &keep, &pacman);
+            let retried = replace::take_out_old(&w, &run.lock, &mut run.state, &new, &pacman);
             assert_eq!(yaml(&run.state), yaml(&b.state()), "{case}");
             let recorded = run.state.get_droplet(&cam()).unwrap();
             if case == "blocked" {
@@ -3047,8 +3056,240 @@ mod tests {
                     "{case}"
                 );
                 assert!(recorded.is_taken_out(), "{case}");
+                assert_eq!(recorded.version, 2, "{case}");
                 assert_eq!(sorted(&recorded.packages_added), ["t-keep"], "{case}");
             }
+        }
+    }
+
+    /// The writes of `cam` at version 2 as the copy of origin `repo` and pin
+    /// `pin` lists them: the packages `keep`, no payload, no check.
+    fn copy_of_cam(keep: &[PackageName], repo: &str, pin: Option<&str>) -> DropletWrites {
+        DropletWrites {
+            name: cam(),
+            version: 2,
+            repo: repo.to_string(),
+            source_sha256: pin.map(str::to_string),
+            patches: Vec::new(),
+            files: Vec::new(),
+            packages: keep.to_vec(),
+            dkms_built: None,
+            carried: Carried::default(),
+            requires: Vec::new(),
+        }
+    }
+
+    // The record the take-out leaves, at each of its three ends (something
+    // blocks it, pacman refuses a package, everything is out), names the
+    // copy about to be laid down: its version, its `repo` and its manifest
+    // pin, not those of the old copy. The run stays the old version's, and
+    // the error still says the version it comes from.
+    #[test]
+    fn test_the_take_out_leaves_the_record_naming_the_copy_laid_down() {
+        let (old_pin, new_pin) = ("1".repeat(64), "2".repeat(64));
+        let keep: Vec<PackageName> = ["t-keep", "t-new"]
+            .iter()
+            .map(|n| PackageName::new(n.to_string()).unwrap())
+            .collect();
+        let new = copy_of_cam(&keep, "catalog", Some(&new_pin));
+        for case in ["blocked", "pacman refuses", "all out"] {
+            let b = Bench::new();
+            let w = b.writer();
+            let mut run = start(&b, &w);
+            let mut pacman = FakePacman::default();
+            ship_cam(&b, 1, "t-old", "");
+            plan_install(&b, &w, &mut run, &pacman);
+            // The old copy came from the catalogue, at its own pin.
+            let mut old = run.state.get_droplet(&cam()).unwrap().clone();
+            old.repo = "catalog".to_string();
+            old.source_sha256 = Some(old_pin.clone());
+            run.state.add_droplet(old.clone());
+            run.state.save_with(&w).unwrap();
+            match case {
+                "blocked" => fs::write(b.dir.path().join(CAM_FILE), b"mine\n").unwrap(),
+                "pacman refuses" => pacman.fail_remove_on = Some("t-old"),
+                _ => {}
+            }
+
+            let result = replace::take_out_old(&w, &run.lock, &mut run.state, &new, &pacman);
+            if case == "all out" {
+                result.unwrap();
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(error, DropletError::ReplaceBlocked { from: 1, to: 2, .. }),
+                    "{case}: {error:?}"
+                );
+            }
+            let on_disk = b.state().get_droplet(&cam()).unwrap().clone();
+            let in_memory = run.state.get_droplet(&cam()).unwrap().clone();
+            for recorded in [on_disk, in_memory] {
+                assert_eq!(
+                    (recorded.version, recorded.status),
+                    (2, DropletStatus::Partial),
+                    "{case}"
+                );
+                assert_eq!(recorded.repo, "catalog", "{case}");
+                assert_eq!(
+                    recorded.source_sha256.as_deref(),
+                    Some(new_pin.as_str()),
+                    "{case}"
+                );
+                assert_eq!(recorded.run, old.run, "{case}");
+            }
+        }
+    }
+
+    /// Publishes `cam` at `version` in the folder of the catalogue bench
+    /// `cb`: the package `t-keep` every version lists and `own`, the one
+    /// only this version lists.
+    fn publish_cam(cb: &catalog_bench::Bench, version: u32, own: &str) {
+        let text = format!(
+            "{}packages:\n  install: [t-keep, {own}]\n",
+            published::yaml("cam", version, &[])
+        );
+        published::put(
+            cb.publisher.as_path(),
+            "droplets/cam/droplet.yaml",
+            text.as_bytes(),
+        );
+    }
+
+    /// The catalogue of `cb` read `at` seconds after the first time of the
+    /// tests and loaded for the droplets `run` records, as the command does,
+    /// with `cam` alone kept.
+    fn catalog_cam(cb: &catalog_bench::Bench, run: &Run, at: i64) -> Discovery {
+        let runner = catalog_bench::FakeGpgv::official();
+        let anchors = catalog_bench::anchors(0);
+        let now = UnixTime(published::T0 + at);
+        let read = read_catalog(&cb.store, &runner, &anchors, now, None);
+        let loaded = load(&LoadRequest {
+            store: &cb.store,
+            read: &read,
+            edition: Edition::Community,
+            applied: &run.state.applied_droplets,
+            shipped: &[],
+            hold_back: false,
+        });
+        Discovery {
+            droplets: loaded
+                .droplets
+                .into_iter()
+                .filter(|found| found.droplet.name == cam())
+                .collect(),
+            catalog: loaded.layer,
+            ..Discovery::default()
+        }
+    }
+
+    // A droplet applied from the catalogue whose index stops listing its
+    // version, and lists version 2 alone, is replaced by version 2. When the
+    // laying down fails without keeping anything, and when a cut follows the
+    // take-out, the record names the copy of version 2, so the next plan
+    // proposes a repair of it (the catalogue is not "unavailable": the copy
+    // applied is no longer asked for) and the install lays version 2 down
+    // whole, the package both versions list recorded as added. The cut is
+    // the state `take_out_old` leaves on the disk, read again by the next run.
+    #[test]
+    fn test_a_catalog_upgrade_is_repaired_from_the_new_copy_when_the_old_is_unlisted() {
+        let pin_of = |found: &Discovery| found.droplets[0].source_sha256().unwrap().to_string();
+        for case in ["the laying down fails", "a cut after the take-out"] {
+            let cb = catalog_bench::Bench::new("install-catalog-");
+            let b = Bench::new();
+            let w = b.writer();
+            let mut run = start(&b, &w);
+            let mut pacman = FakePacman::default();
+
+            // Version 1 is applied from the catalogue.
+            publish_cam(&cb, 1, "t-old");
+            catalog_bench::admitted(&cb, 1, 10, &[]);
+            let first = catalog_cam(&cb, &run, 120);
+            assert_eq!(first.droplets.len(), 1, "{case}");
+            let (planned, outcome) = plan_install_found(&first, &w, &mut run, &pacman);
+            assert_eq!(
+                actions(&planned),
+                [("cam", DropletAction::Install, None)],
+                "{case}"
+            );
+            assert!(outcome.failed.is_empty(), "{case}: {:?}", outcome.failed);
+            let old = b.state().get_droplet(&cam()).unwrap().clone();
+            assert_eq!((old.version, old.status), (1, DropletStatus::Applied));
+            assert_eq!(old.repo, "catalog", "{case}");
+            assert_eq!(old.source_sha256, Some(pin_of(&first)), "{case}");
+
+            // The index lists version 2 only now.
+            publish_cam(&cb, 2, "t-new");
+            catalog_bench::admitted(&cb, 2, 100, &[]);
+            let second = catalog_cam(&cb, &run, 220);
+            assert_eq!(second.droplets.len(), 1, "{case}");
+            let new_pin = pin_of(&second);
+            assert_ne!(Some(new_pin.as_str()), old.source_sha256.as_deref());
+            if case == "the laying down fails" {
+                pacman.fail_on = Some("t-new");
+                let (planned, outcome) = plan_install_found(&second, &w, &mut run, &pacman);
+                assert_eq!(
+                    actions(&planned),
+                    [("cam", DropletAction::Upgrade, Some(1))],
+                    "{case}"
+                );
+                let (_, error) = outcome.failed.first().unwrap();
+                assert!(
+                    matches!(error, DropletError::RolledBack { partial: true, .. }),
+                    "{case}: {error:?}"
+                );
+                pacman.fail_on = None;
+            } else {
+                let found: Vec<&DiscoveredDroplet> = second.droplets.iter().collect();
+                let writes = prepare(&found).unwrap();
+                replace::take_out_old(&w, &run.lock, &mut run.state, &writes[0], &pacman).unwrap();
+                run.state = b.state();
+            }
+
+            // What is left names the copy of version 2, not the one applied.
+            let kept = b.state().get_droplet(&cam()).unwrap().clone();
+            assert_eq!(
+                (kept.version, kept.status),
+                (2, DropletStatus::Partial),
+                "{case}"
+            );
+            assert_eq!(kept.repo, "catalog", "{case}");
+            assert_eq!(kept.source_sha256.as_deref(), Some(new_pin.as_str()));
+            assert_eq!(sorted(&kept.packages_added), ["t-keep"], "{case}");
+            assert!(!b.journal_exists(), "{case}");
+
+            // The next plan repairs it from the catalogue, and the install
+            // lays version 2 down whole.
+            let third = catalog_cam(&cb, &run, 220);
+            assert_eq!(third.droplets.len(), 1, "{case}: {:?}", third.catalog.notes);
+            assert_eq!(pin_of(&third), new_pin, "{case}");
+            let (planned, outcome) = plan_install_found(&third, &w, &mut run, &pacman);
+            assert!(planned.catalog_unavailable.is_empty(), "{case}");
+            assert_eq!(
+                actions(&planned),
+                [("cam", DropletAction::Repair, Some(2))],
+                "{case}"
+            );
+            assert!(outcome.failed.is_empty(), "{case}: {:?}", outcome.failed);
+            let now = b.state().get_droplet(&cam()).unwrap().clone();
+            assert_eq!(
+                (now.version, now.status),
+                (2, DropletStatus::Applied),
+                "{case}"
+            );
+            assert_eq!(now.repo, "catalog", "{case}");
+            assert_eq!(now.source_sha256.as_deref(), Some(new_pin.as_str()));
+            assert_eq!(sorted(&now.packages_added), ["t-keep", "t-new"], "{case}");
+            assert_eq!(*pacman.removed.borrow(), [vec!["t-old"]], "{case}");
+            assert_eq!(
+                *pacman.installed.borrow(),
+                BTreeSet::from(["t-keep".to_string(), "t-new".to_string()]),
+                "{case}"
+            );
+            assert!(!b.journal_exists(), "{case}");
+
+            // The package both versions list is the droplet's own.
+            disable_droplet(&w, &run.lock, &mut run.state, &cam(), &pacman).unwrap();
+            assert!(pacman.installed.borrow().is_empty(), "{case}");
         }
     }
 

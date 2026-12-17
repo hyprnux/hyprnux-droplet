@@ -21,10 +21,18 @@
 //!    The ones the new version lists too stay installed and are carried
 //!    ([`Carried::packages`]);
 //! 4. the droplet stays in the state, `partial`, with no patch and no file
-//!    ([`AppliedDroplet::is_taken_out`]): the old version and its run, the
-//!    packages carried as `packages_added`, the folders carried in `dirs`.
-//!    The caller then lays the new version down by the ordinary journaled
-//!    install, which starts from that record and replaces it when it ends.
+//!    ([`AppliedDroplet::is_taken_out`]): the version, the `repo` and the
+//!    manifest pin (`source_sha256`) of the copy being laid down, the run of
+//!    the old version, the packages carried as `packages_added`, the folders
+//!    carried in `dirs`. The caller then lays the new version down by the
+//!    ordinary journaled install, which starts from that record and
+//!    replaces it when it ends.
+//!
+//! The record names the new copy, never the old one: a droplet of the
+//! catalogue that is `partial` is repaired only from the copy its record
+//! pins, and the index may no longer list the old one. The record is the
+//! same in the three ends of the take-out (everything removed, pacman
+//! refused a package, something left in place).
 //!
 //! Because the record stays, a `disable` after a cut at any point still
 //! removes the carried packages, and a rollback or a resume of the laying
@@ -41,11 +49,11 @@
 //! This file starts no program: the package removal is the caller's
 //! [`PackageRemoval`].
 
-use crate::core::types::{DropletName, PackageName, PatchTarget};
+use crate::core::types::{PackageName, PatchTarget};
 use crate::engine::atomic_write::{DirRemoval, FileRemoval, Writer, STAGING_DIR};
 use crate::engine::disable::{packages_to_remove, PackageRemoval};
 use crate::engine::files;
-use crate::engine::journal::{check_lock, check_no_journal, Carried};
+use crate::engine::journal::{check_lock, check_no_journal, Carried, DropletWrites};
 use crate::engine::lock::RunLock;
 use crate::engine::patcher;
 use crate::engine::state::{
@@ -85,22 +93,22 @@ impl Lift {
     }
 }
 
-/// Takes the old version of `name` out at `to_version`'s arrival (see the
-/// module). `keep` is the packages the new version lists: the old version's
-/// packages among them are carried, never removed. The state is written,
-/// and the droplet stays in it, `partial`: with only what is left when
-/// something is, with the packages and folders carried when it all went. A
-/// journal on disk refuses the call before anything is removed. If the state
-/// cannot be written, `state` is as it was before the call.
+/// Takes the old version of `new.name` out at the arrival of `new`, the copy
+/// about to be laid down (see the module). The old version's packages that
+/// `new.packages` lists are carried, never removed. The state is written,
+/// and the droplet stays in it, `partial`, naming `new` (its version, its
+/// `repo`, its `source_sha256`): with only what is left when something is,
+/// with the packages and folders carried when it all went. A journal on disk
+/// refuses the call before anything is removed. If the state cannot be
+/// written, `state` is as it was before the call.
 pub(crate) fn take_out_old(
     writer: &Writer,
     lock: &RunLock,
     state: &mut State,
-    name: &DropletName,
-    to_version: u32,
-    keep: &[PackageName],
+    new: &DropletWrites,
     packages: &dyn PackageRemoval,
 ) -> Result<TakenOut, DropletError> {
+    let (name, to_version, keep) = (&new.name, new.version, &new.packages);
     check_lock(writer, lock)?;
     check_no_journal(writer)?;
     let applied = state
@@ -128,17 +136,21 @@ pub(crate) fn take_out_old(
                 reason: "something else lives in it".to_string(),
             });
         }
-        match state.finish_disable(name, found.left) {
-            Err(DropletError::DisableIncomplete { .. }) => {}
+        let left = match state.finish_disable(name, found.left) {
+            // The record it left in the state, to be named for the new copy.
+            Err(DropletError::DisableIncomplete { .. }) => state.remove_droplet(name),
             Err(other) => {
                 *state = before;
                 return Err(other);
             }
             // Steps but nothing kept: not expected. The record is never lost.
-            Ok(record) => state.add_droplet(AppliedDroplet {
+            Ok(record) => Some(record),
+        };
+        if let Some(record) = left {
+            state.add_droplet(AppliedDroplet {
                 status: DropletStatus::Partial,
-                ..record
-            }),
+                ..naming(record, new)
+            });
         }
         save_or_put_back(writer, state, before)?;
         return Err(blocked(&found.steps));
@@ -178,17 +190,15 @@ pub(crate) fn take_out_old(
                 .filter(|p| to_remove.contains(p) || carried.contains(p))
                 .cloned()
                 .collect();
-            state.add_droplet(taken_out(removed, packages_added, found.shared_dirs));
+            let record = taken_out(removed, new, packages_added, found.shared_dirs);
+            state.add_droplet(record);
             save_or_put_back(writer, state, before)?;
             return Err(blocked(&[step]));
         }
     };
     writer.checkpoint();
-    state.add_droplet(taken_out(
-        removed,
-        carried.clone(),
-        found.shared_dirs.clone(),
-    ));
+    let record = taken_out(removed, new, carried.clone(), found.shared_dirs.clone());
+    state.add_droplet(record);
     save_or_put_back(writer, state, before)?;
     writer.checkpoint();
     Ok(TakenOut {
@@ -203,12 +213,25 @@ pub(crate) fn take_out_old(
     })
 }
 
+/// `record` naming the copy `new` that is being laid down instead of the old
+/// one: its version, its `repo` and its manifest pin. The rest, the run
+/// included, stays as the old version recorded it.
+fn naming(record: AppliedDroplet, new: &DropletWrites) -> AppliedDroplet {
+    AppliedDroplet {
+        version: new.version,
+        repo: new.repo.clone(),
+        source_sha256: new.source_sha256.clone(),
+        ..record
+    }
+}
+
 /// The record a replacement leaves in the state while the new version is not
-/// laid down: `removed` as the old version recorded it (its version, its
-/// run), `partial`, with no patch and no file, holding only the packages and
-/// the folders the new version goes on with.
+/// laid down: `removed` naming the copy `new` (see [`naming`]) with the run of
+/// the old version, `partial`, with no patch and no file, holding only the
+/// packages and the folders the new version goes on with.
 fn taken_out(
     removed: AppliedDroplet,
+    new: &DropletWrites,
     packages_added: Vec<PackageName>,
     dirs: Vec<AppliedDir>,
 ) -> AppliedDroplet {
@@ -219,7 +242,7 @@ fn taken_out(
         packages_added,
         packages_listed: Vec::new(),
         status: DropletStatus::Partial,
-        ..removed
+        ..naming(removed, new)
     }
 }
 

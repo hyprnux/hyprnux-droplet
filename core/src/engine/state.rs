@@ -124,8 +124,9 @@ impl AppliedDroplet {
 
     /// Whether this is the record a replacement leaves once the old version
     /// is taken out and the new one is not laid down yet: `partial`, with no
-    /// patch and no file. It still names the old version and its run, and
-    /// holds the packages and the folders the new version goes on with. The
+    /// patch and no file. It names the copy being laid down (its version, its
+    /// `repo`, its manifest pin) with the run of the old version, and holds
+    /// the packages and the folders the new version goes on with. The
     /// run that lays the new version down starts from it, and what a
     /// rollback or a resume keeps is merged into it; a disable removes the
     /// packages it holds.
