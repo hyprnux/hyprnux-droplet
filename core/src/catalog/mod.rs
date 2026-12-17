@@ -37,7 +37,7 @@
 //! - [`merge`]: which copy wins when the package and the catalogue both have
 //!   a droplet;
 //! - [`overlay`]: the read, the load and the merge as one call, for every
-//!   command and the window, with the store, the anchors and the clock of the
+//!   command, with the store, the anchors and the clock of the
 //!   system.
 //!
 //! The fetch side is what runs before admission, without any privilege:

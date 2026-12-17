@@ -1,7 +1,7 @@
 //! The catalogue of the machine laid over what the sources found.
 //!
-//! Every command that plans, lists or shows droplets, and the window, does
-//! the same three things right after it has read the sources: it reads the
+//! Every command that plans, lists or shows droplets does the same three
+//! things right after it has read the sources: it reads the
 //! store ([`read_catalog`]), turns what the store holds into candidates
 //! ([`load`]), and joins them to the droplets found ([`merge`]). This module
 //! is that one call, so that no command has a variant of its own.

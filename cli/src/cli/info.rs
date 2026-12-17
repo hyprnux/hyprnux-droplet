@@ -103,8 +103,7 @@ fn list_rows<'a>(
             Some(hw) => d.droplet.selectors.iter().all(|s| s.matches(hw)),
             None => true,
         })
-        // A local droplet `install` applies says so (the GUI
-        // shows the same label).
+        // A local droplet `install` applies says so in the `list` label.
         .map(|d| (d.list_label(), &d.droplet))
         .collect()
 }

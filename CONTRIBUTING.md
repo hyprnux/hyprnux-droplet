@@ -13,8 +13,7 @@ These are contracts the rest of Hyprnux relies on. Breaking one is a bug, whatev
 - **Domain identifiers are validated newtypes**, never raw strings.
 - **Read commands need no root, and never write.** `status`, `inventory`, `list`, `plan`, `validate` and `install --dry-run` read only; the real `install` refuses `--droplets-dir` and `--sysroot`. The one exception is the hidden `inventory --write`, which root runs to write `inventory.json` for the Settings pages.
 - **A new droplet field, check or exit code is added to the schema, the docs and the tests in the same change.**
-- **No timers, no polling,** in the GUI or anywhere else: changes arrive by events.
-- **The GUI shows no mutation of its own.** Installation, enable, disable and repository changes show the command line to run.
+- **No timers, no polling:** changes arrive by events.
 
 ## README rule
 
@@ -39,7 +38,7 @@ Conventional Commits: `type(scope): summary`.
 Review your own change against these criteria before opening a pull request, and again after every change made during the review.
 
 - Correctness: the change does what its description says, edge cases and error paths included
-- No performance regression: memory, CPU and GPU use at rest do not grow. When the change touches a service, a loop, a watcher or what a window draws, measure before and after
+- No performance regression: memory, CPU and GPU use at rest do not grow. When the change touches a service, a loop or a watcher, measure before and after
 - Nothing runs when the feature is off: no timer, no thread, no watcher
 - Defaults are unchanged: someone who changes no setting sees no difference, unless the pull request says so
 - Tests cover the change, and the existing ones pass
@@ -61,17 +60,16 @@ Review your own change against these criteria before opening a pull request, and
 
 ## Overview
 
-The workspace has three crates and the data they ship: the core library holds all domain logic, the command line and the window only call it.
+The workspace has two crates and the data they ship: the core library holds all domain logic, the command line only calls it.
 
 ## Workspace Structure
 
-Cargo workspace with 3 crates:
+Cargo workspace with 2 crates:
 
 ```
 hyprnux-droplet/
 ├── core/          → hyprnux-droplet-core (library)
 ├── cli/           → hyprnux-droplet (binary)
-├── gui/           → hyprnux-droplet-gui (binary)
 ├── config/        → Default config files (repos.yaml.example)
 ├── settings/      → The Settings pages (`settings.d/droplets-detected.json`, `droplets-compatible.json`, `locales/`), their live provider (`provider/`, a crate of its own, not a member of this workspace: installed as `/usr/lib/hyprnux-droplet/settings-provider`) and the privileged helper (`settings-helper`)
 ├── hooks/         → Pacman alpm hook (runs `check-compat` after package changes: it reports applied droplets whose kernel modules no longer match the kernels)
@@ -85,11 +83,11 @@ hyprnux-droplet/
 
 ### core (`hyprnux-droplet-core`)
 
-Shared library — all domain logic lives here. No CLI or GUI dependencies.
+Shared library — all domain logic lives here. No CLI dependencies.
 
 - **`core/`** — Domain types and logic
   - `types.rs` — Newtypes with validation: `DropletName`, `DropletVersion`, `PciVendorId`, `PciDeviceId`, `PciClass`, `AcpiHid`, `KernelVersion` (`X.Y[.Z][-rcN]`, rc before final; `in_series`), `ModuleName` (`[a-z0-9_-]`, `-` == `_`), `PackageName`
-  - `droplet.rs` — `Droplet` struct (parsed from YAML), `PatchConfig`, `PackageSpec` (with `absent`), `ScriptSpec`, `Conditions` (edition, `kernel.min`), `KernelSpec` (`modules_in_tree`, `modules_not_external`, `dkms_built`: `DkmsBuilt { series, modules, skip_when_uncovered }`, checked after the install, read by the plan only to repair a whole record whose module is not built (its installed `-dkms` packages are installed again, nothing else); no bootable kernel of the series fails before pacman with `KernelSeriesNotCovered`, which `install` turns into exit 20, `EXIT_KERNEL_SERIES_NOT_COVERED`, unless the rollback left the droplet `partial` (`RolledBack.partial`: its packages could not be removed), which exits 1, a new run having something to finish; a plain `install` goes on after a failed droplet: the droplets that do not require it are still tried, the ones that do are skipped and named, and the exit code is 20 only when every failure is that one; `install --only <name>` reaches one alone)
+  - `droplet.rs` — `Droplet` struct (parsed from YAML), `PatchConfig`, `PackageSpec` (with `absent`), `ScriptsKey` (a refused key), `Conditions` (edition, `kernel.min`), `KernelSpec` (`modules_in_tree`, `modules_not_external`, `dkms_built`: `DkmsBuilt { series, modules, skip_when_uncovered }`, checked after the install, read by the plan only to repair a whole record whose module is not built (its installed `-dkms` packages are installed again, nothing else); no bootable kernel of the series fails before pacman with `KernelSeriesNotCovered`, which `install` turns into exit 20, `EXIT_KERNEL_SERIES_NOT_COVERED`, unless the rollback left the droplet `partial` (`RolledBack.partial`: its packages could not be removed), which exits 1, a new run having something to finish; a plain `install` goes on after a failed droplet: the droplets that do not require it are still tried, the ones that do are skipped and named, and the exit code is 20 only when every failure is that one; `install --only <name>` reaches one alone)
   - `system.rs` — Read-only `SystemFacts::read(root)`: bootable kernels (`/usr/lib/modules/<release>/` with a `vmlinuz`), their `modules.dep` and `modules.builtin` (16 MiB and 4 MiB caps, links not followed), installed package names from the pacman local database folder names; `check(droplet, facts)` → `Ok`, `KernelTooOld`, or `Blocked` (`ModuleMasked`, `ModuleMissing`, `ExternalModule`, `PackagePresent`, unreadable index or database, no boot kernel), each with a remedy the engine never applies. `check_dkms_built(spec, facts)`: every bootable kernel of the series holds each module as a DKMS copy, and at least one is of the series. A DKMS copy is a `modules.dep` path outside `kernel/` (`ModuleIndex::external_copy`), or a path under `kernel/` of a module the DKMS tree under `var/lib/dkms` records as installed for that kernel (the `<unit>/kernel-<release>-<arch>` link, read as text, reading `<version>/<release>/<arch>`, and a `.ko` of the module in that build's `module/` folder: how DKMS 3.4.5 installs in place where it does not know the distribution); a missing, unreadable, linked or over-cap (256 entries, then 64 per unit and per `module/` folder) DKMS tree is ignored, and `modules.dep` alone speaks; run by the install once the packages are in. Never runs a process (fixture `tests/fixtures/sysfs-ipu6/`)
   - `hardware.rs` — `Hardware` struct, PCI device detection from `/sys/bus/pci/devices/`, ACPI `hid`/`status` from `/sys/bus/acpi/devices/`; `fingerprint_reader` (a USB device listed in the systemd fingerprint reader hwdb file, through `devices::has_fingerprint_reader`); `detect_from(root)` for tests (fixture `tests/fixtures/sysfs-ipu6/`)
   - `selector.rs` — `Selector` enum (PCI vendor/device/class matching, `acpi` exact HID + `AcpiStatusRule`, `family` = `fingerprint` only: true with a fingerprint reader)
@@ -147,26 +145,6 @@ CLI binary using clap derive.
 **undo:** reverts the last install only: every droplet it applied, last applied first, each by `disable`. After a replacement it disables the version now applied: the take-out wrote no history entry, so `undo` does not bring the old version back. Nothing to undo, or a last run that was a `disable` or an `undo`, is refused with a clear message. If a droplet stays partial, `undo` says what is left and records nothing, so `undo` again finishes the rest. `undo --dry-run` lists the droplets and changes nothing.
 
 **plan:** runs the kernel, module and package checks; prints blocked droplets with one line per reason and its remedy; when a droplet checks modules, says « Boot image (initramfs): not checked » (JSON `boot_image: not-checked`), never « free ».
-
-### gui (`hyprnux-droplet-gui`)
-
-GUI binary using iced 0.14 and the shared `hyprnux-ui` toolkit, with glass morphism styling.
-
-- `main.rs` — Entry point: sets `WAYLAND_APP_ID`, calls `hyprnux_ui::hyprland::has_compositor_blur()` (which reads `HYPRLAND_INSTANCE_SIGNATURE`), starts `iced::daemon` (title, theme, fonts). Never `iced::application`: it opens a default window of its own beside the one `DropletApp::new` opens, two windows per launch (test `tests::one_launch_opens_one_window`)
-- `app.rs` — `DropletApp` (`new`, `update`, `view`, `theme`, `subscription`, passed to `iced::daemon`). `new` opens the one window (borderless, transparent, size, application id); the process exits when that window closes (`Message::WindowClosed`). State, messages, sidebar, theme
-- `types.rs` — `AppData`, `DropletInfo` (GUI-specific wrappers around core types)
-- `views/` — Modular view functions: dashboard, hardware, droplets, install, repositories, settings
-
-**GUI design:**
-- Sidebar navigation with 6 views
-- Glass morphism: borderless transparent window, compositor blur via Hyprland rules
-- Theme: `hyprnux_ui::theme::HyprnuxTheme::new(has_compositor_blur)` with the shared appearance cascade (`appearance::cascade::load()`); the Settings view has a dark/light toggle
-- Window title must start with `Hyprnux ` for Hyprland rule matching (iced doesn't set Wayland app_id)
-- `main.rs` passes `has_compositor_blur` to `DropletApp::new` through the boot closure
-
-**GUI notes:**
-- `ScriptSpec` is a struct with `Option` fields, not a `Vec`; it stays for the GUI only, since a droplet with `scripts:` never loads
-- Iced doesn't set Wayland window class — match by `title:` in Hyprland rules instead of `class:`
 
 ## Filesystem Paths
 
@@ -240,7 +218,7 @@ Before sending a change, build, run the tests, then clippy and fmt, and keep the
 cargo build --release --workspace
 
 # Build specific crate
-cargo build --release -p hyprnux-droplet-gui
+cargo build --release -p hyprnux-droplet
 
 # Run tests
 cargo test --workspace
@@ -260,43 +238,24 @@ tests/units/test-units.sh
 # contract (then read the diff of tests/golden/inventory-v1.json)
 HYPRNUX_BLESS_INVENTORY=1 cargo test -p hyprnux-droplet test_inventory_matches_golden_file
 
-# Run GUI
-./target/release/hyprnux-droplet-gui
 ```
 
 The tests of the Settings provider (`settings/provider/`, a crate of its own: run `cargo test` in that folder) include `tests/sandbox.rs`, which runs the built binary in the bubblewrap sandbox of Settings; it skips with a line that starts with `SKIP: bubblewrap can't make a sandbox here:` where bubblewrap cannot create a user namespace (a Docker container), and must then be run on a machine that can.
 
 ## Packaging
 
-The split PKGBUILD (in the hyprnux-packages repository, folder `hyprnux-droplet`, which builds it from an export of this repository) produces two Arch packages:
+The PKGBUILD (in the hyprnux-packages repository, folder `hyprnux-droplet`, which builds it from an export of this repository) produces one Arch package:
 - `hyprnux-droplet` — CLI binary + pacman hook + default config + directories
-- `hyprnux-droplet-gui` — GUI binary + desktop file (depends on `hyprnux-droplet`)
 
 ## Code conventions
 
 - **Edition 2021**, resolver 2
-- **Error handling:** `thiserror` for `DropletError`, `anyhow` at CLI/GUI boundary
+- **Error handling:** `thiserror` for `DropletError`, `anyhow` at the CLI boundary
 - **Serialization:** `serde` + `serde_yaml` for droplets, config and state, `serde_json` for JSON output
 - **Newtypes with validation:** All domain identifiers use validated newtypes (not raw strings)
 - **Marker-based patching:** Config file patches are tracked with comment markers for idempotent apply/remove
 - **Root separation:** Info commands (status, inventory, list, plan, validate) and `install --dry-run` don't require root; mutation commands do
-- **GUI actions:** Installation, enable/disable, and repo changes are not implemented in GUI — show CLI fallback messages
 
 ## Environment Variables
 
-- `HYPRNUX_EDITION` — Edition for the read commands (`plan`, `install --dry-run`, the GUI): community, pro or enterprise. The real install reads `/usr/lib/hyprnux/os-release` and refuses when this variable disagrees
-- `HYPRLAND_INSTANCE_SIGNATURE` — Detected at GUI startup to enable glass effect
-
-## Hyprland Integration
-
-Window rules match by title `^(Hyprnux .*)$` (not class, since iced leaves it empty):
-
-```conf
-windowrulev2 = noborder,title:^(Hyprnux .*)$
-windowrulev2 = opacity 0.95 0.85,title:^(Hyprnux .*)$
-windowrulev2 = blur,title:^(Hyprnux .*)$
-```
-
-Global blur must be enabled in Hyprland `decoration.blur` for the `blur` rule to work.
-Per-window blur parameters (size, passes) are not supported — they're global settings.
-Floating windows blur against wallpaper, not windows behind them (Hyprland limitation).
+- `HYPRNUX_EDITION` — Edition for the read commands (`plan`, `install --dry-run`): community, pro or enterprise. The real install reads `/usr/lib/hyprnux/os-release` and refuses when this variable disagrees

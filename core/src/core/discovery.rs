@@ -276,8 +276,8 @@ pub fn running_as_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
-/// The sources of the read-only views (`list`, `plan`, `validate`, the
-/// GUI) in priority order: the system folder under `root`, then the
+/// The sources of the read-only views (`list`, `plan`, `validate`) in
+/// priority order: the system folder under `root`, then the
 /// `local_dirs` of `config`. With `local_apply` the local folders come
 /// first and are applied like the system one, so they win a name, as in
 /// the real install. A local folder is owned by root, the user running the
@@ -359,7 +359,7 @@ impl DiscoveredDroplet {
             .and_then(PayloadAccess::manifest_sha256)
     }
 
-    /// Its source as `list` and the GUI show it: `local, applied` for a
+    /// Its source as `list` shows it: `local, applied` for a
     /// local droplet `install` applies, else the source label.
     pub fn list_label(&self) -> String {
         if self.is_local_applied() {

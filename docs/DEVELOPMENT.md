@@ -13,8 +13,6 @@ cargo build --workspace
 # Run the CLI in development
 cargo run -p hyprnux-droplet -- status
 
-# Run the GUI in development
-cargo run -p hyprnux-droplet-gui
 ```
 
 ## Build from source
@@ -26,25 +24,19 @@ sudo pacman -S rust cargo git
 ```
 
 ```bash
-# Build all binaries (CLI + GUI)
+# Build the CLI and the core library
 cargo build --release --workspace
 
-# Build only the CLI (smaller, no GUI dependencies)
+# Build only the CLI
 cargo build --release -p hyprnux-droplet
-
-# Build only the GUI
-cargo build --release -p hyprnux-droplet-gui
 
 # Build only the core library
 cargo build --release -p hyprnux-droplet-core
 ```
 
-The binaries are in `target/release/`:
+The binary is `target/release/hyprnux-droplet` (4.6 MB).
 
-- `hyprnux-droplet` (4.6 MB): the CLI
-- `hyprnux-droplet-gui` (16 MB): the GUI
-
-Run them from source or from the build folder:
+Run it from source or from the build folder:
 
 ```bash
 # Debug build
@@ -53,18 +45,15 @@ cargo run -p hyprnux-droplet -- status
 # Release build
 cargo run --release -p hyprnux-droplet -- status
 
-# The GUI, from the build folder
-./target/release/hyprnux-droplet-gui
+# From the build folder
+./target/release/hyprnux-droplet status
 ```
 
 ### Package build
 
 The recipe (`PKGBUILD`) is in the `hyprnux-packages` repository, in the folder `hyprnux-droplet`. It builds from an export of this repository laid in the same folder (`git archive` of a commit, never a clone), which Hyprnux's packaging tooling does.
 
-The recipe creates two packages:
-
-- `hyprnux-droplet`: the CLI, the pacman hook, the default configuration and the directories
-- `hyprnux-droplet-gui`: the GUI and its desktop file (optional, depends on `hyprnux-droplet`)
+The recipe creates one package, `hyprnux-droplet`: the CLI, the pacman hook, the default configuration and the directories.
 
 ## Tests
 
@@ -135,7 +124,6 @@ cargo clean
 
 - **Core functionality** (hardware detection, droplet logic): `core/src/`, in `core/`, `engine/` and `repo/`
 - **CLI commands**: `cli/src/cli/`, in `actions.rs`, `info.rs` or `repo.rs`
-- **GUI views**: `gui/src/`, in `app.rs` or a new module under `views/`
 
 A new droplet field, check or exit code is added to the schema, the docs and the tests in the same change.
 
@@ -145,7 +133,6 @@ Shared dependencies are defined in the workspace root `Cargo.toml` and reference
 
 - Core: `serde`, `walkdir`, `regex`, `sha2`, `chrono`
 - CLI: `clap`, `colored`, `libc`
-- GUI: `iced` (with tokio and advanced features)
 
 ## Debugging
 

@@ -384,7 +384,7 @@ kernel:
   Unknown fields in `kernel:` or `conditions.kernel:` fail to load.
 - `plan` cannot read the boot image (initramfs) without root: it says
   « not checked », never « free ».
-- A command that reads no system facts (the GUI) never
+- A command that reads no system facts never
   applies a droplet with these checks (`SystemNotChecked`).
 
 ### Patches
@@ -468,7 +468,7 @@ The droplet applies only when the current edition is in the list:
 `community`, `pro` or `enterprise`, any other value fails to load.
 The real `install` reads the edition from `VARIANT_ID` in
 `/usr/lib/hyprnux/os-release` only, and refuses when `HYPRNUX_EDITION` is set
-and disagrees. The read commands (`plan`, `install --dry-run`, the GUI) take
+and disagrees. The read commands (`plan`, `install --dry-run`) take
 `HYPRNUX_EDITION` first, else that file; no command takes `community` in
 silence. Without `conditions.edition` it applies in every edition. There is no exclude list: to skip an edition, list
 the others.

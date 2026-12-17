@@ -8,7 +8,7 @@
 //! and differs from the file, the install is refused (the dry run the user
 //! saw may have used it).
 //!
-//! The read-only commands (`plan`, `install --dry-run`, the GUI) take
+//! The read-only commands (`plan`, `install --dry-run`) take
 //! `HYPRNUX_EDITION` when it is set, else the same file under their read
 //! root, else they fail. No command ever takes `community` in silence.
 

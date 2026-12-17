@@ -144,7 +144,7 @@ impl ReadOptions {
             return Ok(vec![chain(spec)]);
         }
 
-        // The same sources as the GUI: one builder in the core.
+        // The same sources as the other read-only views: one builder in the core.
         let config = self.repo_config()?;
         Ok(discovery::read_sources(
             &config,

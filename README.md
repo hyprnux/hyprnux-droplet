@@ -4,7 +4,7 @@ Hardware optimization droplets for Hyprnux: automatic, reversible, hardware-spec
 
 ## Overview
 
-`hyprnux-droplet` detects the hardware of a Hyprnux machine and applies the matching "droplets". A droplet is a small YAML bundle: the packages to install, one Lua fragment for Hyprland, and a few configuration files. It comes with a command line tool (`hyprnux-droplet`) and an optional window (`hyprnux-droplet-gui`).
+`hyprnux-droplet` detects the hardware of a Hyprnux machine and applies the matching "droplets". A droplet is a small YAML bundle: the packages to install, one Lua fragment for Hyprland, and a few configuration files. It comes with a command line tool (`hyprnux-droplet`). With Settings, its pages show your hardware and its droplets.
 
 ## Features
 
@@ -55,9 +55,6 @@ Hyprnux has its own pacman repository, named `hyprnux-testing`. It is signed, so
 ```bash
 # The command line tool, the pacman hook and the default configuration
 sudo pacman -Syu hyprnux-droplet
-
-# The window (optional)
-sudo pacman -S hyprnux-droplet-gui
 ```
 
 Every Hyprnux installation already has `hyprnux-droplet`: `hyprnux-desktop` depends on it.
@@ -92,14 +89,6 @@ sudo hyprnux-droplet install
 ```
 
 `status`, `inventory`, `list`, `plan`, `validate` and `install --dry-run` need no root and change nothing. `--json` and `--dry-run` are global flags.
-
-### Window
-
-```bash
-hyprnux-droplet-gui
-```
-
-The window shows the dashboard, the hardware, the droplets, the install plan, the local droplet folders and the settings. It changes nothing by itself: where a change is needed, it shows the command line to run. See [docs/GUI-README.md](docs/GUI-README.md).
 
 ### Local droplet folders
 
@@ -241,14 +230,12 @@ After packages are installed, upgraded or removed, the hook runs `hyprnux-drople
 
 - **Distribution**: Hyprnux (Arch Linux base), all three editions; it works through `pacman`, `curl` (for the catalogue) and systemd units
 - **Hardware**: droplets match PCI, ACPI and DMI devices, and USB fingerprint readers. The package ships droplets for Intel IPU6 cameras (`camera-ipu6`, `camera-ipu6-stack`, `camera-ov08x40-cvs`, `camera-hm1092-ir`, `camera-libcamera`) and the HM1092 face sensor (`face-ipu6-hm1092`); the HM1092 ones need kernel 7.3 or later. `fingerprint-reader` installs fprintd on a machine with a USB fingerprint reader, nothing else
-- **Window**: Wayland; the glass effect uses the compositor blur when Hyprland provides it
 - **Settings**: the Hyprnux Settings app reads this tool through `inventory --json`, and stays optional. The package ships its "Detected hardware" and "Compatible" pages, under System > Hardware > Droplets ([docs/SETTINGS-CONTRACT.md](docs/SETTINGS-CONTRACT.md))
 
 ## Documentation
 
 - [docs/DROPLET-MAINTAINER-GUIDE.md](docs/DROPLET-MAINTAINER-GUIDE.md): create, test and maintain droplets (file layout, YAML fields, patterns)
 - [docs/SETTINGS-CONTRACT.md](docs/SETTINGS-CONTRACT.md): the contract between the engine and the Settings app
-- [docs/GUI-README.md](docs/GUI-README.md): the window, its views and its limits
 - [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md): build from source, tests, workflow, debugging, profiling
 - [docs/WORKSPACE.md](docs/WORKSPACE.md): the Cargo workspace and the shipped files
 - [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md): how the engine, the first-boot script and the replacement of a droplet work
@@ -256,7 +243,7 @@ After packages are installed, upgraded or removed, the hook runs `hyprnux-drople
 
 ## Licenses
 
-The three crates (`core`, `cli`, `gui`) are MIT, as their `Cargo.toml` says. The folders without a `Cargo.toml`:
+The three crates (`core`, `cli` and `settings/provider`) are MIT, as their `Cargo.toml` says. The folders without a `Cargo.toml`:
 
 | Folder | License | License text |
 |---|---|---|

@@ -67,13 +67,13 @@ pub struct Droplet {
     pub files: Vec<FileSpec>,
     #[serde(default)]
     pub packages: PackageSpec,
-    /// Always empty: `scripts:` is refused on load in every source.
-    /// The field stays until the script runner is removed.
+    /// Never set: `scripts:` is refused on load in every source. The field
+    /// only keeps the key known to the parser, so the refusal is ours.
     #[serde(default, skip_serializing, deserialize_with = "refuse_scripts")]
-    pub scripts: ScriptSpec,
+    pub scripts: ScriptsKey,
 }
 
-fn refuse_scripts<'de, D: Deserializer<'de>>(_: D) -> Result<ScriptSpec, D::Error> {
+fn refuse_scripts<'de, D: Deserializer<'de>>(_: D) -> Result<ScriptsKey, D::Error> {
     Err(serde::de::Error::custom(SCRIPTS_REFUSED))
 }
 
@@ -215,18 +215,10 @@ pub struct FileSpec {
     pub mode: FileMode,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ScriptSpec {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pre_apply: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub post_apply: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pre_remove: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub post_remove: Option<String>,
-}
+/// The `scripts:` key of a droplet, which holds nothing: a droplet that
+/// declares it is refused, so only the presence of the key is known.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScriptsKey;
 
 impl Droplet {
     pub fn from_yaml(path: &Path) -> Result<Self, DropletError> {
