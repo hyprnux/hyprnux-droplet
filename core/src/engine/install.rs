@@ -381,9 +381,10 @@ fn why_skipped(droplet: &DropletWrites, outcome: &InstallOutcome, state: &State)
 /// below): after the series check, which
 /// leaves the recorded version whole when it fails, the old version is
 /// taken out ([`replace::take_out_old`]) and the new one is laid down by the
-/// ordinary journaled install. If that fails, the droplet is recorded
-/// `partial` with what the old version left that this one goes on with, and
-/// the next plan proposes a repair.
+/// ordinary journaled install. The take-out leaves the droplet in the state,
+/// `partial`, with what the old version left that this one goes on with, so
+/// if the laying down fails, or is cut, that record is still there and the
+/// next plan proposes a repair.
 ///
 /// That check fails the same way for a record that is `partial`, which
 /// stays as it is, but the error is then made partial
@@ -469,75 +470,10 @@ fn apply_one(
     laid.carried = taken.carried;
     match journal::apply_droplet_in(writer, lock, state, &laid, packages, Some(command)) {
         Ok(done) => Ok((done, notes)),
-        Err(error) => Err(keep_partial(writer, state, &laid, from, error)),
-    }
-}
-
-/// A replacement whose laying down failed: the old version is gone from the
-/// disk and the state, so the droplet is recorded `partial`, with what the
-/// failed run kept (its rollback already recorded that) and what the old
-/// version left for this one: the carried packages, which stay removable by
-/// a disable, and the carried folders. Without it, those packages would be
-/// installed and tracked by nothing. A journal still there (the rollback
-/// could not finish) is the next run's to resume: the state is not touched,
-/// and the carried packages then count as listed, never removed. `from` is
-/// the version taken out first.
-fn keep_partial(
-    writer: &Writer,
-    state: &mut State,
-    laid: &DropletWrites,
-    from: u32,
-    error: DropletError,
-) -> DropletError {
-    if !matches!(writer.read(EngineFile::Journal), Ok(None)) {
-        return error;
-    }
-    let error = said_after_take_out(error, laid, from);
-    let mut entry = state
-        .get_droplet(&laid.name)
-        .cloned()
-        .unwrap_or_else(|| AppliedDroplet {
-            name: laid.name.clone(),
-            version: laid.version,
-            applied_at: chrono::Utc::now(),
-            patches: Vec::new(),
-            packages_added: Vec::new(),
-            packages_listed: Vec::new(),
-            repo: laid.repo.clone(),
-            source_sha256: laid.source_sha256.clone(),
-            files: Vec::new(),
-            dirs: Vec::new(),
-            status: DropletStatus::Partial,
-            run: String::new(),
-        });
-    for package in &laid.carried.packages {
-        if !entry.packages_added.contains(package) {
-            entry.packages_added.push(package.clone());
-        }
-    }
-    for dir in &laid.carried.dirs {
-        if !entry.dirs.contains(dir) {
-            entry.dirs.push(dir.clone());
-        }
-    }
-    entry.status = DropletStatus::Partial;
-    let before = state.clone();
-    state.add_droplet(entry);
-    match state.save_with(writer) {
-        // Recorded partial: a new run repairs it, so this is no "not
-        // applicable" whatever the cause was.
-        Ok(_) => error.into_partial(),
-        Err(e) => {
-            *state = before;
-            DropletError::RolledBack {
-                cause: Box::new(error),
-                outcome: format!(
-                    "the droplet could not be recorded partial ({e}): the packages of its \
-                     earlier version that it goes on with are tracked by nothing"
-                ),
-                partial: true,
-            }
-        }
+        // The record the take-out left is still in the state, `partial`
+        // (merged with what the rollback kept): a new run repairs it, so
+        // this is no "not applicable" whatever the cause was.
+        Err(error) => Err(said_after_take_out(error, &laid, from).into_partial()),
     }
 }
 
@@ -581,7 +517,7 @@ mod tests {
     use crate::engine::journal::JOURNAL_FILE;
     use crate::engine::patcher;
     use crate::engine::plan::{plan, plan_with_updates, DropletAction};
-    use crate::engine::state::{AppliedPatch, DisableLeft, DropletStatus};
+    use crate::engine::state::{AppliedFile, AppliedPatch, DisableLeft, DropletStatus};
     use crate::test_dirs::scratch;
     use std::cell::RefCell;
     use std::collections::BTreeSet;
@@ -2411,12 +2347,12 @@ mod tests {
         assert!(!text.contains("Nothing was installed or removed"), "{text}");
         assert!(!text.contains("is not applied"), "{text}");
 
-        // The record is what a failed laying down leaves: partial, with the
-        // package both versions list; nothing of either version is on the
-        // disk and no journal is left.
+        // The record is the one the take-out left: partial, still at the old
+        // version, with the package both versions list; nothing of either
+        // version is on the disk and no journal is left.
         let state = b.state();
         let kept = state.get_droplet(&cam()).unwrap();
-        assert_eq!((kept.version, kept.status), (2, DropletStatus::Partial));
+        assert_eq!((kept.version, kept.status), (1, DropletStatus::Partial));
         assert_eq!(sorted(&kept.packages_added), ["t-keep"]);
         assert!(kept.patches.is_empty() && kept.files.is_empty());
         assert!(!b.dir.path().join(CAM_PATCH).exists());
@@ -2424,7 +2360,7 @@ mod tests {
         assert!(!b.journal_exists());
         assert_eq!(
             actions(&plan_of(&b, &run)),
-            [("cam", DropletAction::Repair, Some(2))]
+            [("cam", DropletAction::Repair, Some(1))]
         );
     }
 
@@ -2491,9 +2427,9 @@ mod tests {
 
     // A new version whose laying down fails (pacman refuses one of
     // its packages) is rolled back. The old version is already gone, so the
-    // droplet is recorded partial with the package both versions list, still
-    // installed and still removable by a disable. The next plan proposes a
-    // repair, which goes through once pacman does.
+    // droplet stays recorded partial, at the old version, with the package
+    // both versions list, still installed and still removable by a disable.
+    // The next plan proposes a repair, which goes through once pacman does.
     #[test]
     fn test_failed_pose_leaves_partial_with_carried_packages_then_repair() {
         let b = Bench::new();
@@ -2518,7 +2454,7 @@ mod tests {
 
         let state = b.state();
         let kept = state.get_droplet(&cam()).unwrap();
-        assert_eq!(kept.status, DropletStatus::Partial);
+        assert_eq!((kept.version, kept.status), (1, DropletStatus::Partial));
         assert_eq!(sorted(&kept.packages_added), ["t-keep"]);
         assert!(kept.patches.is_empty() && kept.files.is_empty() && kept.dirs.is_empty());
         assert_eq!(*pacman.removed.borrow(), [vec!["t-old"]]);
@@ -2533,7 +2469,7 @@ mod tests {
 
         pacman.fail_on = None;
         let (planned, outcome) = plan_install(&b, &w, &mut run, &pacman);
-        assert_eq!(actions(&planned), [("cam", DropletAction::Repair, Some(2))]);
+        assert_eq!(actions(&planned), [("cam", DropletAction::Repair, Some(1))]);
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
         let now = b.state().get_droplet(&cam()).unwrap().clone();
         assert_eq!((now.version, now.status), (2, DropletStatus::Applied));
@@ -2668,15 +2604,21 @@ mod tests {
         assert_eq!(sorted(&now.packages_added), ["t-keep", "t-new"]);
     }
 
-    // For a replacement: a cut at each checkpoint of the laying
-    // down, once the old version is out, then the next run: the journal is
-    // resumed, the plan says install (nothing recorded), repair (partial) or
-    // nothing (the cut came after the record), and the run after it ends with
-    // the new version applied whole. The package the old version only listed
-    // is removed once; the ones the new version lists are never removed.
+    // For a replacement: a cut at each checkpoint, from the removal of the
+    // old version's packages to the end of the laying down, then the next
+    // run: the journal, if any, is resumed, and the plan says upgrade (the cut
+    // came before the take-out wrote the state, so the old record is still
+    // there and its files are gone), repair at the old version (the take-out
+    // record, nothing of the new version kept), repair at the new version
+    // (the resume kept its packages) or nothing (the cut came after the
+    // record). The run after it ends with the new version applied whole, the
+    // package both versions list recorded as added, so that a disable removes
+    // it. The package only the old version listed is removed, again after a
+    // cut before the take-out wrote the state; the ones the new version lists
+    // are never removed by the replacement.
     #[test]
     fn test_cut_at_each_checkpoint_then_resume_then_repair() {
-        let mut seen = (0, 0, 0);
+        let mut seen = [0; 4];
         for cut in 1.. {
             assert!(cut < 200, "no end to the checkpoints");
             let b = Bench::new();
@@ -2714,11 +2656,12 @@ mod tests {
             assert!(b.staging_names().is_empty(), "cut {cut}");
             let planned = plan_of(&b, &run);
             match actions(&planned).as_slice() {
-                [("cam", DropletAction::Install, None)] => seen.0 += 1,
-                [("cam", DropletAction::Repair, Some(2))] => seen.1 += 1,
+                [("cam", DropletAction::Upgrade, Some(1))] => seen[0] += 1,
+                [("cam", DropletAction::Repair, Some(1))] => seen[1] += 1,
+                [("cam", DropletAction::Repair, Some(2))] => seen[2] += 1,
                 [] => {
                     assert_eq!(planned.already_applied, ["cam"], "cut {cut}");
-                    seen.2 += 1;
+                    seen[3] += 1;
                 }
                 other => panic!("cut {cut}: {other:?}"),
             }
@@ -2741,7 +2684,12 @@ mod tests {
                 b"version: 2\n",
                 "cut {cut}"
             );
-            assert_eq!(*pacman.removed.borrow(), [vec!["t-old"]], "cut {cut}");
+            let removals = pacman.removed.borrow().clone();
+            assert!(!removals.is_empty(), "cut {cut}");
+            assert!(
+                removals.iter().all(|r| *r == ["t-old"]),
+                "cut {cut}: {removals:?}"
+            );
             assert_eq!(
                 *pacman.installed.borrow(),
                 BTreeSet::from(["t-keep".to_string(), "t-new".to_string()]),
@@ -2749,8 +2697,403 @@ mod tests {
             );
             assert!(!b.journal_exists(), "cut {cut}");
             assert!(b.staging_names().is_empty(), "cut {cut}");
+
+            // The package both versions list is the droplet's own whatever
+            // the cut: a disable removes it.
+            assert!(
+                sorted(&now.packages_added).contains(&"t-keep".to_string()),
+                "cut {cut}: {:?}",
+                now.packages_added
+            );
+            disable_droplet(&w, &run.lock, &mut run.state, &cam(), &pacman).unwrap();
+            let last = pacman.removed.borrow().last().unwrap().clone();
+            assert!(last.contains(&"t-keep".to_string()), "cut {cut}: {last:?}");
+            assert!(!pacman.installed.borrow().contains("t-keep"), "cut {cut}");
+            assert!(b.state().applied_droplets.is_empty(), "cut {cut}");
         }
-        assert!(seen.0 > 0 && seen.1 > 0 && seen.2 > 0, "{seen:?}");
+        assert!(seen.iter().all(|&count| count > 0), "{seen:?}");
+    }
+
+    /// The folders `cam` makes for its file, and a file of someone else in
+    /// the last one: it keeps the three folders when `cam` is taken out.
+    const CAM_DIRS: [&str; 3] = [
+        "/etc/libcamera",
+        "/etc/libcamera/ipa",
+        "/etc/libcamera/ipa/simple",
+    ];
+    const FOREIGN: &str = "etc/libcamera/ipa/simple/other.yaml";
+
+    /// The folders `record` holds, as text, sorted.
+    fn dir_paths(record: &AppliedDroplet) -> Vec<String> {
+        let mut paths: Vec<String> = record
+            .dirs
+            .iter()
+            .map(|d| d.path.display().to_string())
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    /// The state file as bytes.
+    fn state_bytes(b: &Bench) -> Vec<u8> {
+        fs::read(b.dir.path().join(STATE_FILE.trim_start_matches('/'))).unwrap()
+    }
+
+    // A new version whose laying down fails is rolled back, and the droplet
+    // stays recorded partial with what the old version left for it: the
+    // package both versions list and the folders that hold a file of
+    // someone else. The error says it was rolled back and is marked partial.
+    // The repair then lays the new version down with both still recorded.
+    #[test]
+    fn test_failed_pose_keeps_the_carried_package_and_folders_then_repair() {
+        let b = Bench::new();
+        let w = b.writer();
+        let mut run = start(&b, &w);
+        let mut pacman = FakePacman::default();
+        ship_cam(&b, 1, "t-old", "");
+        plan_install(&b, &w, &mut run, &pacman);
+        let foreign = b.dir.path().join(FOREIGN);
+        fs::write(&foreign, b"mine\n").unwrap();
+
+        ship_cam(&b, 2, "t-bad", "");
+        pacman.fail_on = Some("t-bad");
+        let (_, outcome) = plan_install(&b, &w, &mut run, &pacman);
+        let (_, error) = outcome.failed.first().unwrap();
+        assert!(
+            matches!(error, DropletError::RolledBack { partial: true, .. }),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("; rolled back: "), "{error}");
+
+        let state = b.state();
+        let kept = state.get_droplet(&cam()).unwrap();
+        assert_eq!((kept.version, kept.status), (1, DropletStatus::Partial));
+        assert_eq!(sorted(&kept.packages_added), ["t-keep"]);
+        assert_eq!(dir_paths(kept), CAM_DIRS);
+        assert!(kept.patches.is_empty() && kept.files.is_empty());
+        assert_eq!(fs::read(&foreign).unwrap(), b"mine\n");
+        assert!(!b.dir.path().join(CAM_PATCH).exists());
+        assert!(!b.dir.path().join(CAM_FILE).exists());
+        assert!(!b.journal_exists());
+        assert!(b.staging_names().is_empty());
+
+        pacman.fail_on = None;
+        let (planned, outcome) = plan_install(&b, &w, &mut run, &pacman);
+        assert_eq!(actions(&planned), [("cam", DropletAction::Repair, Some(1))]);
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        let now = b.state().get_droplet(&cam()).unwrap().clone();
+        assert_eq!((now.version, now.status), (2, DropletStatus::Applied));
+        assert_eq!(sorted(&now.packages_added), ["t-bad", "t-keep"]);
+        assert_eq!(dir_paths(&now), CAM_DIRS);
+        assert_eq!(
+            fs::read(b.dir.path().join(CAM_FILE)).unwrap(),
+            b"version: 2\n"
+        );
+    }
+
+    // A folder of the old version that holds a file of someone else stays,
+    // and the new version goes on with it: the record holds it. A disable
+    // removes the file the version wrote, keeps the folders while the other
+    // file is there and says so, packages included, then finishes once it
+    // is gone.
+    #[test]
+    fn test_a_shared_folder_is_carried_to_the_next_version_then_disabled_when_empty() {
+        let b = Bench::new();
+        let w = b.writer();
+        let mut run = start(&b, &w);
+        let pacman = FakePacman::default();
+        ship_cam(&b, 1, "t-old", "");
+        plan_install(&b, &w, &mut run, &pacman);
+        let foreign = b.dir.path().join(FOREIGN);
+        fs::write(&foreign, b"mine\n").unwrap();
+
+        ship_cam(&b, 2, "t-new", "");
+        let (planned, outcome) = plan_install(&b, &w, &mut run, &pacman);
+        assert_eq!(
+            actions(&planned),
+            [("cam", DropletAction::Upgrade, Some(1))]
+        );
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        let now = b.state().get_droplet(&cam()).unwrap().clone();
+        assert_eq!((now.version, now.status), (2, DropletStatus::Applied));
+        assert_eq!(dir_paths(&now), CAM_DIRS);
+        assert_eq!(now.files.len(), 1);
+
+        let removals = pacman.removed.borrow().len();
+        let error = disable_droplet(&w, &run.lock, &mut run.state, &cam(), &pacman).unwrap_err();
+        let DropletError::DisableIncomplete { left, .. } = &error else {
+            panic!("expected DisableIncomplete, got {error:?}");
+        };
+        assert!(left.contains("/etc/libcamera/ipa/simple"), "{left}");
+        assert!(left.contains("something else lives in it"), "{left}");
+        assert!(!b.dir.path().join(CAM_FILE).exists());
+        assert_eq!(fs::read(&foreign).unwrap(), b"mine\n");
+        let kept = b.state().get_droplet(&cam()).unwrap().clone();
+        assert_eq!(kept.status, DropletStatus::Partial);
+        assert_eq!(dir_paths(&kept), CAM_DIRS);
+        assert!(kept.files.is_empty());
+        assert_eq!(sorted(&kept.packages_added), ["t-keep", "t-new"]);
+        assert_eq!(pacman.removed.borrow().len(), removals);
+
+        fs::remove_file(&foreign).unwrap();
+        disable_droplet(&w, &run.lock, &mut run.state, &cam(), &pacman).unwrap();
+        assert!(b.state().applied_droplets.is_empty());
+        assert!(!b.dir.path().join("etc/libcamera").exists());
+        let mut last = pacman.removed.borrow().last().unwrap().clone();
+        last.sort();
+        assert_eq!(last, ["t-keep", "t-new"]);
+        assert!(pacman.installed.borrow().is_empty());
+    }
+
+    // A patch of the old version recorded for another file than the
+    // droplet's own (an install by an older version) is never edited. Nothing
+    // of the new version is laid down, nothing else is installed or removed,
+    // the error names the file and the block to remove, and the droplet stays
+    // recorded partial with that patch only. Once the block is gone, the
+    // repair goes through.
+    #[test]
+    fn test_a_foreign_patch_blocks_the_replacement_and_names_the_block() {
+        const OTHER: &str = "etc/hyprnux/hyprland.d/50-other.lua";
+        let b = Bench::new();
+        let w = b.writer();
+        let mut run = start(&b, &w);
+        let pacman = FakePacman::default();
+        ship_cam(&b, 1, "t-old", "");
+        plan_install(&b, &w, &mut run, &pacman);
+        let foreign = b.dir.path().join(OTHER);
+        fs::write(&foreign, patch_text(1)).unwrap();
+        let mut record = run.state.get_droplet(&cam()).unwrap().clone();
+        record.patches.push(
+            serde_yaml::from_str::<AppliedPatch>(&format!("target: /{OTHER}\nchecksum: abc\n"))
+                .unwrap(),
+        );
+        run.state.add_droplet(record);
+        run.state.save_with(&w).unwrap();
+
+        ship_cam(&b, 2, "t-new", "");
+        let calls = pacman.calls.borrow().len();
+        let (_, outcome) = plan_install(&b, &w, &mut run, &pacman);
+        assert!(outcome.applied.is_empty());
+        let (name, error) = outcome.failed.first().unwrap();
+        assert_eq!(name.as_str(), "cam");
+        assert!(
+            matches!(error, DropletError::ReplaceBlocked { from: 1, to: 2, .. }),
+            "{error:?}"
+        );
+        let text = error.to_string();
+        assert!(
+            text.contains(&format!(
+                "remove from /{OTHER} the block between DROPLET:cam:BEGIN and \
+                 DROPLET:cam:END, the two marker lines included"
+            )),
+            "{text}"
+        );
+
+        let state = b.state();
+        let kept = state.get_droplet(&cam()).unwrap();
+        assert_eq!((kept.version, kept.status), (1, DropletStatus::Partial));
+        assert_eq!(kept.patches.len(), 1);
+        assert_eq!(kept.patches[0].target, PathBuf::from(format!("/{OTHER}")));
+        assert!(kept.files.is_empty());
+        assert_eq!(sorted(&kept.packages_added), ["t-keep", "t-old"]);
+        assert_eq!(fs::read_to_string(&foreign).unwrap(), patch_text(1));
+        assert!(!b.dir.path().join(CAM_PATCH).exists());
+        assert!(!b.dir.path().join(CAM_FILE).exists());
+        assert_eq!(pacman.calls.borrow().len(), calls);
+        assert!(pacman.removed.borrow().is_empty());
+        assert!(!b.journal_exists());
+
+        fs::remove_file(&foreign).unwrap();
+        let (planned, outcome) = plan_install(&b, &w, &mut run, &pacman);
+        assert_eq!(actions(&planned), [("cam", DropletAction::Repair, Some(1))]);
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        let now = b.state().get_droplet(&cam()).unwrap().clone();
+        assert_eq!((now.version, now.status), (2, DropletStatus::Applied));
+        assert_eq!(now.patches.len(), 1);
+        assert_eq!(*pacman.removed.borrow(), [vec!["t-old"]]);
+    }
+
+    // A record that names a path outside the allow-list is never followed:
+    // the files and folders stay where they are, nothing is installed or
+    // removed, the error says what to do by hand (remove what it names, then
+    // the entry in the state file), and the record keeps every file and
+    // folder, partial. The droplet here has no patch: the patch file of the
+    // droplet is removed by its proof before the files are read.
+    #[test]
+    fn test_a_recorded_path_outside_the_allow_list_removes_nothing() {
+        let b = Bench::new();
+        let w = b.writer();
+        let mut run = start(&b, &w);
+        let pacman = FakePacman::default();
+        b.ship(
+            "cam",
+            1,
+            "files:\n  - source: files/x.yaml\n    target: /etc/libcamera/ipa/simple/x.yaml\n\
+             packages:\n  install: [t-keep, t-old]\n",
+            &[("files/x.yaml", b"version: 1\n")],
+        );
+        plan_install(&b, &w, &mut run, &pacman);
+        let outside = b.dir.path().join("etc/outside.txt");
+        fs::write(&outside, b"keep\n").unwrap();
+        let mut record = run.state.get_droplet(&cam()).unwrap().clone();
+        record.files.push(
+            serde_yaml::from_str::<AppliedFile>(&format!(
+                "target: /etc/outside.txt\nsha256: \"{}\"\n",
+                "0".repeat(64)
+            ))
+            .unwrap(),
+        );
+        run.state.add_droplet(record);
+        run.state.save_with(&w).unwrap();
+
+        ship_cam(&b, 2, "t-new", "");
+        let (tree, calls) = (b.tree(), pacman.calls.borrow().len());
+        let (_, outcome) = plan_install(&b, &w, &mut run, &pacman);
+        assert!(outcome.applied.is_empty());
+        let (name, error) = outcome.failed.first().unwrap();
+        assert_eq!(name.as_str(), "cam");
+        assert!(
+            matches!(error, DropletError::ReplaceBlocked { from: 1, to: 2, .. }),
+            "{error:?}"
+        );
+        let text = error.to_string();
+        assert!(
+            text.contains("the state records a path the engine will not touch"),
+            "{text}"
+        );
+        assert!(text.contains("/etc/outside.txt"), "{text}");
+        assert!(
+            text.contains(
+                "remove what it names by hand, then the entry of 'cam' in \
+                 /etc/hyprnux/droplets/state.yaml"
+            ),
+            "{text}"
+        );
+
+        assert_eq!(b.tree(), tree);
+        assert_eq!(fs::read(&outside).unwrap(), b"keep\n");
+        let state = b.state();
+        let kept = state.get_droplet(&cam()).unwrap();
+        assert_eq!((kept.version, kept.status), (1, DropletStatus::Partial));
+        assert_eq!(kept.files.len(), 2);
+        assert_eq!(dir_paths(kept), CAM_DIRS);
+        assert_eq!(sorted(&kept.packages_added), ["t-keep", "t-old"]);
+        assert_eq!(pacman.calls.borrow().len(), calls);
+        assert!(pacman.removed.borrow().is_empty());
+        assert!(!b.journal_exists());
+    }
+
+    // The take-out writes the state at each of its three ends: something
+    // blocks it, pacman refuses a package, or everything is out. If that write
+    // fails, the state in memory is what it was before the call, equal to the
+    // file on disk, so that a droplet later in the same pass never writes
+    // what the disk does not hold. The old record stays on disk: the next try
+    // finds the files gone, which counts as removed.
+    #[test]
+    fn test_failed_state_write_in_the_take_out_puts_the_state_back() {
+        let keep: Vec<PackageName> = ["t-keep", "t-new"]
+            .iter()
+            .map(|n| PackageName::new(n.to_string()).unwrap())
+            .collect();
+        let yaml = |state: &State| serde_yaml::to_string(state).unwrap();
+        for case in ["blocked", "pacman refuses", "all out"] {
+            let b = Bench::new();
+            let w = b.writer();
+            let mut run = start(&b, &w);
+            let mut pacman = FakePacman::default();
+            ship_cam(&b, 1, "t-old", "");
+            plan_install(&b, &w, &mut run, &pacman);
+            match case {
+                "blocked" => fs::write(b.dir.path().join(CAM_FILE), b"mine\n").unwrap(),
+                "pacman refuses" => pacman.fail_remove_on = Some("t-old"),
+                _ => {}
+            }
+            let before = state_bytes(&b);
+
+            let mut failing = b.writer();
+            failing.hooks.fail_before_rename = true;
+            let error = replace::take_out_old(
+                &failing,
+                &run.lock,
+                &mut run.state,
+                &cam(),
+                2,
+                &keep,
+                &pacman,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, DropletError::WriteFailed { .. }),
+                "{case}: {error:?}"
+            );
+            assert_eq!(state_bytes(&b), before, "{case}");
+            assert_eq!(yaml(&run.state), yaml(&b.state()), "{case}");
+            let recorded = run.state.get_droplet(&cam()).unwrap();
+            assert_eq!(recorded.status, DropletStatus::Applied, "{case}");
+
+            // The next try writes it: what is gone counts as removed.
+            pacman.fail_remove_on = None;
+            let retried =
+                replace::take_out_old(&w, &run.lock, &mut run.state, &cam(), 2, &keep, &pacman);
+            assert_eq!(yaml(&run.state), yaml(&b.state()), "{case}");
+            let recorded = run.state.get_droplet(&cam()).unwrap();
+            if case == "blocked" {
+                assert!(retried.is_err(), "{case}");
+                assert!(!recorded.is_taken_out(), "{case}");
+            } else {
+                assert_eq!(
+                    sorted(&retried.unwrap().carried.packages),
+                    ["t-keep"],
+                    "{case}"
+                );
+                assert!(recorded.is_taken_out(), "{case}");
+                assert_eq!(sorted(&recorded.packages_added), ["t-keep"], "{case}");
+            }
+        }
+    }
+
+    // A journal on disk refuses the replacement before anything is removed:
+    // the tree, the state file and pacman are as they were, and the refusal
+    // is the one a run that is about to write gives.
+    #[test]
+    fn test_a_journal_left_refuses_the_replacement_before_any_removal() {
+        let b = Bench::new();
+        let w = b.writer();
+        let mut run = start(&b, &w);
+        let pacman = FakePacman::default();
+        ship_cam(&b, 1, "t-old", "");
+        plan_install(&b, &w, &mut run, &pacman);
+        ship_cam(&b, 2, "t-new", "");
+        let journal = b.dir.path().join(JOURNAL_FILE.trim_start_matches('/'));
+        fs::write(&journal, b"x: 1\n").unwrap();
+        fs::set_permissions(&journal, Permissions::from_mode(0o600)).unwrap();
+        let (tree, state, calls) = (b.tree(), state_bytes(&b), pacman.calls.borrow().len());
+
+        let (planned, outcome) = plan_install(&b, &w, &mut run, &pacman);
+        assert_eq!(
+            actions(&planned),
+            [("cam", DropletAction::Upgrade, Some(1))]
+        );
+        assert!(outcome.applied.is_empty());
+        let (name, error) = outcome.failed.first().unwrap();
+        assert_eq!(name.as_str(), "cam");
+        assert!(matches!(error, DropletError::RunRefused(_)), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            journal::check_no_journal(&w).unwrap_err().to_string()
+        );
+        assert!(error.to_string().contains("not resumed"), "{error}");
+
+        assert_eq!(b.tree(), tree);
+        assert_eq!(state_bytes(&b), state);
+        assert_eq!(pacman.calls.borrow().len(), calls);
+        assert!(pacman.removed.borrow().is_empty());
+        assert!(b.journal_exists());
+        let recorded = b.state().get_droplet(&cam()).unwrap().clone();
+        assert_eq!(
+            (recorded.version, recorded.status),
+            (1, DropletStatus::Applied)
+        );
     }
 
     /// `cam` applied whole at version 1 (packages `t-keep` and `own`, the

@@ -121,6 +121,17 @@ impl AppliedDroplet {
     pub fn origin(&self) -> RecordOrigin<'_> {
         RecordOrigin::parse(&self.repo)
     }
+
+    /// Whether this is the record a replacement leaves once the old version
+    /// is taken out and the new one is not laid down yet: `partial`, with no
+    /// patch and no file. It still names the old version and its run, and
+    /// holds the packages and the folders the new version goes on with. The
+    /// run that lays the new version down starts from it, and what a
+    /// rollback or a resume keeps is merged into it; a disable removes the
+    /// packages it holds.
+    pub fn is_taken_out(&self) -> bool {
+        self.status == DropletStatus::Partial && self.patches.is_empty() && self.files.is_empty()
+    }
 }
 
 /// Whether a recorded droplet is whole.
@@ -1080,6 +1091,45 @@ mod tests {
             state.finish_disable(&name, DisableLeft::default()),
             Err(DropletError::DropletNotFound(_))
         ));
+    }
+
+    // A record is the one a replacement leaves (taken out) only while it is
+    // partial and holds no patch and no file: its packages and folders do not
+    // matter, and a whole record, or one that still holds a file or a patch,
+    // is never one.
+    #[test]
+    fn test_is_taken_out_reads_status_patches_and_files() {
+        let target = SystemPath::new("/etc/libcamera/ipa/simple/x.yaml".to_string()).unwrap();
+        let patch = PatchTarget::for_droplet(&DropletName::new("t".to_string()).unwrap());
+        let proof = FileProof {
+            sha256: "b".repeat(64),
+            mode: FileMode::default(),
+            uid: 0,
+            gid: 0,
+        };
+        let mut record = create_test_droplet("t");
+        assert!(!record.is_taken_out());
+
+        record.status = DropletStatus::Partial;
+        assert!(record.is_taken_out());
+        record.packages_added = vec![package("x-tools")];
+        record.dirs.push(AppliedDir::created(
+            &CreatableDir::new("/etc/libcamera".to_string()).unwrap(),
+        ));
+        assert!(record.is_taken_out());
+
+        let mut with_file = record.clone();
+        with_file.files.push(AppliedFile::created(&target, &proof));
+        assert!(!with_file.is_taken_out());
+
+        let mut with_patch = record.clone();
+        with_patch
+            .patches
+            .push(AppliedPatch::created(&patch, &proof));
+        assert!(!with_patch.is_taken_out());
+
+        record.status = DropletStatus::Applied;
+        assert!(!record.is_taken_out());
     }
 
     #[test]

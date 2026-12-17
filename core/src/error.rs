@@ -265,11 +265,14 @@ pub enum DropletError {
     #[error("journal file {path} does not parse: {reason}: refused, nothing is done")]
     JournalInvalid { path: String, reason: String },
 
-    /// A run failed and was rolled back from its journal. `partial`:
-    /// the rollback kept something (a file, a package) or could not finish,
-    /// so the droplet is recorded `partial` or its journal is left to
-    /// resume: a new run may settle it, whatever the cause was.
-    #[error("{cause}; rolled back: {outcome}")]
+    /// A run failed and `outcome` says what became of the droplet, after
+    /// the cause: "rolled back: <summary>" when the rollback ended, or why it
+    /// could not. `partial`: the rollback kept something (a file, a
+    /// package), could not finish, or the droplet stays recorded after a
+    /// replacement took its old version out, so the droplet is recorded
+    /// `partial` or its journal is left to resume: a new run may settle it,
+    /// whatever the cause was.
+    #[error("{cause}; {outcome}")]
     RolledBack {
         cause: Box<DropletError>,
         outcome: String,
@@ -383,5 +386,33 @@ mod tests {
 
         let other = DropletError::InstallRefused("x".to_string()).into_partial();
         assert!(matches!(other, DropletError::InstallRefused(_)));
+    }
+
+    // The message is the cause, then what became of the droplet. Only a
+    // rollback that ended says "rolled back"; one that could not finish says
+    // so, and a bare error made partial says there was nothing to roll back.
+    #[test]
+    fn test_rolled_back_shows_the_cause_then_its_outcome() {
+        let cause = || Box::new(DropletError::InstallRefused("x".to_string()));
+        let rolled = |outcome: &str| DropletError::RolledBack {
+            cause: cause(),
+            outcome: outcome.to_string(),
+            partial: false,
+        };
+        assert_eq!(
+            rolled("rolled back: 0 files and folders removed").to_string(),
+            "x: nothing is installed; rolled back: 0 files and folders removed"
+        );
+        assert_eq!(
+            rolled("the rollback could not finish (e): the next run resumes it").to_string(),
+            "x: nothing is installed; the rollback could not finish (e): the next run resumes it"
+        );
+        assert_eq!(
+            not_covered().into_partial().to_string(),
+            format!(
+                "{}; nothing to roll back, the droplet is recorded partial",
+                not_covered()
+            )
+        );
     }
 }

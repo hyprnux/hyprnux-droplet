@@ -16,6 +16,12 @@
 //! staging folder is cleaned of the names the journal holds only; any
 //! other name there is kept and reported.
 //!
+//! A replacement leaves the droplet in the state, `partial`, with no patch
+//! and no file ([`AppliedDroplet::is_taken_out`]), from the take-out of the
+//! old version to the end of the run that lays the new one down. That run
+//! starts from this record, and what its rollback or its resume keeps is
+//! merged into it, so the packages and folders carried over are never lost.
+//!
 //! This file starts no program: the package step is the caller's
 //! [`PackageStep`], which also says whether system updates are pending, so
 //! that a reinstall is never made on a system that must be updated first. A
@@ -184,7 +190,10 @@ pub struct FileWrite {
 
 /// What an earlier version of the droplet left in place that the new one
 /// goes on with: the replacement takes the old version out, then
-/// lays the new one down, and these are not touched in between.
+/// lays the new one down, and these are not touched in between. The state
+/// holds them all the while, in the record the take-out leaves
+/// ([`AppliedDroplet::is_taken_out`]), so that a disable removes them even
+/// if the laying down never ends.
 #[derive(Debug, Clone, Default)]
 pub struct Carried {
     /// Packages the old version added and the new one lists too: still
@@ -304,7 +313,8 @@ impl RunReport {
 /// journal removed. On failure the run is rolled back from its journal and
 /// the error says what was kept; nothing is recorded unless something is
 /// kept (`partial`). Refused before anything is written: a lock taken
-/// under another root, a droplet the state already records, a journal
+/// under another root, a droplet the state already records (but for the
+/// record a replacement left, [`AppliedDroplet::is_taken_out`]), a journal
 /// left by a run not resumed yet.
 /// The droplet is the whole command: its history entry is its own (see
 /// [`apply_droplet_in`]).
@@ -346,7 +356,10 @@ pub fn apply_droplet_in(
 /// droplet with its run id) is only removed. Otherwise every file and
 /// folder of the journal is removed with its proof, the packages are kept,
 /// and the droplet is recorded `partial` if anything is kept. The state is
-/// written before the journal is removed.
+/// written before the journal is removed. A droplet the state records from
+/// another run stops the resume, unless that record is the one a
+/// replacement left ([`AppliedDroplet::is_taken_out`]): the run was a laying
+/// down that was cut, and what it kept is merged into that record.
 pub fn resume(
     writer: &Writer,
     lock: &RunLock,
@@ -358,22 +371,24 @@ pub fn resume(
     };
     let journal = Journal::parse(&bytes)?;
     if let Some(recorded) = state.get_droplet(&journal.droplet) {
-        if recorded.run != journal.run {
+        if recorded.run == journal.run {
+            writer.discard(EngineFile::Journal)?;
+            writer.checkpoint();
+            return Ok(Some(RunReport {
+                droplet: journal.droplet,
+                finished: true,
+                removed: 0,
+                kept: Vec::new(),
+                packages_kept: Vec::new(),
+                staging_left: Vec::new(),
+            }));
+        }
+        if !recorded.is_taken_out() {
             return Err(DropletError::RunRefused(format!(
                 "the journal names droplet '{}', which the state records from another run",
                 journal.droplet
             )));
         }
-        writer.discard(EngineFile::Journal)?;
-        writer.checkpoint();
-        return Ok(Some(RunReport {
-            droplet: journal.droplet,
-            finished: true,
-            removed: 0,
-            kept: Vec::new(),
-            packages_kept: Vec::new(),
-            staging_left: Vec::new(),
-        }));
     }
     let undone = undo(writer, &journal, PackagesRan::Unknown);
     finish(writer, state, &journal, undone, "resume", "").map(Some)
@@ -384,6 +399,18 @@ pub(crate) fn check_lock(writer: &Writer, lock: &RunLock) -> Result<(), DropletE
     if lock.root() != writer.root() {
         return Err(DropletError::RunRefused(
             "the lock was taken under another root".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses to start while a journal is on disk: the run that left it is
+/// resumed first. The one definition of that refusal, for a run that is
+/// about to write and for the take-out that comes before it.
+pub(crate) fn check_no_journal(writer: &Writer) -> Result<(), DropletError> {
+    if writer.read(EngineFile::Journal)?.is_some() {
+        return Err(DropletError::RunRefused(
+            "a journal is left by a run that is not resumed".to_string(),
         ));
     }
     Ok(())
@@ -424,17 +451,17 @@ impl<'a> Run<'a> {
             }
         }
         check_lock(writer, lock)?;
-        if state.get_droplet(&writes.name).is_some() {
+        // The record a replacement left is the only one a run starts from.
+        if state
+            .get_droplet(&writes.name)
+            .is_some_and(|recorded| !recorded.is_taken_out())
+        {
             return Err(DropletError::RunRefused(format!(
                 "droplet '{}' is already recorded in the state",
                 writes.name
             )));
         }
-        if writer.read(EngineFile::Journal)?.is_some() {
-            return Err(DropletError::RunRefused(
-                "a journal is left by a run that is not resumed".to_string(),
-            ));
-        }
+        check_no_journal(writer)?;
         let run = random_name("").map_err(|source| DropletError::WriteFailed {
             path: JOURNAL_FILE.to_string(),
             step: "naming the run",
@@ -595,7 +622,9 @@ impl<'a> Run<'a> {
 
     /// Undoes the journal of this run at once, after `cause`. `added` is
     /// what the package step added, if it returned: those packages are
-    /// kept, recorded as added. If it failed, it left nothing.
+    /// kept, recorded as added. If it failed, it left nothing. The record a
+    /// replacement left stays in the state, with what the rollback kept
+    /// merged into it.
     fn roll_back(
         self,
         state: &mut State,
@@ -606,9 +635,13 @@ impl<'a> Run<'a> {
             Some(added) => PackagesRan::Added(added),
             None => PackagesRan::NothingLeft,
         };
+        let taken_out = state
+            .get_droplet(&self.journal.droplet)
+            .is_some_and(AppliedDroplet::is_taken_out);
         let undone = undo(self.writer, &self.journal, ran);
         // A rollback that kept something, or could not finish, leaves a
-        // droplet a new run has to settle.
+        // droplet a new run has to settle; so does the record of a
+        // replacement, which stays in the state whatever the rollback kept.
         let (outcome, partial) = match finish(
             self.writer,
             state,
@@ -617,7 +650,10 @@ impl<'a> Run<'a> {
             "rollback",
             &self.command,
         ) {
-            Ok(report) => (report.summary(), report.partial()),
+            Ok(report) => (
+                format!("rolled back: {}", report.summary()),
+                report.partial() || taken_out,
+            ),
             Err(e) => (
                 format!("the rollback could not finish ({e}): the next run resumes it"),
                 true,
@@ -1090,6 +1126,13 @@ fn undo_staged(writer: &Writer, staged: &str, proof: &FileProof, undone: &mut Un
 /// Records what `undone` kept (`partial`), writes the state if it changed,
 /// then removes the journal. `operation` and `command` name the
 /// history entry (an empty command: one undo never reverts).
+///
+/// If the state holds the record a replacement left
+/// ([`AppliedDroplet::is_taken_out`]), what the run kept is merged into it:
+/// its packages added come first, then those of the run; the packages the
+/// run only listed are those not added already; the folders are the union.
+/// Everything else comes from the journal. When the run kept nothing, the
+/// record stays as it is and the state is not written.
 fn finish(
     writer: &Writer,
     state: &mut State,
@@ -1102,17 +1145,39 @@ fn finish(
     packages_kept.extend(undone.packages_listed.iter().cloned());
     let kept_any = !undone.kept.is_empty() || !packages_kept.is_empty();
     if kept_any {
+        let taken_out = state
+            .get_droplet(&journal.droplet)
+            .filter(|recorded| recorded.is_taken_out())
+            .cloned();
+        let (mut packages_added, mut dirs) = taken_out
+            .map(|recorded| (recorded.packages_added, recorded.dirs))
+            .unwrap_or_default();
+        for package in undone.packages_added {
+            if !packages_added.contains(&package) {
+                packages_added.push(package);
+            }
+        }
+        for dir in undone.dirs {
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+        let packages_listed = undone
+            .packages_listed
+            .into_iter()
+            .filter(|package| !packages_added.contains(package))
+            .collect();
         state.add_droplet(AppliedDroplet {
             name: journal.droplet.clone(),
             version: journal.droplet_version,
             applied_at: journal.started_at,
             patches: undone.patches,
-            packages_added: undone.packages_added,
-            packages_listed: undone.packages_listed,
+            packages_added,
+            packages_listed,
             repo: journal.repo.clone(),
             source_sha256: journal.source_sha256.clone(),
             files: undone.files,
-            dirs: undone.dirs,
+            dirs,
             status: DropletStatus::Partial,
             run: journal.run.clone(),
         });
@@ -2395,6 +2460,343 @@ mod tests {
             apply_droplet(&other.writer(), &lock, &mut State::new(), &writes(), &step).unwrap_err();
         assert!(refused.to_string().contains("another root"), "{refused}");
         assert_eq!(step.calls.get(), 1);
+    }
+
+    /// The run that recorded the old version of a replaced droplet.
+    const OLD_RUN: &str = "fedcba9876543210fedcba9876543210";
+
+    /// The record a replacement leaves of droplet `t` once its old version
+    /// is taken out: partial, no patch, no file, the given packages added and
+    /// folders carried, the old run.
+    fn taken_out_record(added: &[&str], dirs: &[&str]) -> AppliedDroplet {
+        AppliedDroplet {
+            name: name("t"),
+            version: 1,
+            applied_at: Utc::now(),
+            patches: Vec::new(),
+            packages_added: added.iter().map(|p| package(p)).collect(),
+            packages_listed: Vec::new(),
+            repo: "official".to_string(),
+            source_sha256: None,
+            files: Vec::new(),
+            dirs: dirs
+                .iter()
+                .map(|d| AppliedDir {
+                    path: PathBuf::from(*d),
+                })
+                .collect(),
+            status: DropletStatus::Partial,
+            run: OLD_RUN.to_string(),
+        }
+    }
+
+    /// A folder of the bench root, `0755`.
+    fn put_dir(b: &Bench, system_path: &str) {
+        fs::create_dir(b.path(system_path)).unwrap();
+        fs::set_permissions(b.path(system_path), Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // A run starts from no record, or from the one a replacement left
+    // (partial, no patch, no file). Any other record of the droplet, from
+    // another run, refuses a run that is about to write and a resume alike,
+    // before anything is written: a whole record, or a partial one that still
+    // holds a patch or a file.
+    #[test]
+    fn test_run_and_resume_refuse_a_record_that_is_not_taken_out() {
+        let patch = serde_yaml::from_str::<AppliedPatch>(
+            "target: /etc/hyprnux/hyprland.d/40-droplet-t.lua\nchecksum: abc\n",
+        )
+        .unwrap();
+        let file = serde_yaml::from_str::<AppliedFile>(&format!("target: {FILE}\n")).unwrap();
+        let mut whole = taken_out_record(&[], &[]);
+        whole.status = DropletStatus::Applied;
+        let mut with_patch = taken_out_record(&[], &[]);
+        with_patch.patches.push(patch);
+        let mut with_file = taken_out_record(&[], &[]);
+        with_file.files.push(file);
+        let records = [
+            ("applied", whole),
+            ("partial with a patch", with_patch),
+            ("partial with a file", with_file),
+        ];
+        for (what, record) in records {
+            let b = Bench::new();
+            let w = b.writer();
+            let lock = w.lock().unwrap();
+            let mut state = State::new();
+            state.add_droplet(record);
+            let step = fake(|_| Ok(Vec::new()));
+            let before = b.tree(true);
+
+            let refused = apply_droplet(&w, &lock, &mut state, &writes(), &step).unwrap_err();
+            assert!(
+                refused.to_string().contains("already recorded"),
+                "{what}: {refused}"
+            );
+            assert_eq!(step.calls.get(), 0, "{what}");
+            assert_eq!(b.tree(true), before, "{what}");
+
+            put_journal(&b, RUN, vec![file_step(&b, FILE, BODY)]);
+            let before = b.tree(true);
+            match resume(&w, &lock, &mut state) {
+                Err(DropletError::RunRefused(reason)) => {
+                    assert!(reason.contains("another run"), "{what}: {reason}")
+                }
+                other => panic!("{what}: expected RunRefused, got {other:?}"),
+            }
+            assert!(b.journal_exists(), "{what}");
+            assert_eq!(b.tree(true), before, "{what}");
+            assert_eq!(state.get_droplet(&name("t")).unwrap().run, OLD_RUN);
+        }
+    }
+
+    // The record a replacement left is the one a run starts from: the run lays
+    // the droplet down, and its record replaces that one, with the carried
+    // packages and folders kept as added.
+    #[test]
+    fn test_a_run_starts_from_the_record_a_take_out_left() {
+        let b = Bench::new();
+        put_dir(&b, "/etc/libcamera");
+        let w = b.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        state.add_droplet(taken_out_record(&["t-tools"], &["/etc/libcamera"]));
+        let given = DropletWrites {
+            carried: Carried {
+                packages: vec![package("t-tools")],
+                dirs: vec![AppliedDir {
+                    path: PathBuf::from("/etc/libcamera"),
+                }],
+            },
+            ..writes()
+        };
+        // t-tools is installed already: pacman adds t-data only.
+        let step = fake(|_| Ok(vec![package("t-data")]));
+
+        let applied = apply_droplet(&w, &lock, &mut state, &given, &step).unwrap();
+
+        assert_eq!(applied.status, DropletStatus::Applied);
+        assert_ne!(applied.run, OLD_RUN);
+        assert_eq!(
+            applied.packages_added,
+            vec![package("t-data"), package("t-tools")]
+        );
+        assert!(applied.packages_listed.is_empty());
+        let paths: Vec<String> = applied
+            .dirs
+            .iter()
+            .map(|d| d.path.display().to_string())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "/etc/libcamera",
+                "/etc/libcamera/ipa",
+                "/etc/libcamera/ipa/simple"
+            ]
+        );
+        let disk = b.load();
+        let recorded = disk.get_droplet(&name("t")).unwrap();
+        assert_eq!(recorded.run, applied.run);
+        assert_eq!(recorded.status, DropletStatus::Applied);
+        assert_eq!(disk.applied_droplets.len(), 1);
+        assert!(!b.journal_exists());
+    }
+
+    // The rollback of a run that started from the record a replacement left:
+    // when it keeps nothing, that record stays as it is and the state is not
+    // written; when it keeps packages, they are merged into it. The error is
+    // marked partial either way, and says the run was rolled back.
+    #[test]
+    fn test_rollback_keeps_the_taken_out_record_and_marks_the_error_partial() {
+        let b = Bench::new();
+        let w = b.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        state.add_droplet(taken_out_record(&["t-tools"], &[]));
+        state.save_with(&w).unwrap();
+        let written = fs::read(b.path(crate::engine::state::STATE_FILE)).unwrap();
+        let given = DropletWrites {
+            carried: Carried {
+                packages: vec![package("t-tools")],
+                dirs: Vec::new(),
+            },
+            ..writes()
+        };
+
+        let step = fake(|_| Err(failed_step()));
+        let error = apply_droplet(&w, &lock, &mut state, &given, &step).unwrap_err();
+
+        assert!(
+            matches!(error, DropletError::RolledBack { partial: true, .. }),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("; rolled back: "), "{error}");
+        assert_eq!(
+            fs::read(b.path(crate::engine::state::STATE_FILE)).unwrap(),
+            written
+        );
+        let recorded = state.get_droplet(&name("t")).unwrap();
+        assert!(recorded.is_taken_out());
+        assert_eq!(recorded.run, OLD_RUN);
+        assert_eq!(recorded.packages_added, vec![package("t-tools")]);
+        assert!(!b.path(FILE).exists());
+        assert!(!b.journal_exists());
+
+        // Pacman added a package then failed and could not take it back.
+        let step = fake(|_| {
+            Err(DropletError::PackagesLeft {
+                status: "exit 1".to_string(),
+                removal: "-R exit 1".to_string(),
+                kept: vec![package("t-data")],
+            })
+        });
+        let error = apply_droplet(&w, &lock, &mut state, &given, &step).unwrap_err();
+
+        assert!(
+            matches!(error, DropletError::RolledBack { partial: true, .. }),
+            "{error:?}"
+        );
+        let disk = b.load();
+        for recorded in [state.get_droplet(&name("t")), disk.get_droplet(&name("t"))] {
+            let recorded = recorded.unwrap();
+            assert_eq!(recorded.status, DropletStatus::Partial);
+            assert_ne!(recorded.run, OLD_RUN);
+            assert_eq!(
+                recorded.packages_added,
+                vec![package("t-tools"), package("t-data")]
+            );
+            assert!(recorded.packages_listed.is_empty());
+            assert!(recorded.patches.is_empty() && recorded.files.is_empty());
+        }
+        assert!(!b.journal_exists());
+    }
+
+    // A rollback that cannot finish says so after the cause, without the
+    // "rolled back" of one that ended, leaves its journal to the next run,
+    // and is marked partial. Here the packages are in, then the state file
+    // becomes a link: the run cannot write its record, and neither can the
+    // rollback that records the packages it keeps.
+    #[test]
+    fn test_a_rollback_that_cannot_finish_says_so_after_the_cause() {
+        let b = Bench::new();
+        let w = b.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        let other = b.path("/etc/outside.yaml");
+        fs::write(&other, b"x: 1\n").unwrap();
+        let state_file = b.path(crate::engine::state::STATE_FILE);
+        let step = fake(|names| {
+            symlink(&other, &state_file).unwrap();
+            Ok(names.to_vec())
+        });
+
+        let error = apply_droplet(&w, &lock, &mut state, &writes(), &step).unwrap_err();
+
+        let DropletError::RolledBack {
+            outcome, partial, ..
+        } = &error
+        else {
+            panic!("expected RolledBack, got {error:?}");
+        };
+        assert!(*partial);
+        assert!(
+            outcome.starts_with("the rollback could not finish ("),
+            "{outcome}"
+        );
+        assert!(outcome.ends_with("): the next run resumes it"), "{outcome}");
+        let text = error.to_string();
+        assert!(
+            text.contains("is a link: refused; the rollback could not finish ("),
+            "{text}"
+        );
+        assert!(!text.contains("rolled back"), "{text}");
+        assert!(b.journal_exists());
+    }
+
+    // A resume of a run that laid a replacement down and was cut: what the
+    // run kept is merged into the record the take-out left. Its packages
+    // added come first, then those the run added; the packages the run only
+    // listed are the ones not added already; the folders are the union; the
+    // version, the run and the origin come from the journal. The state is
+    // written, then the journal is removed.
+    #[test]
+    fn test_resume_merges_what_the_run_kept_into_the_taken_out_record() {
+        let b = Bench::new();
+        put_dir(&b, "/etc/libcamera");
+        put_dir(&b, "/etc/libcamera/ipa");
+        fs::write(b.path("/etc/libcamera/ipa/other.yaml"), b"x: 1\n").unwrap();
+        let mut old = taken_out_record(&["t-keep"], &["/etc/libcamera"]);
+        old.version = 7;
+        let steps = vec![
+            Step::Dir {
+                path: "/etc/libcamera/ipa".to_string(),
+            },
+            Step::Packages {
+                names: vec![package("t-keep"), package("t-new")],
+            },
+        ];
+        put_journal(&b, RUN, steps);
+        let w = b.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        state.add_droplet(old);
+
+        let report = resume(&w, &lock, &mut state).unwrap().unwrap();
+
+        assert!(report.partial());
+        assert_eq!(report.kept.len(), 1, "{:?}", report.kept);
+        assert!(!b.journal_exists());
+        let disk = b.load();
+        for recorded in [state.get_droplet(&name("t")), disk.get_droplet(&name("t"))] {
+            let recorded = recorded.unwrap();
+            assert_eq!(recorded.status, DropletStatus::Partial);
+            assert_eq!((recorded.version, recorded.run.as_str()), (1, RUN));
+            assert_eq!(recorded.packages_added, vec![package("t-keep")]);
+            assert_eq!(recorded.packages_listed, vec![package("t-new")]);
+            let paths: Vec<String> = recorded
+                .dirs
+                .iter()
+                .map(|d| d.path.display().to_string())
+                .collect();
+            assert_eq!(paths, ["/etc/libcamera", "/etc/libcamera/ipa"]);
+            assert!(recorded.patches.is_empty() && recorded.files.is_empty());
+        }
+        assert_eq!(disk.applied_droplets.len(), 1);
+    }
+
+    // The same resume when the run kept nothing: the record the take-out left
+    // stays as it is, and the state is not written again.
+    #[test]
+    fn test_resume_that_kept_nothing_leaves_the_taken_out_record_as_it_is() {
+        let b = Bench::new();
+        put_dir(&b, "/etc/libcamera");
+        let w = b.writer();
+        let lock = w.lock().unwrap();
+        let mut state = State::new();
+        state.add_droplet(taken_out_record(&["t-keep"], &[]));
+        state.save_with(&w).unwrap();
+        let written = fs::read(b.path(crate::engine::state::STATE_FILE)).unwrap();
+        let dir = Step::Dir {
+            path: "/etc/libcamera".to_string(),
+        };
+        put_journal(&b, RUN, vec![dir]);
+
+        let report = resume(&w, &lock, &mut state).unwrap().unwrap();
+
+        assert_eq!(report.removed, 1);
+        assert!(!report.partial());
+        assert!(!report.finished);
+        assert!(!b.path("/etc/libcamera").exists());
+        assert!(!b.journal_exists());
+        assert_eq!(
+            fs::read(b.path(crate::engine::state::STATE_FILE)).unwrap(),
+            written
+        );
+        let recorded = state.get_droplet(&name("t")).unwrap();
+        assert!(recorded.is_taken_out());
+        assert_eq!(recorded.run, OLD_RUN);
+        assert_eq!(recorded.packages_added, vec![package("t-keep")]);
     }
 
     // A journal that is not what the engine writes refuses the resume.

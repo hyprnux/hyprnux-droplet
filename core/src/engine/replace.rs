@@ -20,14 +20,23 @@
 //!    ([`packages_to_remove`]): added by this droplet, listed by no other.
 //!    The ones the new version lists too stay installed and are carried
 //!    ([`Carried::packages`]);
-//! 4. the state is written without the droplet. The caller then lays the
-//!    new version down by the ordinary journaled install.
+//! 4. the droplet stays in the state, `partial`, with no patch and no file
+//!    ([`AppliedDroplet::is_taken_out`]): the old version and its run, the
+//!    packages carried as `packages_added`, the folders carried in `dirs`.
+//!    The caller then lays the new version down by the ordinary journaled
+//!    install, which starts from that record and replaces it when it ends.
 //!
-//! A cut after step 1 and before the new journal leaves a state that still
-//! holds the droplet, whose files are gone: the next run takes it out again
-//! and finds them missing, which counts as removed. A cut during the
-//! laying down is the ordinary resume, and the carried packages then count
-//! as listed, so that nothing is ever removed wrongly.
+//! Because the record stays, a `disable` after a cut at any point still
+//! removes the carried packages, and a rollback or a resume of the laying
+//! down merges what it keeps into the record instead of losing it. A cut
+//! before the state is written leaves the old record, whose files are
+//! gone: the next run takes it out again and finds them missing, which
+//! counts as removed.
+//!
+//! If the state cannot be written, it is put back in memory as it was before
+//! the call, so that a droplet later in the same pass never writes what the
+//! disk does not hold. A journal on disk refuses the take-out before
+//! anything is removed.
 //!
 //! This file starts no program: the package removal is the caller's
 //! [`PackageRemoval`].
@@ -36,7 +45,7 @@ use crate::core::types::{DropletName, PackageName, PatchTarget};
 use crate::engine::atomic_write::{DirRemoval, FileRemoval, Writer, STAGING_DIR};
 use crate::engine::disable::{packages_to_remove, PackageRemoval};
 use crate::engine::files;
-use crate::engine::journal::{check_lock, Carried};
+use crate::engine::journal::{check_lock, check_no_journal, Carried};
 use crate::engine::lock::RunLock;
 use crate::engine::patcher;
 use crate::engine::state::{
@@ -76,11 +85,13 @@ impl Lift {
     }
 }
 
-/// Takes the old version of `name` out of the state at `to_version`'s
-/// arrival (see the module). `keep` is the packages the new version lists:
-/// the old version's packages among them are carried, never removed.
-/// The state is written: without the droplet when it all went, `partial`
-/// with what is left when it did not.
+/// Takes the old version of `name` out at `to_version`'s arrival (see the
+/// module). `keep` is the packages the new version lists: the old version's
+/// packages among them are carried, never removed. The state is written,
+/// and the droplet stays in it, `partial`: with only what is left when
+/// something is, with the packages and folders carried when it all went. A
+/// journal on disk refuses the call before anything is removed. If the state
+/// cannot be written, `state` is as it was before the call.
 pub(crate) fn take_out_old(
     writer: &Writer,
     lock: &RunLock,
@@ -91,10 +102,12 @@ pub(crate) fn take_out_old(
     packages: &dyn PackageRemoval,
 ) -> Result<TakenOut, DropletError> {
     check_lock(writer, lock)?;
+    check_no_journal(writer)?;
     let applied = state
         .get_droplet(name)
         .cloned()
         .ok_or_else(|| DropletError::DropletNotFound(name.to_string()))?;
+    let before = state.clone();
     let route_end = format!(
         "Then run `hyprnux-droplet install --only {name}` again: it repairs the droplet and \
          lays version {to_version} down."
@@ -115,11 +128,24 @@ pub(crate) fn take_out_old(
                 reason: "something else lives in it".to_string(),
             });
         }
-        let _ = state.finish_disable(name, found.left);
-        state.save_with(writer)?;
+        match state.finish_disable(name, found.left) {
+            Err(DropletError::DisableIncomplete { .. }) => {}
+            Err(other) => {
+                *state = before;
+                return Err(other);
+            }
+            // Steps but nothing kept: not expected. The record is never lost.
+            Ok(record) => state.add_droplet(AppliedDroplet {
+                status: DropletStatus::Partial,
+                ..record
+            }),
+        }
+        save_or_put_back(writer, state, before)?;
         return Err(blocked(&found.steps));
     }
 
+    // Out of the state in memory, to apply the rule of a disable to the
+    // droplets that are left; it goes back in below, whatever happens.
     let removed = state.finish_disable(name, DisableLeft::default())?;
     let carried: Vec<PackageName> = removed
         .packages_added
@@ -152,19 +178,19 @@ pub(crate) fn take_out_old(
                 .filter(|p| to_remove.contains(p) || carried.contains(p))
                 .cloned()
                 .collect();
-            state.add_droplet(AppliedDroplet {
-                patches: Vec::new(),
-                files: Vec::new(),
-                dirs: found.shared_dirs,
-                packages_added,
-                status: DropletStatus::Partial,
-                ..removed
-            });
-            state.save_with(writer)?;
+            state.add_droplet(taken_out(removed, packages_added, found.shared_dirs));
+            save_or_put_back(writer, state, before)?;
             return Err(blocked(&[step]));
         }
     };
-    state.save_with(writer)?;
+    writer.checkpoint();
+    state.add_droplet(taken_out(
+        removed,
+        carried.clone(),
+        found.shared_dirs.clone(),
+    ));
+    save_or_put_back(writer, state, before)?;
+    writer.checkpoint();
     Ok(TakenOut {
         carried: Carried {
             packages: carried,
@@ -175,6 +201,39 @@ pub(crate) fn take_out_old(
             .filter(|p| !absent.contains(p))
             .collect(),
     })
+}
+
+/// The record a replacement leaves in the state while the new version is not
+/// laid down: `removed` as the old version recorded it (its version, its
+/// run), `partial`, with no patch and no file, holding only the packages and
+/// the folders the new version goes on with.
+fn taken_out(
+    removed: AppliedDroplet,
+    packages_added: Vec<PackageName>,
+    dirs: Vec<AppliedDir>,
+) -> AppliedDroplet {
+    AppliedDroplet {
+        patches: Vec::new(),
+        files: Vec::new(),
+        dirs,
+        packages_added,
+        packages_listed: Vec::new(),
+        status: DropletStatus::Partial,
+        ..removed
+    }
+}
+
+/// Writes `state`. If that fails, `state` goes back to `before`: the disk
+/// keeps the old record, and the memory must not hold what the disk does
+/// not, since a droplet later in the same pass writes the whole state.
+fn save_or_put_back(writer: &Writer, state: &mut State, before: State) -> Result<(), DropletError> {
+    match state.save_with(writer) {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            *state = before;
+            Err(error)
+        }
+    }
 }
 
 /// Removes what `applied` records, each only while it is what was written,
