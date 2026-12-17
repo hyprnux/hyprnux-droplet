@@ -8,7 +8,7 @@ All 10 phases of the implementation plan have been successfully completed.
 
 ### Phase 0: Project Setup ✅
 - Cargo project initialized with all dependencies
-- Module structure created (core, engine, repo, cli)
+- Module structure created (core, engine, repo, catalog, cli)
 - Error handling with thiserror
 - Comprehensive .gitignore
 
@@ -17,10 +17,11 @@ All 10 phases of the implementation plan have been successfully completed.
   - `DropletName`, `DropletVersion`
   - `PciVendorId`, `PciDeviceId`, `PciClass`
 - **Selector enum** with matching logic:
-  - PCI device matching (vendor, device, class)
+  - PCI device matching (vendor, device, class, with an optional `not`)
   - DMI info matching with glob patterns
   - CPU info matching
-  - OR/NOT combinators
+  - ACPI and `family` (fingerprint reader) selectors
+  - the `or` selector
 - **Droplet struct** with YAML parsing and validation
 - Unit tests covering all type operations
 
@@ -41,13 +42,13 @@ All 10 phases of the implementation plan have been successfully completed.
 - Resolution tests
 
 ### Phase 4: Patch Engine ✅
-- **Marker-based patching**: `# >>> DROPLET:name:BEGIN/END`
+- **Marker-based patching**: `-- >>> DROPLET:name:BEGIN` and `-- <<< DROPLET:name:END` (Lua comments)
 - **One patch mode left**: `append`, into the droplet's own
   `/etc/hyprnux/hyprland.d/40-droplet-<name>.lua`, created only; the
   prepend, insert and replace-block modes are refused on load
 - **Reversible operations**: Clean patch removal
 - **Checksum verification**: SHA256 integrity
-- **Atomic file operations**: tempfile for safety
+- **Atomic file operations**: a staging folder, then a rename
 - Patcher tests
 
 ### Phase 5: State Management ✅
@@ -84,15 +85,19 @@ All 10 phases of the implementation plan have been successfully completed.
   - `list`: Available droplets (with --matching)
   - `plan`: Installation plan with resolution
   - `validate`: YAML validation
+  - `inventory`: the hardware and droplets as JSON, for Settings
 - **Repo commands**:
   - `list`: Show the local droplet folders
+  - `local add/remove`: edit `local_dirs` of repos.yaml
   - `add/remove/sync`: refused with an error
 - **Action commands**:
   - `install`: Full droplet application
   - `disable`: Remove its patch and files by proof + the packages it added
   - `cleanup`: Show managed packages
   - `upgrade`: Reinstall (no network)
+  - `enable`: Force-enable one droplet
   - `undo`: Disable every droplet of the last install
+  - Hidden: `op` (one change for Settings), `resume` (replay an interrupted run), `catalog` (the droplet catalogue)
   - `check-compat`: Pacman hook: reports applied droplets whose kernel modules are missing (never fails the transaction)
 - **Features**:
   - JSON output support
@@ -104,7 +109,7 @@ All 10 phases of the implementation plan have been successfully completed.
 - **PKGBUILD**: Complete Arch package definition (now in the hyprnux-packages repository)
 - **Pacman hook**: Post-transaction compatibility check
 - **Systemd integration**:
-  - first boot, resume, upgrade and catalogue units, and drop-ins for the first-boot assistant (`systemd/`); there is no timer
+  - first boot, resume, upgrade, inventory and catalogue units, and drop-ins for the first-boot assistant (`systemd/`); there is no timer
 - **Default configuration**: repos.yaml.example
 - **Documentation**: Comprehensive README.md
 
@@ -140,7 +145,7 @@ Documentation: ../README.md, IMPLEMENTATION.md (this file), the other files of d
 - Detailed error messages with context
 
 ### Modularity
-- Clear separation: core, engine, repo, cli
+- Clear separation: core, engine, repo, catalog, cli
 - Each module has focused responsibility
 - Easy to extend and maintain
 
@@ -170,7 +175,10 @@ hyprnux-droplet/
 ├── hooks/
 │   ├── hyprnux-droplet.hook          # Pacman hook: check-compat
 │   └── hyprnux-droplet-catalog.hook  # Pacman hook: catalogue search after a system update
-├── systemd/                   # Units and drop-ins: first boot, resume, upgrade, catalogue
+├── systemd/                   # Units and drop-ins: first boot, resume, upgrade, inventory, catalogue
+├── sysusers.d/, tmpfiles.d/   # The fetch user and the runtime folder
+├── polkit/                    # The polkit policy of the Settings actions
+├── settings/                  # The Settings pages, the helper and the live provider
 └── config/
     └── repos.yaml.example    # Default config
 ```
@@ -284,20 +292,17 @@ The Settings pages run as the person in a sandbox that reads neither `/sys`, `/e
 ✅ State tracking with history
 ✅ Comprehensive CLI with JSON output
 ✅ Pacman hook integration
-✅ Systemd units for first boot, resume, upgrade and the catalogue
+✅ Systemd units for first boot, resume, upgrade, inventory and the catalogue
 ✅ Complete test coverage
 ✅ Production-ready packaging
 
 ## Next Steps (Future Enhancements)
 
-1. **Example Droplets**: Create official droplet repository with common hardware
-2. **Web UI**: Optional web interface for droplet management
-3. **Metrics**: Collect usage statistics (opt-in)
-4. **Advanced Selectors**: More hardware matching options
-5. **Droplet Signing**: GPG signature verification
-6. **Rollback**: Multi-level undo with snapshots
-7. **Dry-run Preview**: Show exact changes before applying
-8. **Performance**: Optimize large repository scanning
+1. **Web UI**: Optional web interface for droplet management
+2. **Metrics**: Collect usage statistics (opt-in)
+3. **Advanced Selectors**: More hardware matching options
+4. **Rollback**: Multi-level undo with snapshots
+5. **Performance**: Optimize large repository scanning
 
 ## Conclusion
 

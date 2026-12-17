@@ -567,5 +567,5 @@ grep -qF '"$pkgdir/usr/share/libalpm/hooks/hyprnux-droplet-catalog.hook"' "$PKGB
 group "the package installs the catalogue units, their user and the hook, and enables nothing"
 fi
 
-(( have_recipe )) || echo "skipped: hyprnux-packages/hyprnux-droplet/PKGBUILD is only in the Hyprnux meta repository" >&2
+(( have_recipe )) || echo "skipped: the recipe is in the hyprnux-packages repository (hyprnux-droplet/PKGBUILD): pass PKGBUILD=<path>" >&2
 exit $(( fail > 0 ))

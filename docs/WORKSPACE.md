@@ -14,6 +14,7 @@ hyprnux-droplet/
 │   ├── Cargo.toml
 │   └── src/
 │       ├── lib.rs
+│       ├── catalog/        # The signed droplet catalogue: fetch, admit, verify, store
 │       ├── core/           # Droplet, hardware, resolver
 │       ├── engine/         # Patcher, files, packages, journal, state (no script runner)
 │       ├── error.rs
@@ -24,15 +25,20 @@ hyprnux-droplet/
 │       ├── main.rs
 │       └── cli/            # Command handlers
 │           ├── actions.rs  # install, enable, disable, etc.
+│           ├── catalog.rs  # catalog (hidden): build, check, fetch, admit, status
+│           ├── compat.rs   # check-compat (hidden)
 │           ├── dry_run.rs  # install --dry-run
 │           ├── info.rs     # status, list, plan, validate
 │           ├── inventory.rs # inventory (hardware and droplets for Settings)
 │           ├── mod.rs      # Command routing
-│           ├── repo.rs     # repo list and repo local
+│           ├── op.rs       # op (hidden): one change for Settings
+│           ├── repo.rs     # repo list and repo local add/remove
 │           └── sources.rs  # --droplets-dir and --sysroot options
 ├── config/                 # Default config files (repos.yaml.example)
 ├── hooks/                  # Pacman hooks (check-compat after package changes, catalogue search after a system update)
 ├── droplets/               # Hardware droplets shipped by the package
+├── polkit/                 # The polkit policy of the Settings actions
+├── settings/               # Settings pages, helper and live provider (the provider is a workspace of its own)
 ├── firstboot/              # The first-boot script
 ├── systemd/                # Units and drop-ins (first boot, resume, upgrade, catalogue)
 ├── sysusers.d/, tmpfiles.d/ # The fetch user and the runtime folder
@@ -56,6 +62,7 @@ Core library containing:
 - Package management
 - State tracking
 - The repository config
+- The signed droplet catalogue
 
 ### `hyprnux-droplet` (CLI)
 
@@ -64,7 +71,7 @@ Command-line interface providing:
 - `status`: show hardware and active droplets
 - `list`: list available droplets
 - `install`: apply resolved droplets
-- `repo`: the local droplet folders
+- `repo`: list and edit the local droplet folders
 - all other CLI commands
 
 Binary: `hyprnux-droplet`.
