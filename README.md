@@ -117,9 +117,6 @@ sudo hyprnux-droplet upgrade
 # Undo the last install: disable each droplet it applied, last first
 # (--dry-run lists them). Run it again if a droplet stays partial.
 sudo hyprnux-droplet undo
-
-# Count the packages managed by droplets
-sudo hyprnux-droplet cleanup --dry-run
 ```
 
 `disable` removes the packages the droplet's install added, never what they pulled in (`pacman -R`, not `-Rs`): `dkms`, `gcc` or `linux-headers` stay, and `pacman -Qdtq` lists them.

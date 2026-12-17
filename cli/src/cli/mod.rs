@@ -65,8 +65,6 @@ pub enum Commands {
     Enable { name: String },
     #[command(about = "Disable a droplet")]
     Disable { name: String },
-    #[command(about = "Show orphan packages that can be removed")]
-    Cleanup,
     #[command(about = "Reinstall droplets")]
     Upgrade,
     #[command(about = "Revert last operation")]
@@ -240,7 +238,6 @@ pub fn requires_root(command: &Commands, dry_run: bool) -> bool {
         Commands::Repo { .. }
         | Commands::Enable { .. }
         | Commands::Disable { .. }
-        | Commands::Cleanup
         | Commands::Upgrade
         | Commands::Undo
         | Commands::Op { .. }
@@ -278,7 +275,6 @@ pub fn changes_state(command: &Commands, dry_run: bool) -> bool {
         | Commands::List { .. }
         | Commands::Plan { .. }
         | Commands::Enable { .. }
-        | Commands::Cleanup
         | Commands::Validate { .. }
         | Commands::CheckCompat { .. }
         | Commands::Op { .. }
@@ -406,7 +402,6 @@ fn dispatch(command: Commands, dry_run: bool, json: bool) -> anyhow::Result<()> 
         }
         Commands::Enable { name } => actions::cmd_enable(&name, dry_run),
         Commands::Disable { name } => actions::cmd_disable(&name, dry_run),
-        Commands::Cleanup => actions::cmd_cleanup(dry_run),
         Commands::Upgrade => actions::cmd_upgrade(dry_run),
         Commands::Undo => actions::cmd_undo(dry_run),
         Commands::Validate { read } => info::cmd_validate(json, &read),
@@ -447,7 +442,6 @@ mod tests {
             Commands::Disable {
                 name: "x".to_string(),
             },
-            Commands::Cleanup,
             Commands::Upgrade,
             Commands::Undo,
             Commands::Repo {
@@ -495,14 +489,13 @@ mod tests {
             Commands::Install { .. } => 5,
             Commands::Enable { .. } => 6,
             Commands::Disable { .. } => 7,
-            Commands::Cleanup => 8,
-            Commands::Upgrade => 9,
-            Commands::Undo => 10,
-            Commands::Validate { .. } => 11,
-            Commands::CheckCompat { .. } => 12,
-            Commands::Op { .. } => 13,
-            Commands::Resume => 14,
-            Commands::Catalog { .. } => 15,
+            Commands::Upgrade => 8,
+            Commands::Undo => 9,
+            Commands::Validate { .. } => 10,
+            Commands::CheckCompat { .. } => 11,
+            Commands::Op { .. } => 12,
+            Commands::Resume => 13,
+            Commands::Catalog { .. } => 14,
         }
     }
 
@@ -717,7 +710,6 @@ mod tests {
             ),
             (Commands::Enable { name: name() }, true, true),
             (Commands::Disable { name: name() }, true, true),
-            (Commands::Cleanup, true, true),
             (Commands::Upgrade, true, true),
             (Commands::Undo, true, true),
             (Commands::Validate { read: read() }, false, false),
@@ -964,7 +956,6 @@ mod tests {
                 read: ReadOptions::default(),
             },
             Commands::Enable { name: name() },
-            Commands::Cleanup,
             Commands::Validate {
                 read: ReadOptions::default(),
             },

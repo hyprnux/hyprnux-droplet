@@ -1,12 +1,11 @@
 use colored::Colorize;
-use std::collections::HashSet;
 use std::path::Path;
 
 use hyprnux_droplet_core::catalog::overlay::lay_over_system;
 use hyprnux_droplet_core::core::discovery::{discover, install_sources_for, Discovery};
 use hyprnux_droplet_core::core::edition::Edition;
 use hyprnux_droplet_core::core::hardware::Hardware;
-use hyprnux_droplet_core::core::system::{self, SystemFacts};
+use hyprnux_droplet_core::core::system::SystemFacts;
 use hyprnux_droplet_core::core::types::DropletName;
 use hyprnux_droplet_core::engine::atomic_write::Writer;
 use hyprnux_droplet_core::engine::disable::{disable_droplet, undo_observed, undo_plan, UndoPlan};
@@ -392,43 +391,6 @@ pub(super) fn disable_locked(
     }
 
     println!("{}", format!("✓ Disabled droplet '{}'", name).green());
-
-    Ok(())
-}
-
-/// Reads the installed packages from the pacman local database, never by
-/// starting pacman.
-pub fn cmd_cleanup(dry_run: bool) -> anyhow::Result<()> {
-    let state = State::load()?;
-
-    let mut managed = HashSet::new();
-    for droplet in &state.applied_droplets {
-        for pkg in droplet
-            .packages_added
-            .iter()
-            .chain(&droplet.packages_listed)
-        {
-            managed.insert(pkg.as_str().to_string());
-        }
-    }
-
-    let installed =
-        system::installed_packages(Path::new("/")).map_err(DropletError::PackageDbUnreadable)?;
-    let actually_installed = managed.iter().filter(|p| installed.contains(*p)).count();
-
-    println!(
-        "{}",
-        format!("Managed packages: {}", actually_installed).bold()
-    );
-
-    if dry_run {
-        println!(
-            "{}",
-            "[DRY RUN] No orphan detection implemented yet".yellow()
-        );
-    } else {
-        println!("All packages are managed by active droplets");
-    }
 
     Ok(())
 }
@@ -833,13 +795,14 @@ mod tests {
     }
 
     // No path of install leads to a program a droplet ships: the
-    // commands of this file name no script and start no process.
+    // commands of this file name no script and start no process. No command
+    // starts pacman itself: the local pacman database is read without it.
     #[test]
     fn test_install_runs_no_droplet_program() {
         let source = include_str!("actions.rs");
         let code = source.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
         assert!(code.contains("pub fn cmd_install("));
-        for marker in ["scripts", "post_apply", "Command::new"] {
+        for marker in ["scripts", "post_apply", "Command::new", "\"pacman\""] {
             assert!(!code.contains(marker), "{marker} in actions.rs");
         }
     }
@@ -904,19 +867,6 @@ mod tests {
         for absent in ["Reverted", "UndoUnavailable", "files_left"] {
             assert!(!code.contains(absent), "{absent} in actions.rs");
         }
-    }
-
-    // Cleanup reads the pacman database and starts no
-    // program; no command of the CLI starts pacman by itself.
-    #[test]
-    fn test_cleanup_starts_no_pacman() {
-        let source = include_str!("actions.rs");
-        let code = source.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
-        let start = code.find("pub fn cmd_cleanup(").unwrap();
-        let cleanup = &code[start..start + code[start..].find("\n}\n").unwrap()];
-        assert!(cleanup.contains("system::installed_packages("));
-        assert!(!cleanup.contains("Pacman"));
-        assert!(!code.contains("\"pacman\""));
     }
 
     const PAYLOAD_MAX: usize = 64 * 1024;

@@ -114,7 +114,7 @@ CLI binary using clap derive.
 
 - `main.rs` — Entry point, root check, clap parsing
 - `cli/mod.rs` — `Commands` and `RepoCommands` enums, dispatch
-- `cli/actions.rs` — install, enable, disable, cleanup, upgrade, undo
+- `cli/actions.rs` — install, enable, disable, upgrade, undo
 - `cli/compat.rs` — `check-compat`, the pacman hook: no run lock, always exits 0, writes `/run/org.hyprnux.droplet/compat.json` and `inventory.json` as root
 - `cli/info.rs` — status, list, plan, validate (read-only, no root); `status` shows device counts, never DMI or CPU
 - `cli/inventory.rs` — `inventory` (read-only, no root): the typed inventory of `core/inventory.rs` as JSON (schema 1, golden `tests/golden/inventory-v1.json`, contract in `docs/SETTINGS-CONTRACT.md`) or as short text; `inventory --json` gives the vendor and the model; `status` gives neither, and neither shows the BIOS or the CPU. The hidden `inventory --write` (root, no read flag) writes the same value as `/run/org.hyprnux.droplet/inventory.json`; `refresh` writes it again after every command that changes the state (`execute`), after `op install|remove|undo` and after `check-compat`, as a warning on standard error at most, with no run lock
@@ -122,9 +122,9 @@ CLI binary using clap derive.
 - `cli/sources.rs` — `ReadOptions` (`--droplets-dir`, `--sysroot`) shared by list, plan, validate, `install --dry-run`; adds the `local_dirs` folders of `repos.yaml` after the system source (owner root or the reading user; root alone when root reads; path not moved under `--sysroot`; with `local_apply`, local folders first and applied, `local_owners` trusted); discovery issues printed on stderr
 - `cli/repo.rs` — `repo list` and `repo local`; `repo add`, `remove` and `sync` are refused with an error
 
-**Key commands:** `status`, `inventory`, `list`, `plan`, `install`, `enable <name>`, `disable <name>`, `cleanup`, `upgrade`, `undo`, `validate`, `check-compat`, `repo {list,local}`
+**Key commands:** `status`, `inventory`, `list`, `plan`, `install`, `enable <name>`, `disable <name>`, `upgrade`, `undo`, `validate`, `check-compat`, `repo {list,local}`
 
-**Root required for:** repo, install (not `install --dry-run`), enable, disable, cleanup, upgrade, undo, `inventory --write`
+**Root required for:** repo, install (not `install --dry-run`), enable, disable, upgrade, undo, `inventory --write`
 
 **Global flags:** `--dry-run`, `--json`
 

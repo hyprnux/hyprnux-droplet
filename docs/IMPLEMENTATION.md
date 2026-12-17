@@ -93,7 +93,6 @@ All 10 phases of the implementation plan have been successfully completed.
 - **Action commands**:
   - `install`: Full droplet application
   - `disable`: Remove its patch and files by proof + the packages it added
-  - `cleanup`: Show managed packages
   - `upgrade`: Reinstall (no network)
   - `enable`: Force-enable one droplet
   - `undo`: Disable every droplet of the last install
