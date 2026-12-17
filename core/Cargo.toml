@@ -6,15 +6,12 @@ license.workspace = true
 description = "Core library for Hyprnux hardware optimization droplets"
 
 [dependencies]
-anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_yaml.workspace = true
 serde_json.workspace = true
-walkdir.workspace = true
 tempfile.workspace = true
 glob.workspace = true
-regex.workspace = true
 sha2.workspace = true
 hex.workspace = true
 chrono.workspace = true
@@ -33,3 +30,6 @@ hyprnux-settings-attest = { git = "https://github.com/hyprnux/hyprnux-toolkit", 
 [lib]
 name = "hyprnux_droplet_core"
 path = "src/lib.rs"
+
+[dev-dependencies]
+walkdir.workspace = true
